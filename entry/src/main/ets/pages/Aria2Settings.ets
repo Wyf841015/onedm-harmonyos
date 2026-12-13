@@ -84,7 +84,7 @@ export struct Aria2Settings {
   @State maxConcurrent: number = 5;
   @State maxConnectionPerServer: number = 16;
   @State split: number = 16;
-  @State minSplitSizeMB: number = 20;
+  @State minSplitSizeMB: number = 5;
   @State maxOverallDownloadLimitKBps: number = 0;
   @State maxDownloadLimitKBps: number = 0;
   @State continueDownload: boolean = true;
@@ -94,7 +94,7 @@ export struct Aria2Settings {
   @State connectTimeoutSec: number = 60;
   @State timeoutSec: number = 60;
   @State maxTries: number = 5;
-  @State retryWaitSec: number = 0;
+  @State retryWaitSec: number = 3;
   @StorageProp('topInsetVp') topInsetVp: number = 48;
 
   private editController: CustomDialogController | null = null;
@@ -243,7 +243,7 @@ export struct Aria2Settings {
             });
           })
           this.valueRow('最小分片大小', `${this.minSplitSizeMB.toFixed(2)} MB`, () => {
-            this.editNumber('最小分片大小（MB）', this.minSplitSizeMB, 1, 100, 20, (v: number) => {
+            this.editNumber('最小分片大小（MB）', this.minSplitSizeMB, 1, 100, 4, (v: number) => {
               this.minSplitSizeMB = v;
             });
           })
@@ -297,7 +297,7 @@ export struct Aria2Settings {
             });
           })
           this.valueRow('重试等待时间', `${this.retryWaitSec} 秒`, () => {
-            this.editNumber('重试等待时间（秒）', this.retryWaitSec, 0, 60, 0, (v: number) => {
+            this.editNumber('重试等待时间（秒）', this.retryWaitSec, 0, 60, 3, (v: number) => {
               this.retryWaitSec = v;
             });
           })

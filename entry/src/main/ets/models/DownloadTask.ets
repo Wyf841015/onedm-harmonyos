@@ -70,6 +70,13 @@ export class DownloadTaskInfo {
   /** 已下载字节数 */
   downloadedSize: number = 0;
   status: TaskStatus = TaskStatus.QUEUED;
+  /**
+   * r717：细粒度流式下载控制标志（运行时字段，不落库）。
+   * 下载器在每块 dataReceive 回调里读这两个标志，实现毫秒级暂停/取消响应，
+   * 不再等 4MB 分片边界。由 DownloadEngine.pauseTask/cancelTask 置位。
+   */
+  isPaused: boolean = false;
+  isCanceled: boolean = false;
   /** 当前速度（字节/秒） */
   speed: number = 0;
   /** 创建时间（毫秒时间戳） */

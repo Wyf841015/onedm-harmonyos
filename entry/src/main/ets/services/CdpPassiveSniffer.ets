@@ -561,6 +561,18 @@ export class CdpPassiveSniffer {
   }
 
   /**
+   * r707：把一份落盘恢复的探针配方 seed 进静态结论表——应用重启后内存
+   * verdict 丢失，HlsDownloader 从旁路文件读回后经本方法注入，令批次边界
+   * maybeStartTakeover 能像本轮刚跑完探针一样直接判读接管，跳过「独立 uTLS
+   * 403 三连败 + 旁听重跑探针」整轮。落账时刻用当前时刻，确保判死复活对账
+   *（r552）认它是新结论。仅 HlsDownloader 起步调用，正常探针落账仍走原路径。
+   */
+  static seedVerdict(taskId: string, verdict: DiagTakeoverVerdict): void {
+    CdpPassiveSniffer.verdicts.set(taskId, verdict);
+    CdpPassiveSniffer.verdictTimes.set(taskId, Date.now());
+  }
+
+  /**
    * r547：某片经会话内清单刷新证实的现行地址（无刷新记录返回 ''）。
    * HlsDownloader 看门狗/补片链取地址时先问这里，命中即弃存量地址。
    */

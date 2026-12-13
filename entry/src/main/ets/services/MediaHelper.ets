@@ -12,6 +12,7 @@ import fileUri from '@ohos.file.fileuri';
 import wantConstant from '@ohos.app.ability.wantConstant';
 import photoAccessHelper from '@ohos.file.photoAccessHelper';
 import abilityAccessCtrl from '@ohos.abilityAccessCtrl';
+import bundleManager from '@ohos.bundle.bundleManager';
 import { BusinessError } from '@ohos.base';
 import { PublicDownloadDir } from './PublicDownloadDir';
 import { logInfo, logWarn } from '../utils/Logger';
@@ -25,6 +26,14 @@ export interface PublicExportResult {
   cancelled: boolean;
   /** 选择器签发的原始文件 URI（手机 DEFAULT 模式 save 返回的文档 URI，file://docs/... 形式）；平板/兜底为空串 */
   uri: string;
+}
+
+/** r710：一条待补登相册的文件（后台转完码、但当时无相册写入权限而排队）。 */
+export interface PendingGalleryItem {
+  path: string;
+  name: string;
+  /** 'video' 或 'image' */
+  kind: string;
 }
 
 export class MediaHelper {
@@ -316,16 +325,13 @@ export class MediaHelper {
     if (MediaHelper.shouldSkipGalleryCopy(filePath, fileName)) {
       return MediaHelper.loadGalleryMap().get(filePath) ?? '';
     }
-    // r634：只需 WRITE 权限把视频写进相册。不再申请 READ——不再读媒体库物理路径。
-    try {
-      const atm: abilityAccessCtrl.AtManager = abilityAccessCtrl.createAtManager();
-      const wr = await atm.requestPermissionsFromUser(context, ['ohos.permission.WRITE_IMAGEVIDEO']);
-      if (wr.authResults.length === 0 || wr.authResults[0] !== 0) {
-        logWarn('相册写入权限未授权，视频不进相册（下载本身不受影响）');
-        return '';
-      }
-    } catch (e) {
-      logWarn(`申请相册权限失败: ${(e as Error).message}`);
+    // r710：后台转码完成时应用往往在后台，鸿蒙禁止后台拉起授权弹窗——
+    // requestPermissionsFromUser 会直接抛「Common inner error」，连窗口都不弹。
+    // 改为先同步预检权限：已授权就照常登记（绝大多数用户，行为不变）；
+    // 未授权则把这份文件排队，等回到前台有 UI 上下文时再申请+补登。
+    if (!MediaHelper.hasGalleryWritePermission()) {
+      MediaHelper.enqueuePendingGallery(filePath, fileName, 'video');
+      logInfo(`相册写入权限未授权，已排队待回前台补登: ${fileName}`);
       return '';
     }
     try {
@@ -391,16 +397,10 @@ export class MediaHelper {
     if (MediaHelper.shouldSkipGalleryCopy(filePath, fileName)) {
       return true;
     }
-    try {
-      // 与视频共用同一个相册写入权限（已授权不再弹窗）
-      const atm: abilityAccessCtrl.AtManager = abilityAccessCtrl.createAtManager();
-      const res = await atm.requestPermissionsFromUser(context, ['ohos.permission.WRITE_IMAGEVIDEO']);
-      if (res.authResults.length === 0 || res.authResults[0] !== 0) {
-        logWarn('相册写入权限未授权，图片不进相册（下载本身不受影响）');
-        return false;
-      }
-    } catch (e) {
-      logWarn(`申请相册写入权限失败: ${(e as Error).message}`);
+    // r710：与视频同口径——后台不申请权限，未授权就排队等回前台补登
+    if (!MediaHelper.hasGalleryWritePermission()) {
+      MediaHelper.enqueuePendingGallery(filePath, fileName, 'image');
+      logInfo(`相册写入权限未授权，图片已排队待回前台补登: ${fileName}`);
       return false;
     }
     try {
@@ -429,6 +429,124 @@ export class MediaHelper {
     }
   }
 
+  // ---------------- r710：相册权限前台预检 + 待补登队列 ----------------
+  // 后台转码完成时申请相册权限会抛「Common inner error」且不弹窗（鸿蒙禁止
+  // 后台拉起授权弹窗）。改为：后台只用 checkAccessTokenSync 同步预检（不弹窗、
+  // 不抛异常），已授权照常登记；未授权则把文件落盘排队，等回到前台由
+  // EntryAbility.onForeground 调 flushPendingGallery 申请权限并批量补登。
+
+  /** r710：相册写入权限是否已授予（纯同步查询，绝不弹窗、绝不抛异常） */
+  static hasGalleryWritePermission(): boolean {
+    try {
+      const info = bundleManager.getBundleInfoForSelfSync(
+        bundleManager.BundleFlag.GET_BUNDLE_INFO_WITH_APPLICATION);
+      const tokenId: number = info.appInfo.accessTokenId;
+      if (tokenId <= 0) {
+        return false;
+      }
+      const atm: abilityAccessCtrl.AtManager = abilityAccessCtrl.createAtManager();
+      return atm.checkAccessTokenSync(tokenId, 'ohos.permission.WRITE_IMAGEVIDEO') ===
+        abilityAccessCtrl.GrantStatus.PERMISSION_GRANTED;
+    } catch (e) {
+      return false;
+    }
+  }
+
+  /** r710：把一份未登记的文件排进待补登队列（落盘，按 path 去重） */
+  private static enqueuePendingGallery(filePath: string, fileName: string, kind: string): void {
+    const ctx: common.UIAbilityContext | null = MediaHelper.galleryMapContext;
+    if (ctx === null) {
+      return;
+    }
+    try {
+      const list: PendingGalleryItem[] = MediaHelper.loadPendingGallery();
+      if (list.some((it: PendingGalleryItem): boolean => it.path === filePath)) {
+        return;
+      }
+      const item: PendingGalleryItem = { path: filePath, name: fileName, kind: kind };
+      list.push(item);
+      MediaHelper.savePendingGallery();
+      logInfo(`待补登相册入队: ${fileName}（当前 ${list.length} 项）`);
+    } catch (e) {
+      logWarn(`待补登相册入队失败: ${(e as Error).message}`);
+    }
+  }
+
+  /** r710：从待补登队列移除一份（补登成功或文件已不存在时调用） */
+  private static removePendingGallery(filePath: string): void {
+    const ctx: common.UIAbilityContext | null = MediaHelper.galleryMapContext;
+    if (ctx === null) {
+      return;
+    }
+    try {
+      const list: PendingGalleryItem[] = MediaHelper.loadPendingGallery();
+      const next: PendingGalleryItem[] = list.filter(
+        (it: PendingGalleryItem): boolean => it.path !== filePath);
+      if (next.length === list.length) {
+        return;
+      }
+      MediaHelper.pendingGallery = next;
+      MediaHelper.savePendingGallery();
+    } catch (e) {
+      logWarn(`待补登相册出队失败: ${(e as Error).message}`);
+    }
+  }
+
+  /** r710：回前台时批量补登。前台有 UI 上下文，可正常弹权限窗；带节流防骚扰。 */
+  static async flushPendingGallery(context: common.UIAbilityContext): Promise<void> {
+    MediaHelper.stashGalleryContext(context);
+    const list: PendingGalleryItem[] = MediaHelper.loadPendingGallery();
+    if (list.length === 0) {
+      return;
+    }
+    // 未授权则申请一次（此时在前台，能弹窗）；5 分钟内拒绝过就不再反复骚扰
+    if (!MediaHelper.hasGalleryWritePermission()) {
+      const now: number = Date.now();
+      if (now - MediaHelper.lastGalleryPromptAt < 5 * 60 * 1000) {
+        return;
+      }
+      MediaHelper.lastGalleryPromptAt = now;
+      try {
+        const atm: abilityAccessCtrl.AtManager = abilityAccessCtrl.createAtManager();
+        const wr = await atm.requestPermissionsFromUser(context, ['ohos.permission.WRITE_IMAGEVIDEO']);
+        if (wr.authResults.length === 0 || wr.authResults[0] !== 0) {
+          logInfo('回前台补登：相册权限未授权，保留队列，稍后可再试');
+          return;
+        }
+      } catch (e) {
+        logWarn(`回前台补登申请相册权限失败: ${(e as Error).message}`);
+        return;
+      }
+    }
+    // 逐个补登：登记成功后出队；文件已被用户删除的也清掉，避免队列永久残留
+    for (const item of list.slice()) {
+      let exists: boolean = false;
+      try {
+        exists = fs.accessSync(item.path);
+      } catch (e) {
+        exists = false;
+      }
+      if (!exists) {
+        MediaHelper.removePendingGallery(item.path);
+        continue;
+      }
+      try {
+        if (item.kind === 'image') {
+          await MediaHelper.registerImageInGallery(context, item.path, item.name);
+        } else {
+          await MediaHelper.registerVideoInGallery(context, item.path, item.name);
+        }
+        // 登记方法内部已记映射并去重；能走到这里且映射里有它就视为成功出队
+        if (MediaHelper.hasGalleryCopy(item.path)) {
+          MediaHelper.removePendingGallery(item.path);
+          logInfo(`回前台补登相册成功: ${item.name}`);
+        }
+      } catch (e) {
+        logWarn(`回前台补登相册失败，保留队列: ${item.name} (${(e as Error).message})`);
+      }
+    }
+  }
+
   // ---------------- r332：相册副本映射与同步删除 ----------------
   // 登记进相册的是拷进媒体库的另一份文件：删任务时引擎只删下载目录那份，
   // 相册副本不会跟着没（r331 真机实证：文件管理器里删干净了、相册里还在）。
@@ -449,6 +567,70 @@ export class MediaHelper {
   private static readonly GALLERY_SYNC_NAME: string = 'gallery-sync.json';
   /** 开关缓存（null = 还没读盘；读不到 / 坏了按默认开） */
   private static gallerySyncDelete: boolean | null = null;
+
+  // r710：待补登相册队列——落盘 JSON，与映射表共用 filesDir 机制
+  private static readonly PENDING_GALLERY_NAME: string = 'gallery-pending.json';
+  private static pendingGallery: PendingGalleryItem[] | null = null;
+  /** 上次弹相册权限申请的时刻（节流，拒绝后 5 分钟内不再弹） */
+  private static lastGalleryPromptAt: number = 0;
+
+  /** r710：懒加载待补登队列（读不到 / 坏了给空表） */
+  private static loadPendingGallery(): PendingGalleryItem[] {
+    if (MediaHelper.pendingGallery !== null) {
+      return MediaHelper.pendingGallery;
+    }
+    const list: PendingGalleryItem[] = [];
+    MediaHelper.pendingGallery = list;
+    const ctx: common.UIAbilityContext | null = MediaHelper.galleryMapContext;
+    if (ctx === null) {
+      return list;
+    }
+    try {
+      const path: string = `${ctx.filesDir}/${MediaHelper.PENDING_GALLERY_NAME}`;
+      const stat: fs.Stat = fs.statSync(path);
+      if (stat.size > 0) {
+        const file: fs.File = fs.openSync(path, fs.OpenMode.READ_ONLY);
+        try {
+          const buf: ArrayBuffer = new ArrayBuffer(stat.size);
+          fs.readSync(file.fd, buf, { offset: 0, length: stat.size });
+          const text: string = new util.TextDecoder().decodeToString(new Uint8Array(buf));
+          const arr: PendingGalleryItem[] = JSON.parse(text) as PendingGalleryItem[];
+          for (const it of arr) {
+            if (it && typeof it.path === 'string' && typeof it.name === 'string' &&
+              it.path.length > 0 && it.name.length > 0) {
+              list.push(it);
+            }
+          }
+        } finally {
+          fs.closeSync(file);
+        }
+      }
+    } catch (e) {
+      // 文件不存在或已损坏：空表重来
+    }
+    return list;
+  }
+
+  /** r710：待补登队列落盘（best-effort） */
+  private static savePendingGallery(): void {
+    const ctx: common.UIAbilityContext | null = MediaHelper.galleryMapContext;
+    const list: PendingGalleryItem[] | null = MediaHelper.pendingGallery;
+    if (ctx === null || list === null) {
+      return;
+    }
+    try {
+      const path: string = `${ctx.filesDir}/${MediaHelper.PENDING_GALLERY_NAME}`;
+      const file: fs.File = fs.openSync(path,
+        fs.OpenMode.CREATE | fs.OpenMode.READ_WRITE | fs.OpenMode.TRUNC);
+      try {
+        fs.writeSync(file.fd, JSON.stringify(list));
+      } finally {
+        fs.closeSync(file);
+      }
+    } catch (e) {
+      logWarn(`待补登队列保存失败: ${(e as Error).message}`);
+    }
+  }
 
   /** 读「同步删除相册副本」开关（默认 true） */
   static getGallerySyncDeleteEnabled(context?: common.UIAbilityContext): boolean {

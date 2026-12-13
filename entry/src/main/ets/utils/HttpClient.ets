@@ -16,10 +16,12 @@
  * - 所有请求的超时统一读设置里的 downloadTimeoutSec（之前是写死的）。
  */
 import http from '@ohos.net.http';
+import fs from '@ohos.file.fs';
+import { BusinessError } from '@ohos.base';
 import { SettingsStore } from '../services/SettingsStore';
 import { SiteSettingsStore, SiteSettings } from '../services/SiteSettingsStore';
 import { logWarn } from './Logger';
-import { originOf, hostOf, registrableDomain, maskUrlPassword } from './UrlUtils';
+import { originOf, hostOf, registrableDomain, maskUrlPassword, isMediaContentType } from './UrlUtils';
 
 /** 错误前缀：上层按前缀判断类型，避免依赖自定义 Error 子类的 instanceof */
 export const ERR_RANGE_UNSUPPORTED: string = 'RANGE_UNSUPPORTED';
@@ -40,6 +42,23 @@ export const ERR_WEBVIEW_UNAVAILABLE: string = 'WEBVIEW_UNAVAILABLE';
  * 真机：用户在应用内按回首页，fetchPlaylistText 整链被误判后台而死）。
  */
 export const ERR_WEBVIEW_DETACHED: string = 'WEBVIEW_DETACHED';
+
+/** r717：流式下载被用户暂停/取消时抛出的错误前缀（区分于网络错误，上层据此走暂停/取消对账） */
+export const ERR_STREAM_PAUSED: string = 'STREAM_PAUSED';
+export const ERR_STREAM_CANCELED: string = 'STREAM_CANCELED';
+
+/**
+ * r717：流式下载的停止决策（每块数据到达时问一次调用方，毫秒级响应暂停/取消）。
+ * 用显式字符串联合类型，不用 any。
+ */
+export type StreamStopDecision = 'pause' | 'cancel' | 'continue';
+
+/** r717：流式下载结果（落盘字节数 + 服务器声明的总大小，-1 表示未知） */
+export interface StreamResult {
+  written: number;
+  total: number;
+  responseCode: number;
+}
 
 /**
  * r519：WebView 不可用错误的统一构造——按应用真实前后台状态决定标记：
@@ -401,6 +420,112 @@ export class HttpClient {
   }
 
   /**
+   * r717：流式下载到磁盘——废弃「整文件拉进内存」的 fetchArrayBufferWithProgress。
+   * 用 requestInStream + on('dataReceive')：每收到一块 ArrayBuffer 立刻 fs.writeSync 落盘，
+   * 内存占用恒定（只留一块数据，通常几十 KB），不随文件大小增长，10MB 以内有保障。
+   *
+   * 每块到达时：
+   *  1. 先问 cb.shouldStop()——用户点暂停/取消后，下一块（毫秒级）就停流并抛对应错误；
+   *  2. fs.writeSync 把这块写进 fd，累计 received；
+   *  3. cb.onChunk() 通知上层刷盘 relationalStore 进度（暂停响应粒度=单块，不再是 4MB）。
+   *
+   * 严格 ArkTS：不用 any、不在运行时改对象结构；停止原因用显式的局部联合类型变量记录。
+   *
+   * @param url 目标地址
+   * @param filePath 落盘路径（调用方保证在沙箱 cacheDir 临时文件）
+   * @param extraHeaders 请求头（浏览器身份）
+   * @param onChunk 每写一块后的回调（收累计字节数，供上层刷盘进度）
+   * @param shouldStop 每块到达时问一次：是否暂停/取消（毫秒级响应）
+   * @param override 超时覆盖
+   */
+  static async streamToFile(url: string, filePath: string,
+    extraHeaders: Record<string, string>,
+    onChunk: (chunkBytes: number, received: number, total: number) => void,
+    shouldStop: () => StreamStopDecision,
+    override?: Timeouts): Promise<StreamResult> {
+    const request: http.HttpRequest = http.createHttp();
+    const t: Timeouts = override ?? HttpClient.timeouts();
+    const file: fs.File = fs.openSync(filePath, fs.OpenMode.READ_WRITE | fs.OpenMode.CREATE | fs.OpenMode.TRUNC);
+    const fd: number = file.fd;
+    // 停止原因：null=继续；'pause'/'cancel'=用户要求中止。用显式联合类型，不用 any。
+    let stopReason: 'pause' | 'cancel' | null = null;
+    let received: number = 0;
+    let total: number = -1;
+    let responseCode: number = -1;
+    let streamErrorMessage: string = '';
+
+    const dataHandler = (chunk: ArrayBuffer): void => {
+      if (stopReason !== null) {
+        return;
+      }
+      // 毫秒级暂停响应：每块数据到达先检查用户操作
+      const decision: StreamStopDecision = shouldStop();
+      if (decision !== 'continue') {
+        stopReason = decision;
+        try { request.destroy(); } catch (e) { /* 已断开则忽略 */ }
+        return;
+      }
+      try {
+        if (chunk.byteLength > 0) {
+          fs.writeSync(fd, chunk);
+          received += chunk.byteLength;
+          onChunk(chunk.byteLength, received, total);
+        }
+      } catch (e) {
+        streamErrorMessage = e instanceof Error ? e.message : `${e}`;
+        try { request.destroy(); } catch (e2) { /* 忽略 */ }
+      }
+    };
+    const progressHandler = (info: http.DataReceiveProgressInfo): void => {
+      if (info.totalSize > 0) {
+        total = info.totalSize;
+      }
+    };
+    const endHandler = (): void => {
+      // 数据全部到达；真正的完成判定在 await requestInStream resolve 后做
+    };
+
+    try {
+      request.on('dataReceive', dataHandler);
+      request.on('dataReceiveProgress', progressHandler);
+      request.on('dataEnd', endHandler);
+      responseCode = await request.requestInStream(url, {
+        method: http.RequestMethod.GET,
+        header: HttpClient.mergeHeaders(HttpClient.defaultHeaders, extraHeaders),
+        expectDataType: http.HttpDataType.ARRAY_BUFFER,
+        connectTimeout: t.connect,
+        readTimeout: t.read
+      });
+      if (responseCode !== 200 && responseCode !== 206) {
+        throw new Error(`HTTP ${responseCode}`);
+      }
+      if (streamErrorMessage.length > 0) {
+        throw new Error(streamErrorMessage);
+      }
+      if (stopReason === 'pause') {
+        throw new Error(`${ERR_STREAM_PAUSED}: 用户暂停`);
+      }
+      if (stopReason === 'cancel') {
+        throw new Error(`${ERR_STREAM_CANCELED}: 用户取消`);
+      }
+      return { written: received, total: total, responseCode: responseCode };
+    } catch (e) {
+      const err: Error = e instanceof Error ? e : new Error(`${e}`);
+      // 暂停/取消错误原样抛出，别被 normalizeError 包成网络错误
+      if (err.message.startsWith(ERR_STREAM_PAUSED) || err.message.startsWith(ERR_STREAM_CANCELED)) {
+        throw err;
+      }
+      throw HttpClient.normalizeError(e as Object);
+    } finally {
+      request.off('dataReceive', dataHandler);
+      request.off('dataReceiveProgress', progressHandler);
+      request.off('dataEnd', endHandler);
+      try { request.destroy(); } catch (e) { /* 忽略 */ }
+      try { fs.closeSync(fd); } catch (e) { /* 忽略 */ }
+    }
+  }
+
+  /**
    * Range 拉取指定字节区间，用于多线程分段下载。
    * 严格校验：必须是 206、Content-Range 起点必须等于 from、返回字节数必须等于区间长度。
    * 任何一个不满足都抛错（前缀见 ERR_* 常量），绝不把不确定的数据交给调用方写盘。
@@ -499,7 +624,12 @@ export class HttpClient {
     }
     const result: ProbeResult = await HttpClient.probeInner(url, extraHeaders, forGrab);
     if (forGrab) {
-      if (result.totalSize >= 0 || result.contentType.length > 0) {
+      // r701 速度包：探针成功判定修正——旧逻辑只要 contentType 非空就算成功，
+      // 而 4xx/5xx 错误页也带 Content-Type（text/html），会把失败的探测算成成功、
+      // 清掉失败连击、熔断永不触发。新判据：拿到真实大小，或是真正的媒体类型
+      // （video/* audio/* m3u8/dash）——text/html 错误页不再算成功。
+      const probeOK: boolean = result.totalSize >= 0 || isMediaContentType(result.contentType);
+      if (probeOK) {
         HttpClient.probeFailStreak.delete(host);
       } else {
         const streak: number = (HttpClient.probeFailStreak.get(host) ?? 0) + 1;
@@ -571,6 +701,15 @@ export class HttpClient {
         connectTimeout: timeout,
         readTimeout: timeout
       });
+      // r701 速度包：探针成功判定修正——Range 探测拿到 4xx/5xx（限流/风控/错误页）
+      // 时，错误页同样带 Content-Type，旧逻辑据此当成“探测成功”，导致熔断永不触发、
+      // 每个坏候选都白探一轮。只有 200/206 才算探测成功并解析响应头。
+      if (response.responseCode !== 200 && response.responseCode !== 206) {
+        if (forGrab) {
+          HttpClient.noteProbeFailure(hostOf(url));
+        }
+        return emptyProbe();
+      }
       const respHeaders: Record<string, string> = response.header as Record<string, string>;
       const result: ProbeResult = HttpClient.probeResultFromHeaders(respHeaders, response.responseCode === 206);
       if (response.responseCode === 206) {

@@ -185,6 +185,21 @@ export class DownloadStore {
     await store.update(values, predicates);
   }
 
+  /**
+   * r717：流式下载每块数据的轻量进度落库——只写 downloaded_size 一列。
+   * 供 HttpClient.streamToFile 的 onChunk 每块触发（fire-and-forget，不阻塞数据流），
+   * 让暂停响应粒度从 4MB 缩小到单个数据块、进度持久化到毫秒级。
+   */
+  async updateProgressBytes(taskId: string, bytes: number): Promise<void> {
+    const store: relationalStore.RdbStore = this.checkInit();
+    const values: relationalStore.ValuesBucket = {
+      downloaded_size: bytes
+    };
+    const predicates: relationalStore.RdbPredicates = new relationalStore.RdbPredicates(TABLE_TASK);
+    predicates.equalTo('id', taskId);
+    await store.update(values, predicates);
+  }
+
   async deleteTask(taskId: string): Promise<void> {
     const store: relationalStore.RdbStore = this.checkInit();
     const taskPredicates: relationalStore.RdbPredicates = new relationalStore.RdbPredicates(TABLE_TASK);

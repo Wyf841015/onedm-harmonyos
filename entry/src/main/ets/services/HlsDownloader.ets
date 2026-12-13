@@ -402,6 +402,23 @@ interface TakeoverState {
   adaptMsTotal: number;
 }
 
+/**
+ * r707：探针接管配方落盘记录（.hls_takeover_recipe_<taskid>.json，任务输出目录，
+ * HlsDownloader 自管，与 .hls_browser_only_marks / .hls_write_truth 同口径——
+ * hlsDoneSegments 的载体是 DownloadStore 任务记录、红线不动，故配方走旁路文件）。
+ * 目的：探针 P7/P1 配方跨进程重启复用——2026-12-13 真机日志 15:03 应用被系统
+ * 回收、15:08 重启后内存 verdict 丢失，已打标任务掉回独立 uTLS 级 403 三连败、
+ * 再回落旁听重跑探针，白耗一轮；落盘后 start 直接 seed verdict、批次边界建
+ * 接管状态直拉。失效回退：接管撞 403 判死即删盘（见 noteTakeoverFailure），
+ * 下轮重新探针挣新配方，绝不把过期配方写死。
+ */
+interface PersistedTakeoverRecipe {
+  taskId: string;
+  /** 落盘时刻（毫秒）：仅作老化保护参考，判活靠 403 判死的失效回退 */
+  savedAt: number;
+  verdict: DiagTakeoverVerdict;
+}
+
 /** r563：接管单片一次尝试（原请求或对冲）的结算结果——对冲竞速用：
  * 任一成功即胜；两者皆败才按原请求错误走 noteTakeoverFailure
  * （对冲本身不计三振/判死）。ms 为自该片起跑至本路结算的耗时。 */
@@ -469,9 +486,12 @@ const TAKEOVER_ADAPT_FAST_AVG_MS: number = 2000;
 /** r563：慢片对冲（hedged request）——接管片在途超此时长未完成，
  * 另起一路重复请求同一片，先完成者胜、败者丢弃。每片至多对冲
  * 1 次；同时在途对冲封顶 TAKEOVER_HEDGE_MAX 路。
- * r565：对冲随并发收敛——阈值放宽到 15 秒、封顶 2 路；并发 ≤2
- * （装播放器匀速拉）时关闭对冲，不另起重复请求惊动限速。 */
-const TAKEOVER_HEDGE_AFTER_MS: number = 15000;
+ * r565：对冲随并发收敛——封顶 2 路；并发 ≤2
+ * （装播放器匀速拉）时关闭对冲，不另起重复请求惊动限速。
+ * r707：阈值由 15 秒收紧到 12 秒——2026-12-13 真机日志慢片单片
+ * 普遍 10–120 秒，15 秒才对冲等于每片白等 3 秒；并发上限不动，
+ * 只把慢片对冲门提前，避免顶高总并发惊动 CDN 限速。 */
+const TAKEOVER_HEDGE_AFTER_MS: number = 12000;
 const TAKEOVER_HEDGE_MAX: number = 2;
 
 /**
@@ -1571,6 +1591,12 @@ export class HlsDownloader {
     // r539：host 标记入场判定（清单 host 命中全局标记 → 本轮跳过试错
     // 级、直入旁听热身+探针；任务级标记已恢复时以任务级为准）
     this.restoreHostGateMark(task);
+    // r707：恢复落盘探针配方——应用重启/进程重建后内存 verdict 丢失，
+    // 把上轮实证的 P7/P1 配方 seed 回静态结论表，令本轮批次边界直接建
+    // 接管状态、跳过「独立 uTLS 403 三连败 + 旁听重跑探针」整轮（2026-12-13
+    // 15:08 真机日志那一轮白耗即此因）。配方撞 403 判死会被删盘，下轮
+    // 自动重跑探针挣新配方，不固化过期结论。
+    this.restoreTakeoverRecipe(task);
     // r552：路线判死轮界复位——接管/旁听的软判死是「上一轮」的结论，
     // 不是终身判决：判死多由瞬时故障攒下（接管三振混着单片地址失效
     // 与一次 body 超时、旁听扫掠卡在别的分片连坐等待者），新一轮
@@ -2429,6 +2455,15 @@ export class HlsDownloader {
           this.setParkedWait(task, true);
           let noProgressPasses: number = 0;
           let backoffMs: number = 2000;
+          // r705+：前台宿主僵死自愈——补片泵连续多轮「未就绪、未发出抓取」
+          // （各级回 WEBVIEW_DETACHED / 会话已关闭 / 宿主已分离，抓取根本没
+          // 发出去）时，现实机实证会卡到用户手动「暂停→继续」才恢复：那一步
+          // 的本质是 endPassive 清死会话、下一轮 startSession 重新导航宿主页+
+          // 起播。这里把同一动作自动化，对所有走旁听补片的站通用；带次数上
+          // 限防死循环，补到片即清零。后台有 r556 自愈分支，这里只管前台。
+          let notReadyStreak: number = 0;
+          let hostRebuildCount: number = 0;
+          const HOST_REBUILD_MAX: number = 3;
           while ((this.parkedSegs.get(task.id)?.size ?? 0) > 0) {
             if (this.cancelFlags.has(task.id) || this.pauseFlags.has(task.id)) {
               task.downloadedSize = written;
@@ -2453,16 +2488,32 @@ export class HlsDownloader {
               }
               if (res.filled > 0) {
                 noProgressPasses = 0;
+                notReadyStreak = 0;
                 backoffMs = 2000;
               } else if (res.realAttempt) {
                 noProgressPasses++;
+                notReadyStreak = 0;
                 if (noProgressPasses >= 6) {
                   throw this.parkedErrors.get(task.id) ??
                     new Error(`${ERR_WEBVIEW_UNAVAILABLE}: 挂起分片补抓无进展`);
                 }
                 backoffMs = Math.min(backoffMs * 2, 30000);
               } else {
+                // r705+：前台连续 3 轮未就绪（抓取没发出去）= 宿主僵死，
+                // 自动重建一次宿主（等价于用户手动暂停→继续）。
+                notReadyStreak++;
                 backoffMs = Math.min(backoffMs * 2, 30000);
+                if (notReadyStreak >= 3 && WebViewFetcher.isAppForeground() &&
+                  hostRebuildCount < HOST_REBUILD_MAX) {
+                  hostRebuildCount++;
+                  notReadyStreak = 0;
+                  logWarn(`挂起补片：任务 ${task.id} 连续未就绪、宿主疑似僵死——自动重建宿主（第 ${hostRebuildCount}/${HOST_REBUILD_MAX} 次，等价于暂停→继续）`);
+                  // 先尝试 onActive 再激活（分离时抛错即分离信号），再清死会话：
+                  // 下一轮 startSession 会重新导航宿主页 + 起播，补齐这几片。
+                  SniffHost.reactivate();
+                  CdpPassiveSniffer.stopSession(task.id);
+                  backoffMs = 2000;
+                }
               }
             } else {
               backoffMs = 2000;
@@ -4336,6 +4387,22 @@ export class HlsDownloader {
   }
 
   /**
+   * r707：start() 起步把落盘的探针配方 seed 回 CdpPassiveSniffer 静态结论表。
+   * 只 seed，不改 browserOnly/hostGate 集合——配方是「判读接管」的凭据，
+   * 入口顺序仍由标记决定；批次边界 maybeStartTakeover 读到 verdict 即建
+   * 接管状态（原样复用判读逻辑，含 r564 主机改写、r535 死亡分级）。
+   * 读不到/老化由 loadTakeoverRecipe 兜底，全程不影响普通站点。
+   */
+  private restoreTakeoverRecipe(task: DownloadTaskInfo): void {
+    const rec: PersistedTakeoverRecipe | null = this.loadTakeoverRecipe(task);
+    if (!rec) {
+      return;
+    }
+    CdpPassiveSniffer.seedVerdict(task.id, rec.verdict);
+    logInfo(`HLS：任务 ${task.id} 从落盘恢复探针配方（P7=${rec.verdict.p7Status} P1=${rec.verdict.p1Status}，存于 ${new Date(rec.savedAt).toLocaleString()}），本轮免重跑探针直接判读接管`);
+  }
+
+  /**
    * r535：start() 起步恢复落盘标记——命中则本轮直接按已打标顺序起步
    * （清单 uTLS 前置、分片直走 uTLS，r534 口径），不再重付双 403 发现
    * 与退避的代价（2026-12-09 22:07 真机：重启续传先白等退避 3 分钟）。
@@ -4365,6 +4432,88 @@ export class HlsDownloader {
     const ids: Set<string> = this.loadBrowserOnlyMarks(task);
     if (ids.delete(task.id)) {
       this.writeBrowserOnlyMarks(task);
+    }
+    // r707：任务完成/删除时一并清落盘探针配方（本方法正是这两个时机的
+    // 统一清理入口），防陈旧配方在任务 id 复用时误导新任务。
+    this.deleteTakeoverRecipe(task);
+  }
+
+  /** r707：接管配方落盘文件路径（任务输出目录，按任务 id 一份）。 */
+  private static takeoverRecipePath(task: DownloadTaskInfo): string {
+    return `${HlsDownloader.taskDirOf(task)}/.hls_takeover_recipe_${task.id}.json`;
+  }
+
+  /**
+   * r707：落盘探针 P7/P1 配方——与 r539 verdict 逐字同结构，外加落盘时刻。
+   * 只在 maybeStartTakeover 建成接管状态（探针实证 2xx）时写，探针不过/判死
+   * 一律不落盘。写失败只影响重启提速、不影响本轮，静默（防刷屏）。
+   */
+  private persistTakeoverRecipe(task: DownloadTaskInfo, verdict: DiagTakeoverVerdict): void {
+    try {
+      const rec: PersistedTakeoverRecipe = {
+        taskId: task.id,
+        savedAt: Date.now(),
+        verdict: verdict
+      };
+      const f: fs.File = fs.openSync(HlsDownloader.takeoverRecipePath(task),
+        fs.OpenMode.CREATE | fs.OpenMode.TRUNC | fs.OpenMode.READ_WRITE);
+      try {
+        fs.writeSync(f.fd, JSON.stringify(rec));
+      } finally {
+        fs.closeSync(f);
+      }
+      logInfo(`HLS：任务 ${task.id} 探针配方已落盘（P7=${verdict.p7Status} P1=${verdict.p1Status}，重启后免重跑探针）`);
+    } catch (e) {
+      // 落盘失败只影响跨重启提速，本轮行为不变
+    }
+  }
+
+  /**
+   * r707：读回落盘配方——文件不在/内容坏/任务对不上/超过老化上限 → null。
+   * 老化上限 24 小时：令牌/Cookie 时效远短于此，旧配方重启后撞 403 会走
+   * 失效回退重跑探针；设上限只为防陈年配方长期误导，不当作判活依据。
+   */
+  private loadTakeoverRecipe(task: DownloadTaskInfo): PersistedTakeoverRecipe | null {
+    try {
+      const path: string = HlsDownloader.takeoverRecipePath(task);
+      const st: fs.Stat = fs.statSync(path);
+      if (st.size <= 0 || st.size > 16384) {
+        return null;
+      }
+      const f: fs.File = fs.openSync(path, fs.OpenMode.READ_ONLY);
+      let text: string = '';
+      try {
+        const buf: ArrayBuffer = new ArrayBuffer(st.size);
+        fs.readSync(f.fd, buf);
+        text = new util.TextDecoder().decodeToString(new Uint8Array(buf));
+      } finally {
+        fs.closeSync(f);
+      }
+      const rec = JSON.parse(text) as PersistedTakeoverRecipe;
+      if (rec.taskId !== task.id || typeof rec.savedAt !== 'number' ||
+        !rec.verdict || typeof rec.verdict.p7Status !== 'number' ||
+        typeof rec.verdict.p1Status !== 'number' ||
+        !rec.verdict.playerHeaders || typeof rec.verdict.utlsUa !== 'string' ||
+        typeof rec.verdict.utlsReferer !== 'string' || typeof rec.verdict.utlsCookie !== 'string' ||
+        typeof rec.verdict.playerHost !== 'string' || typeof rec.verdict.playlistHost !== 'string' ||
+        typeof rec.verdict.probeSegIndex !== 'number') {
+        return null;
+      }
+      if (Date.now() - rec.savedAt > 24 * 60 * 60 * 1000) {
+        return null;
+      }
+      return rec;
+    } catch (e) {
+      return null;
+    }
+  }
+
+  /** r707：删落盘配方（任务完成/删除/接管判死失效回退时调，删不掉不阻塞）。 */
+  private deleteTakeoverRecipe(task: DownloadTaskInfo): void {
+    try {
+      fs.unlinkSync(HlsDownloader.takeoverRecipePath(task));
+    } catch (e) {
+      // 文件不在就不管
     }
   }
 
@@ -4567,6 +4716,9 @@ export class HlsDownloader {
       // 旧结论永久堵死。
       this.takeoverDeadTasks.add(task.id);
       this.takeoverDiedAtMs.set(task.id, Date.now());
+      // r707：探针实证两路线都不过（含落盘恢复的那份已失效）——删盘，
+      // 下次重启重跑探针，不再拿死结论反复判读。
+      this.deleteTakeoverRecipe(task);
       logInfo(`直拉接管：探针结论 P7=${verdict.p7Status} P1=${verdict.p1Status}，两条直拉路线均未过，本任务纯旁听走完`);
       return;
     }
@@ -4624,6 +4776,10 @@ export class HlsDownloader {
       adaptMsTotal: 0
     };
     this.takeoverStates.set(task.id, state);
+    // r707：接管成立即落盘配方——这是探针实证（P7/P1 2xx）的可信样本，
+    // 供本任务重启后续传直接复用。判死/完成时删盘（见 noteTakeoverFailure
+    // 与 clearPersistedBrowserOnlyMark），不固化过期结论。
+    this.persistTakeoverRecipe(task, verdict);
     const hostText: string = usePlayerHost
       ? `，host=${playerHost}（播放器主机，清单 ${playlistHost}）`
       : (playlistHost.length > 0 ? `，host=${playlistHost}` : '');
@@ -4714,7 +4870,7 @@ export class HlsDownloader {
         // （接管单片无重试，证书放宽重试在 Go 内、由 CERT_RELAXED
         // 另行记账）。慢片单独一行，正常片只进聚合（每 50 片速率行
         // 带均时/最大/慢片数），不刷屏。
-        // r563：取片改竞速结构——原请求先跑，超 15 秒未完成且对冲（r565：并发 ≤2 时不对冲）
+        // r563：取片改竞速结构——原请求先跑，超 12 秒未完成且对冲（r565：并发 ≤2 时不对冲；r707：阈值 15→12 秒）
         // 名额未满时另起一路对冲（同片重复请求），先成功者胜、败者
         // 结果丢弃；两者皆败才按原请求错误记账（对冲不计三振）。
         // 两路都 deferAccounting（不自行计 downloadedSize/限速），
@@ -4998,6 +5154,9 @@ export class HlsDownloader {
     this.takeoverDeadTasks.add(task.id);
     this.takeoverDiedAtMs.set(task.id, Date.now());
     this.takeoverStates.delete(task.id);
+    // r707：失效回退——这条配方（可能是上轮落盘恢复的）撞 HTTP 403 实答判死，
+    // 说明令牌/指纹门已变，删盘让下次重启重新跑探针挣新配方，不复用死结论。
+    this.deleteTakeoverRecipe(task);
     logWarn(`直拉接管失败，退回旁听：${err.message}（任务 ${task.id}，接管已下 ${state.done} 片，剩余分片由旁听按已下集合续抄）`);
   }
 
@@ -5783,6 +5942,20 @@ export class HlsDownloader {
       const tailBlocker: Error | null = this.browserPageBlocker();
       if (tailBlocker) {
         logInfo(`分片 ${seg.index} 浏览器兜底尾巴预检未过（${tailBlocker.message}），跳过浏览器页各级`);
+        // r708：消除首轮「假失败」——browserOnly/hostGate 任务的普通路线
+        //（Aria2/原生/uTLS）在浏览器门 CDN 上注定 403，唯一活路是浏览器链；
+        // 此刻浏览器页各级被整体跳过、旁听会话可能还在热身、探针结论尚未
+        // 落账，兜底链于是带着原生 403 抛出。这处 403 是「没有走成浏览器
+        // 链」的假象，不是路线判死：若原样抛出，首批判在探针 P7=200 落账
+        // 之前判死整个任务，只能等 71 秒自动重试命中标记才成功（2026-12-13
+        // 15:38:54 实证）。改：已打标任务且 lastError 非 park 类时，把它换成
+        // 挂起信号（park 类），convertParkedErrors 据此转挂起待补，任务继续
+        // 跑、探针/接管起来后由补片链补回，不再误报失败。普通任务与真实
+        // 门控判死（401/403 且浏览器链在场并实答）口径一概不变。
+        if ((this.browserOnlyTasks.has(task.id) || this.hostGateTasks.has(task.id)) &&
+          lastError && !HlsDownloader.isParkClassError(lastError)) {
+          lastError = tailBlocker;
+        }
       }
       if (WebViewFetcher.hasWebController() && !tailBlocker) {
         // r515：先等 WebView 重新挂载（回前台续传竞态）。
@@ -5820,6 +5993,14 @@ export class HlsDownloader {
       }
     }
     if (lastError) {
+      // r708：park 类错误（上面兜底尾巴整体跳过时换上的挂起信号）必须
+      // 原样抛出——convertParkedErrors 只认 message 前缀，一旦包装成
+      // 「分片 N 各路线均失败: …」前缀就被破坏、认不出、误判成任务失败。
+      // 原样抛出的挂起信号会被转进挂起集待补，任务继续跑（探针/接管
+      // 起来后补回），消除首轮假失败。非 park 类维持原包装口径不变。
+      if (HlsDownloader.isParkClassError(lastError)) {
+        throw lastError;
+      }
       // r579：终局错误拼已试路线清单（r558 归因口径）：Aria2 错误在手
       // 且与 lastError 不同源时一并带上，不再只剩一句 Internal error。
       if (aria2Error && aria2Error.message !== lastError.message) {

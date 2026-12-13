@@ -183,6 +183,7 @@ export struct Settings {
   @State autoRetry: boolean = true;
   @State retryCount: number = 3;
   @State retryCountText: string = '3';
+  @State networkSwitchReconnect: boolean = true;
   @State retryIntervalSec: number = 5;
   @State retryIntervalText: string = '5';
   @State downloadTimeoutSec: number = 30;
@@ -288,6 +289,7 @@ export struct Settings {
     this.autoRetry = s.autoRetry;
     this.retryCount = s.retryCount;
     this.retryCountText = `${s.retryCount}`;
+    this.networkSwitchReconnect = s.networkSwitchReconnect;
     this.retryIntervalSec = s.retryIntervalSec;
     this.retryIntervalText = `${s.retryIntervalSec}`;
     this.downloadTimeoutSec = s.downloadTimeoutSec;
@@ -538,7 +540,10 @@ export struct Settings {
           this.toggleRow('下载失败自动重试', this.autoRetry, (v: boolean) => {
             this.autoRetry = v;
           })
-          Text('自动重试次数').fontSize(15).fontColor(Theme.text())
+          this.toggleRow('切网自动重连', this.networkSwitchReconnect, (v: boolean) => {
+            this.networkSwitchReconnect = v;
+          })
+          Text('自动重试次数（0=不重试，-1=无限）').fontSize(15).fontColor(Theme.text())
           TextInput({ text: this.retryCountText, placeholder: '3' }).height(44).borderRadius(22).padding({ left: 16, right: 16 })
             .onChange((value: string) => {
               this.retryCountText = value;
@@ -1449,6 +1454,7 @@ export struct Settings {
     s.autoRetry = this.autoRetry;
     s.retryCount = this.retryCount;
     s.retryIntervalSec = this.retryIntervalSec;
+    s.networkSwitchReconnect = this.networkSwitchReconnect;
     s.downloadTimeoutSec = this.downloadTimeoutSec;
     s.deleteLinksAfterDays = this.deleteLinksAfterDays;
     s.deleteOnlyFinished = this.deleteOnlyFinished;

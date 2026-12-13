@@ -35,6 +35,7 @@ import { Scheduler } from '../services/Scheduler';
 import { Immersive } from '../services/Immersive';
 import { LightSensor } from '../services/LightSensor';
 import { PublicDownloadDir } from '../services/PublicDownloadDir';
+import { MediaHelper } from '../services/MediaHelper';
 import { DownloadNotifier } from '../services/DownloadNotifier';
 import { logError, logInfo, logWarn, initLogger } from '../utils/Logger';
 import { CrashRecorder } from '../utils/CrashRecorder';
@@ -369,6 +370,20 @@ export default class EntryAbility extends UIAbility {
     Immersive.applyCurrent(this.context);
     // r231：回到前台时自动续传“因应用切后台、WebView 不可用而暂停”的任务
     DownloadEngine.getInstance().resumeWebViewPausedTasks();
+    // r710：回到前台有 UI 上下文了，把后台转完码但因无相册权限而未登记的
+    // 视频/图片补登进系统相册（后台申请相册权限会抛 Common inner error 且不弹窗）
+    // r715：补登成功后必须再跑一次去重——补登那一刻 file 才第一次有相册映射，
+    // 下载完成时的 collapse 因 hasGalleryCopy=false 没搬正本，公共副本一直留着；
+    // 若补登后不再去重，就会出现「相册一份 + onedm 下载目录一份」双份。
+    // dedupeLegacyGalleryVideos 幂等（搬过的 filePath 已不在公共目录，自动跳过），
+    // 只搬「已完成 mp4 + 公共目录 + 相册映射存在」的任务，绝不删用户唯一副本。
+    MediaHelper.flushPendingGallery(this.context).then((): void => {
+      DownloadEngine.getInstance().dedupeLegacyGalleryVideos().catch(() => {
+        // best-effort，失败保留原状
+      });
+    }).catch(() => {
+      // 内部已逐项兜底，这里只吞掉未预期的异常
+    });
   }
 
   onBackground(): void {

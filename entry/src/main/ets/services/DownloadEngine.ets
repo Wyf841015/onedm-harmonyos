@@ -18,6 +18,7 @@
  */
 import fs from '@ohos.file.fs';
 import connection from '@ohos.net.connection';
+import { BusinessError } from '@ohos.base';
 import { DownloadTaskInfo, ProgressEvent, SegmentInfo, SegmentStatus, TaskStatus } from '../models/DownloadTask';
 import { DownloadStore } from './DownloadStore';
 import { HlsDownloader, ERR_HOST_BUSY } from './HlsDownloader';
@@ -31,7 +32,7 @@ import { BackgroundRunner } from './BackgroundRunner';
 import { MediaHelper } from './MediaHelper';
 import { MediaConverter } from './MediaConverter';
 import promptAction from '@ohos.promptAction';
-import { HttpClient, ERR_RANGE_UNSUPPORTED, ERR_SHORT_READ, ERR_REMOTE_CHANGED, ERR_WEBVIEW_UNAVAILABLE } from '../utils/HttpClient';
+import { HttpClient, StreamResult, StreamStopDecision, ERR_RANGE_UNSUPPORTED, ERR_SHORT_READ, ERR_REMOTE_CHANGED, ERR_WEBVIEW_UNAVAILABLE, ERR_STREAM_PAUSED, ERR_STREAM_CANCELED } from '../utils/HttpClient';
 import { WebViewFetcher } from './WebViewFetcher';
 import { guessFileName, sanitizeFileName, isM3u8ContentType, maskUrlPassword, resolveUrl, isHashLikeName, isGenericMediaName, fallbackMediaName, hostOf } from '../utils/UrlUtils';
 import { TaskMetricsStore, MetricEvent } from './TaskMetricsStore';
@@ -76,6 +77,10 @@ export class DownloadEngine {
   private static instance: DownloadEngine | null = null;
   private store: DownloadStore | null = null;
   private context: Context | null = null;
+  // r705 切网自动重连：网络监听对象 + 上一次网络句柄 id + 待执行自动重试的定时器。
+  private netConn: connection.NetConnection | null = null;
+  private lastNetId: number = -1;
+  private retryTimers: Map<string, number> = new Map<string, number>();
   private tasks: Map<string, DownloadTaskInfo> = new Map<string, DownloadTaskInfo>();
   private running: Set<string> = new Set<string>();
   private pauseFlags: Set<string> = new Set<string>();
@@ -161,6 +166,9 @@ export class DownloadEngine {
     BrowserGateHosts.init(context);
     this.store = DownloadStore.getInstance();
     await this.store.init(context);
+    // r705：切网自动重连——注册系统网络监听。Wi-Fi↔流量切换时 netLost→netAvailable，
+    // 网络恢复立即叫醒「等待退避重试」的任务，别干等 60~900s 的 403 长间隔。
+    this.setupNetworkListener();
     // 列表不读清单正文（省内存），HLS 任务启动前再按 id 补读
     const tasks: DownloadTaskInfo[] = await this.store.getAllTasks(false);
     for (const task of tasks) {
@@ -520,14 +528,24 @@ export class DownloadEngine {
     // 去签名 query/fragment（签名参数每轮变化，全串比对拦不住）。同键任务
     // 进行中/排队/暂停/已完成 → 返回既有任务不新建；失败/取消允许重建。
     const dedupeKey: string = DownloadEngine.normalizedUrlKey(url);
-    if (dedupeKey.length > 0) {
+    // r711：清单正文指纹——同一份 HLS 清单的 master/qc 变体 URL path 不同、
+    // r580 的 URL 键挡不住；正文指纹相同即同一视频，补齐这层去重。
+    const dedupeFp: string = DownloadEngine.playlistFingerprint(playlistText);
+    if (dedupeKey.length > 0 || dedupeFp.length > 0) {
       for (const existing of this.tasks.values()) {
         if (existing.status === TaskStatus.FAILED ||
           existing.status === TaskStatus.CANCELED) {
           continue;
         }
-        if (DownloadEngine.normalizedUrlKey(existing.url) === dedupeKey) {
-          logInfo(`入队去重：同址任务已存在（${existing.fileName}，状态=${existing.status}），跳过新建`);
+        // r711：同址 URL（r580）或同清单正文（r711）任一命中即判重复。
+        // 清单指纹只在两边都拿到正文时才比，避免空串互相撞。
+        const sameUrl: boolean = dedupeKey.length > 0 &&
+          DownloadEngine.normalizedUrlKey(existing.url) === dedupeKey;
+        const sameList: boolean = dedupeFp.length > 0 &&
+          DownloadEngine.playlistFingerprint(existing.playlistText) === dedupeFp;
+        if (sameUrl || sameList) {
+          logInfo(`入队去重：同址/同清单任务已存在（${existing.fileName}，状态=${existing.status}，${
+            sameList ? '清单指纹' : '同址'}），跳过新建`);
           if (existing.status === TaskStatus.COMPLETED) {
             this.dedupeSkipStart.add(existing.id);
           }
@@ -862,6 +880,37 @@ export class DownloadEngine {
     }
     return `${noQuery.substring(0, schemeEnd).toLowerCase()}://` +
       `${rest.substring(0, slash).toLowerCase()}${rest.substring(slash)}`;
+  }
+
+  /**
+   * r711：清单正文指纹——同一份 HLS 清单的多个变体 URL（master / qc/ 子目录）
+   * path 不同，r580 的 URL 键挡不住，但正文相同即同一个流（真机连点抓取导致
+   * 同一视频建了两个任务、一个完成一个还在下、两条通知并存的根因）。
+   * 取「非 # 开头的行」（分片路径）拼指纹，去 query 签名（每次签发会变）；
+   * 多画质各有独立清单、正文不同，绝不会误伤用户主动选的两个画质。
+   * 非 HLS / 清单正文没拿到 → 返回空串，退回 r580 的 URL 键判定。
+   */
+  private static playlistFingerprint(playlistText: string | undefined): string {
+    const text: string = (playlistText ?? '').trim();
+    if (!text.startsWith('#EXTM3U')) {
+      return '';
+    }
+    const lines: string[] = text.split('\n');
+    let sig: string = '';
+    let count: number = 0;
+    for (const raw of lines) {
+      const line: string = raw.trim();
+      if (line.length === 0 || line.startsWith('#')) {
+        continue;
+      }
+      const q: number = line.indexOf('?');
+      sig += `${q > 0 ? line.substring(0, q) : line}|`;
+      count++;
+      if (count >= 40) {
+        break;
+      }
+    }
+    return count > 0 ? `${count}:${sig}` : '';
   }
 
   async startTask(taskId: string): Promise<void> {
@@ -1354,6 +1403,8 @@ export class DownloadEngine {
       return;
     }
     this.pauseFlags.add(taskId);
+    // r717：置任务对象标志，流式下载 dataReceive 回调下一块即读到并停流（毫秒级暂停）
+    task.isPaused = true;
     // m3u8 也要通知 HLS 下载器停下
     HlsDownloader.getInstance().pause(taskId);
     // r465：直链任务同步掐断在途的 Aria2 下载（约 1 秒断流，不再后台下完）；
@@ -1581,6 +1632,9 @@ export class DownloadEngine {
     this.resumeRequested.delete(taskId);
     this.cancelFlags.add(taskId);
     this.pauseFlags.add(taskId);
+    // r717：置任务对象标志，流式下载 dataReceive 回调下一块即读到并停流（毫秒级）
+    task.isCanceled = true;
+    task.isPaused = true;
     HlsDownloader.getInstance().cancel(taskId);
     // r465：直链任务同步掐断在途的 Aria2 下载（同 pauseTask 口径）
     this.cancelDirectAria2Run(taskId);
@@ -2519,13 +2573,24 @@ export class DownloadEngine {
       // 直置 FAILED 的路径历来不发通知，本次不动）。
       const noMediaTerminal: boolean = this.pageNoMediaTasks.has(task.id) ||
         error === ERR_PAGE_NO_MEDIA;
+      // r705：retryCount < 0 表示「无限重试」（1DM 永不放弃，弱网/风控更扛）。
+      // 403 仍走长间隔退避，不会因为无限而把封禁拖长。
+      const unlimited: boolean = settings.retryCount < 0;
       const willAutoRetry: boolean = settings.autoRetry && !noMediaTerminal &&
-        task.failCount <= settings.retryCount;
+        (unlimited || task.failCount <= settings.retryCount);
       if (willAutoRetry) {
-        const baseSec: number = Math.max(5, settings.retryIntervalSec);
-        const backoff: number = Math.min(300, baseSec * Math.pow(2, Math.min(task.failCount - 1, 4)));
-        logInfo(`自动重试 ${task.fileName}，${backoff} 秒后（第 ${task.failCount}/${settings.retryCount} 次）`);
-        setTimeout(() => {
+        // r701 速度包：按失败类型分流退避——429 线性退避、403 长间隔、其余指数退避，
+        // 统一叠加 ±20% 抖动防多任务雷群。详见 retryDelaySec。
+        const backoff: number = DownloadEngine.retryDelaySec(task.failCount, error, settings.retryIntervalSec);
+        const countLabel: string = unlimited ? '无限' : `${settings.retryCount}`;
+        logInfo(`自动重试 ${task.fileName}，${backoff} 秒后（第 ${task.failCount}/${countLabel} 次，原因 ${DownloadEngine.retryReasonOf(error)}）`);
+        // r705：存定时器句柄——切网时可提前叫醒；触发后从表里清掉
+        const oldTimer: number | undefined = this.retryTimers.get(task.id);
+        if (oldTimer !== undefined) {
+          clearTimeout(oldTimer);
+        }
+        const timer: number = setTimeout(() => {
+          this.retryTimers.delete(task.id);
           const t: DownloadTaskInfo | undefined = this.tasks.get(task.id);
           if (t && t.status === TaskStatus.FAILED) {
             this.retryTask(task.id, false).catch((e: Error) => {
@@ -2533,6 +2598,7 @@ export class DownloadEngine {
             });
           }
         }, backoff * 1000);
+        this.retryTimers.set(task.id, timer);
       } else {
         if (settings.autoRetry && !noMediaTerminal) {
           logWarn(`自动重试已达上限（${settings.retryCount} 次），停止重试: ${task.fileName}`);
@@ -2542,6 +2608,47 @@ export class DownloadEngine {
         });
       }
     }
+  }
+
+  /**
+   * r701 速度包：按失败类型计算任务级自动重试间隔（秒）。
+   * 依据《1DM-vs-OneDM-逆向对比表》§一「重试/429/403」实证：
+   *  - 429（限流）：线性退避 10s × 次数，封顶 300s（1DM 口径）。
+   *  - 403（风控/限速）：长间隔 60 → 300 → 900s，封顶 900s——等太短只会拖长封禁。
+   *  - 其它：沿用原指数退避（基数 retryIntervalSec，5→10→20…封顶 300s）。
+   * 三条路统一叠加 ±20% 抖动，避免多任务被同一站点限流后同时重试形成雷群。
+   * @param failCount 当前失败次数（从 1 起）
+   * @param error 失败错误原文（HTTP 429 / HTTP 403 从这里识别）
+   * @param baseIntervalSec 设置的重试基数（retryIntervalSec）
+   */
+  private static retryDelaySec(failCount: number, error: string, baseIntervalSec: number): number {
+    const n: number = Math.max(1, failCount);
+    let base: number;
+    if (error.indexOf('HTTP 429') >= 0) {
+      // 线性退避：10s × 次数，封顶 300s
+      base = Math.min(300, 10 * n);
+    } else if (error.indexOf('HTTP 403') >= 0) {
+      // 403 长间隔：第1次60s、第2次300s、第3次及以后900s
+      base = n <= 1 ? 60 : (n === 2 ? 300 : 900);
+    } else {
+      // 普通失败：指数退避，封顶 300s
+      const b: number = Math.max(5, baseIntervalSec);
+      base = Math.min(300, b * Math.pow(2, Math.min(n - 1, 4)));
+    }
+    // ±20% 抖动，取整秒、至少 1s
+    const jitter: number = 0.8 + Math.random() * 0.4;
+    return Math.max(1, Math.round(base * jitter));
+  }
+
+  /** 重试原因短标签（仅用于日志）——从错误原文识别 HTTP 码 */
+  private static retryReasonOf(error: string): string {
+    if (error.indexOf('HTTP 429') >= 0) {
+      return '429限流(线性退避)';
+    }
+    if (error.indexOf('HTTP 403') >= 0) {
+      return '403风控(长间隔)';
+    }
+    return '普通失败(指数退避)';
   }
 
   private async persistTask(task: DownloadTaskInfo): Promise<void> {
@@ -2943,59 +3050,255 @@ export class DownloadEngine {
     }
   }
 
-  /** 不可续传链接：单次整文件拉取 */
+  /**
+   * r717：不可续传链接——流式整文件下载（废弃整文件进内存）。
+   *
+   * 三条硬要求：
+   *  1. requestInStream + on('dataReceive') 每块 ArrayBuffer 立即 fs.writeSync 到沙箱 cacheDir
+   *     临时文件，内存恒定（只留一块，十几 KB），不再把整个文件读进 ArrayBuffer；
+   *  2. 每块到达先看 task.isPaused / task.isCanceled（毫秒级暂停），并把进度刷进 relationalStore；
+   *  3. 下载与校验全在 cacheDir 内完成，仅在最终成功后流式拷贝（copyFileSync）到目标路径
+   *     （公共目录或沙箱正本），失败/暂停绝不污染用户可见的最终文件。
+   *
+   * 不支持 Range 的链接无法断点续传，所以暂停后恢复=重新流式下载（覆盖临时文件）——这是
+   * 协议层面的固有限制，不是实现缺陷。已下载但没下完的临时文件不写进最终路径。
+   */
   private async downloadSingleShot(task: DownloadTaskInfo): Promise<void> {
+    // 进入即清掉上一次可能残留的运行控制位（重下/续跑都从头开始）
+    task.isPaused = false;
+    task.isCanceled = false;
     if (this.pauseFlags.has(task.id) || this.cancelFlags.has(task.id)) {
       return;
+    }
+    if (!this.context) {
+      throw new Error('下载上下文未初始化');
     }
     // 统一走 HttpClient 的请求头出口：自定义 UA / Cookie / Referer 与分段下载保持一致
     const headers: Record<string, string> = HttpClient.downloadHeaders(
       task.referer, task.cookies, task.additionalHeaders, task.url);
     const timeoutMs: number = Math.max(30000, SettingsStore.getInstance().downloadTimeoutSec * 1000);
-    const onProgress = (received: number): void => {
-      task.downloadedSize = received;
-      this.emitProgress(task, false);
-    };
-    let buffer: ArrayBuffer;
+    // ①沙箱 cacheDir 临时文件：所有下载/校验都在这里完成，不碰最终路径
+    const tempPath: string = `${this.context.cacheDir}/single_${task.id}.tmp`;
     try {
-      buffer = await HttpClient.fetchArrayBufferWithProgress(task.url, headers, onProgress,
+      fs.mkdirSync(this.context.cacheDir, true);
+    } catch (e) {
+      // cacheDir 一定存在，mkdir 只是保险
+    }
+
+    // db 进度刷盘串行化：同一时刻只允许一个 update 在飞；飞行期间的新进度记在
+    // pendingBytes，写完后再补一次，保证最后一块的进度一定落库（块太密也压不垮 DB）。
+    // 先声明，供下面 handleChunk 闭包调用（避免前向引用）。
+    let dbFlushing: boolean = false;
+    let pendingBytes: number = -1;
+    const store: DownloadStore | null = this.store;
+    const dbFlushFlush = (): void => {
+      pendingBytes = task.downloadedSize;
+      if (dbFlushing || store === null) {
+        return;
+      }
+      dbFlushing = true;
+      const bytes: number = pendingBytes;
+      pendingBytes = -1;
+      store.updateProgressBytes(task.id, bytes).catch(() => {
+        // 落库失败不影响下载本身，下一块会再写
+      }).finally(() => {
+        dbFlushing = false;
+        // 飞行期间攒了新进度 → 再刷一次
+        if (pendingBytes >= 0) {
+          dbFlushFlush();
+        }
+      });
+    };
+
+    // ②每块回调：毫秒级暂停/取消检查 + 进度刷盘。严格 ArkTS：用独立函数，不用对象字面量。
+    const handleChunk = (chunkBytes: number, received: number, total: number): void => {
+      task.downloadedSize = received;
+      if (total > 0 && task.totalSize < total) {
+        task.totalSize = total;
+      }
+      this.emitProgress(task, false);
+      // r717：每块都触发一次轻量进度落库（只写 downloaded_size 一列），不阻塞数据流。
+      dbFlushFlush();
+    };
+    const checkStop = (): StreamStopDecision => {
+      if (task.isCanceled || this.cancelFlags.has(task.id)) {
+        return 'cancel';
+      }
+      if (task.isPaused || this.pauseFlags.has(task.id)) {
+        return 'pause';
+      }
+      return 'continue';
+    };
+
+    let result: StreamResult;
+    try {
+      result = await HttpClient.streamToFile(task.url, tempPath, headers, handleChunk, checkStop,
         { connect: 30000, read: timeoutMs });
     } catch (e) {
       const err: Error = e instanceof Error ? e : new Error(`${e}`);
-      // 原生被 CDN 拦（连接挂住直到超时 / 403）且浏览器页还在：改走 WebView 再拉一次（浏览器指纹）
+      const paused: boolean = err.message.startsWith(ERR_STREAM_PAUSED);
+      const canceled: boolean = err.message.startsWith(ERR_STREAM_CANCELED);
+      if (canceled) {
+        // 取消：临时文件删掉，不污染最终路径；上层 startTask 尾巴按 cancelFlags 对账
+        this.removeTempQuietly(tempPath);
+        return;
+      }
+      if (paused) {
+        // 暂停：保留临时文件（下次恢复会覆盖重下），落到已下载字节；上层按 pauseFlags 对账
+        await this.persistTask(task);
+        return;
+      }
+      // 原生被 CDN 拦（连接挂住直到超时 / 403）且浏览器页还在：改走 WebView 再拉一次（浏览器指纹）。
+      // WebViewFetcher 只有整文件接口，这条兜底仍进内存；它是极少数被 CDN 按指纹拦的场景，
+      // 主路径（上面的流式）才是常规路径，符合「内存恒定」的设计目标。
       if ((HttpClient.isConnectionError(err) || HttpClient.is403(err)) && WebViewFetcher.hasWebController()) {
-        logWarn(`单次下载原生拉取失败（${err.message}），改走 WebView: ${maskUrlPassword(task.url).substring(0, 100)}`);
+        logWarn(`流式下载原生拉取失败（${err.message}），改走 WebView: ${maskUrlPassword(task.url).substring(0, 100)}`);
         task.downloadedSize = 0;
-        buffer = await WebViewFetcher.fetchArrayBuffer(task.url, headers, onProgress);
+        const onProgress = (received: number): void => {
+          task.downloadedSize = received;
+          this.emitProgress(task, false);
+        };
+        const buffer: ArrayBuffer = await WebViewFetcher.fetchArrayBuffer(task.url, headers, onProgress);
+        const fb: fs.File = fs.openSync(tempPath, fs.OpenMode.READ_WRITE | fs.OpenMode.CREATE | fs.OpenMode.TRUNC);
+        try {
+          fs.writeSync(fb.fd, buffer);
+        } finally {
+          fs.closeSync(fb.fd);
+        }
+        result = { written: buffer.byteLength, total: task.totalSize, responseCode: 200 };
       } else {
+        this.removeTempQuietly(tempPath);
         throw err;
       }
     }
-    const file: fs.File = fs.openSync(task.filePath, fs.OpenMode.READ_WRITE | fs.OpenMode.CREATE | fs.OpenMode.TRUNC);
-    const fd: number = file.fd;
-    try {
-      fs.writeSync(fd, buffer);
-    } finally {
-      fs.closeSync(fd);
+
+    // ③沙箱内完成校验（不碰最终路径）
+    const written: number = result.written;
+    task.downloadedSize = written;
+    if (task.totalSize < 0 || result.total > 0) {
+      task.totalSize = result.total > 0 ? result.total : written;
     }
-    task.downloadedSize = buffer.byteLength;
-    if (task.totalSize < 0) {
-      task.totalSize = buffer.byteLength;
-    }
-    if (task.totalSize > 0 && buffer.byteLength !== task.totalSize) {
-      // r432：动态内容（大小不稳定）接受已拉到的内容并把总大小改成实际值；
-      // 真截断（复探大小没变）保持原失败行为。
-      const acceptDynamic: boolean = await this.acceptUnstableSize(task, buffer.byteLength, '单次下载');
+    if (task.totalSize > 0 && written !== task.totalSize) {
+      const acceptDynamic: boolean = await this.acceptUnstableSize(task, written, '流式下载');
       if (!acceptDynamic) {
-        throw new Error(`文件大小不符（应为 ${task.totalSize} 字节，实际 ${buffer.byteLength} 字节）`);
+        this.removeTempQuietly(tempPath);
+        throw new Error(`文件大小不符（应为 ${task.totalSize} 字节，实际 ${written} 字节）`);
       }
-      task.totalSize = buffer.byteLength;
+      task.totalSize = written;
     }
+
+    // ④仅在最终成功后，流式拷贝临时文件到目标路径（公共目录/沙箱正本）
+    await this.copyStreamToFile(tempPath, task.filePath);
+    this.removeTempQuietly(tempPath);
+
     await this.persistTask(task);
     this.emitProgress(task, true);
   }
 
+  /** r717：删除流式下载临时文件（不存在也忽略） */
+  private removeTempQuietly(path: string): void {
+    try {
+      if (fs.accessSync(path)) {
+        fs.unlinkSync(path);
+      }
+    } catch (e) {
+      // 删不掉不影响主流程
+    }
+  }
+
+  /** r717：流式拷贝文件（固定 1MB 缓冲，内存恒定）——从沙箱 cacheDir 临时文件到最终路径 */
+  private async copyStreamToFile(src: string, dest: string): Promise<void> {
+    const CHUNK: number = 1024 * 1024;
+    const buffer: ArrayBuffer = new ArrayBuffer(CHUNK);
+    const srcFd: number = fs.openSync(src, fs.OpenMode.READ_ONLY).fd;
+    let destFd: number = -1;
+    try {
+      // 目标目录不存在则创建（公共目录首次写入时可能还没有）
+      const dir: string = dest.substring(0, dest.lastIndexOf('/'));
+      if (dir.length > 0) {
+        try { fs.mkdirSync(dir, true); } catch (e) { /* 已存在 */ }
+      }
+      destFd = fs.openSync(dest, fs.OpenMode.READ_WRITE | fs.OpenMode.CREATE | fs.OpenMode.TRUNC).fd;
+      let read: number = 0;
+      do {
+        read = fs.readSync(srcFd, buffer, { offset: 0, length: CHUNK });
+        if (read > 0) {
+          fs.writeSync(destFd, buffer, { offset: 0, length: read });
+        }
+      } while (read > 0);
+    } finally {
+      try { fs.closeSync(srcFd); } catch (e) { /* 忽略 */ }
+      if (destFd >= 0) {
+        try { fs.closeSync(destFd); } catch (e) { /* 忽略 */ }
+      }
+    }
+  }
+
   /** 当前是否连着 Wi-Fi（仅 Wi-Fi 下载设置用） */
+  /**
+   * r705 切网自动重连：注册系统默认网络的可用/丢失监听。
+   * 对标 1DM「监听网络变化，立即关活跃连接重连」——Wi-Fi↔流量切换、断网复网时，
+   * 立即叫醒正在等待退避（尤其 403 的 60~900s 长间隔）的失败任务，不必干等。
+   * 只在网络句柄 netId 真正变化时动作，忽略注册初次的抖动回调。
+   */
+  private setupNetworkListener(): void {
+    try {
+      if (this.netConn !== null) {
+        return;
+      }
+      const conn: connection.NetConnection = connection.createNetConnection();
+      this.netConn = conn;
+      conn.register((err: BusinessError): void => {
+        if (err) {
+          logWarn(`切网重连：网络监听注册失败: ${err.message}`);
+          return;
+        }
+        // 记下当前默认网络 netId 作为基线
+        connection.getDefaultNet().then((h: connection.NetHandle): void => {
+          this.lastNetId = h.netId;
+        }).catch((): void => {});
+        logInfo('切网重连：网络监听已注册（netAvailable/netLost）');
+      });
+      conn.on('netAvailable', (handle: connection.NetHandle): void => {
+        this.onNetworkReconnected(handle.netId);
+      });
+      conn.on('netLost', (): void => {
+        logInfo('切网重连：网络丢失，等待恢复后重连');
+      });
+    } catch (e) {
+      logWarn(`切网重连：注册网络监听异常: ${(e as Error).message}`);
+    }
+  }
+
+  /** 网络恢复：netId 变化才算真切网，立即叫醒等待退避重试的任务。 */
+  private onNetworkReconnected(newNetId: number): void {
+    const changed: boolean = this.lastNetId >= 0 && newNetId !== this.lastNetId;
+    this.lastNetId = newNetId;
+    if (!changed) {
+      return;
+    }
+    if (!SettingsStore.getInstance().networkSwitchReconnect) {
+      return;
+    }
+    logInfo(`切网重连：网络已切换（netId ${newNetId}），叫醒等待重试的任务`);
+    // 清掉所有待执行的退避定时器，立即重试这些任务（保留 failCount，不当成功清账）
+    const pendingIds: string[] = Array.from(this.retryTimers.keys());
+    for (const id of pendingIds) {
+      const timer: number | undefined = this.retryTimers.get(id);
+      if (timer !== undefined) {
+        clearTimeout(timer);
+      }
+      this.retryTimers.delete(id);
+      const t: DownloadTaskInfo | undefined = this.tasks.get(id);
+      if (t && t.status === TaskStatus.FAILED && !this.pageNoMediaTasks.has(id)) {
+        logInfo(`切网重连：立即重试 ${t.fileName}`);
+        this.retryTask(id, false).catch((e: Error): void => {
+          logWarn(`切网重连重试失败: ${e.message}`);
+        });
+      }
+    }
+  }
+
   private static async isWifiConnected(): Promise<boolean> {
     try {
       const netHandle: connection.NetHandle = await connection.getDefaultNet();

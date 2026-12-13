@@ -50,6 +50,17 @@ import { Immersive, AvoidAreaSize } from '../services/Immersive';
 const DOH_SERVER: string = 'https://dns.alidns.com/dns-query';
 
 /**
+ * r716④：广告源头拦截的高置信域名表（默认关，受 sniffAdSourceBlock 控制）。
+ * 只放"确定是广告、绝不可能是视频源"的域名，避免误拦正片。不含任何视频 CDN。
+ */
+const AD_SOURCE_HOSTS: string[] = [
+  'googlesyndication.com', 'doubleclick.net', 'googleadservices.com',
+  'adservice.google.com', 'pagead2.googlesyndication.com', 'amazon-adsystem.com',
+  'adnxs.com', 'criteo.com', 'taboola.com', 'outbrain.com', 'scorecardresearch.com',
+  'googletagmanager.com', 'google-analytics.com', 'ads-twitter.com', 'ads.facebook.com'
+];
+
+/**
  * 注入页面的嗅探脚本：hook XHR/fetch + 扫描 video 标签。
  * 1DM 的做法：包住 setRequestHeader，把页面给视频请求加的头记下来；
  * 响应回来时把 m3u8 清单正文（responseText / response.text()）也传给原生，
@@ -113,8 +124,16 @@ const SNIFF_SCRIPT: string = `(function () {
       return JSON.stringify(h);
     } catch (e) { return ''; }
   }
+  // r716①：对齐 1DM 的扩展名表（原 4 种 → 17 种），让 flv/mkv/m4v/3gp/ts/m4s 等直链也上报。
+  // .ts/.m4s 作为分片不在 JS 层逐片上报（分片地址由原生层按清单展开处理，避免刷屏）。
   function isMediaUrl(url) {
-    return typeof url === 'string' && /\\.(m3u8|mp4|webm|mov)(\\?|#|$)/i.test(url);
+    if (typeof url !== 'string') return false;
+    if (!/\\.(m3u8|mp4|webm|mov|m4v|flv|mkv|3gp|3g2|mpg|mpeg|avi|wmv|ts|m4s|mp3|m4a|aac|flac|ogg|wav|vtt|srt|ass)(\\?|#|$)/i.test(url)) return false;
+    // 分片上报层排除：HLS 分片（.ts/.m4s 且带纯数字/序号段）不逐片报，防止候选刷屏
+    if (/\\.(ts|m4s)(\\?|#|$)/i.test(url)) {
+      if (/\\d{3,}(\\?|#|$)/.test(url) || /seg|segment|chunk|part/i.test(url)) return false;
+    }
+    return true;
   }
   function report(url, headersJson, playlistText) {
     // 正文是 #EXTM3U 清单就是 HLS，哪怕地址里不带 .m3u8 后缀也要认：
@@ -158,6 +177,26 @@ const SNIFF_SCRIPT: string = `(function () {
     // r537：type 报 'domvideo' 带上来源——这是 <video> 元素真正在用的源，
     // 原生侧据此打 domVideo 标记（清单探测放行、列表页广告降权的判据之一）
     try { JSInterface.onMediaFound(url, 'domvideo', '', ''); } catch (e) {}
+  }
+  // r716②：对齐 1DM「所有 XHR/fetch 响应正文过筛」——JSON/HTML 里嵌的流地址提前挖出来。
+  // 只挖 http(s) 直链且后缀是媒体格式（含无后缀 .m3u8 内容另走 isPlaylist 判定），
+  // 去重后逐条走 report()，天然继承 report 的后缀/清单检查与原生侧去重节流。
+  var minedSeen = {};
+  function mineBodyUrls(text) {
+    if (!__BODY_MINE__ || typeof text !== 'string' || text.length < 8) return;
+    try {
+      // 匹配 JSON 里 "url":"..." 和文本里的裸地址；只要 http(s) 开头、后缀是媒体格式
+      var re = /https?:\\/\\/[^\\s"'<>\\\\]+?\\.(m3u8|mp4|m4v|webm|mov|mkv|flv|3gp)(?:\\?[^\\s"'<>\\\\]*)?/gi;
+      var m;
+      var count = 0;
+      while ((m = re.exec(text)) !== null && count < 8) {
+        var u = m[0].replace(/&amp;/g, '&').replace(/\\\//g, '/');
+        if (minedSeen[u]) continue;
+        minedSeen[u] = 1;
+        count++;
+        report(u, '', '');
+      }
+    } catch (e) {}
   }
   // r86 原版 1DM 的做法：响应一到就按 Content-Type 认媒体，不等 body 被读成 text。
   // 播放器用 arrayBuffer() 读清单时 text() 不会被调，无后缀地址靠正文认不到；
@@ -230,6 +269,8 @@ const SNIFF_SCRIPT: string = `(function () {
               } catch (e3) {}
             }
             report(u0, h, text);
+            // r716②：正文过筛——从 XHR 响应正文里挖嵌着的流直链（JSON/HTML 接口）
+            mineBodyUrls(text);
             // r86：响应一到就按 Content-Type 报（不等正文），无后缀清单靠它认
             try {
               var ct0 = '';
@@ -268,6 +309,8 @@ const SNIFF_SCRIPT: string = `(function () {
               if (typeof textData === 'string' && textData.trim().indexOf('#EXTM3U') === 0) {
                 report(u, h, textData);
               }
+              // r716②：正文过筛——从 fetch 响应正文挖嵌着的流直链
+              mineBodyUrls(textData);
             } catch (e2) {}
             return textData;
           };
@@ -282,6 +325,9 @@ const SNIFF_SCRIPT: string = `(function () {
                 for (var i = 0; i < 7; i++) { head += String.fromCharCode(headBytes[i]); }
                 if (head === '#EXTM3U') {
                   report(u, h, new TextDecoder().decode(buf));
+                } else if (buf.byteLength <= 2000000) {
+                  // r716②：播放器用 arrayBuffer 读 JSON 接口时 text() 不触发，这里补一次正文过筛
+                  mineBodyUrls(new TextDecoder().decode(buf));
                 }
               }
             } catch (e2) {}
@@ -534,23 +580,42 @@ class GrabItem {
     }
   }
 
-  /** 从 URL 解析清晰度，如 720P */
+  /** 从文件名/URL/清单解析清晰度，如 720P。
+   * r712：优先取文件名里的画质（变体定稿名如 1080p.h264.mp4.ts 带各自画质档），
+   * 取不到再看 URL/清单里的最高画质。旧版只取 URL 第一个 (\d{3,4})p，
+   * xhamster 的 multi=...144p,...,1080p 会被读成 144P，三条变体全标 144P。 */
   get qualityLabel(): string {
-    const m: RegExpExecArray | null = /(\d{3,4})[pP]/.exec(this.link.url);
-    return m ? `${m[1]}P` : '';
+    let q: number = qualityNumOf(this.link.fileName);
+    if (q === 0) {
+      q = primaryQualityOf(this.link);
+    }
+    return q > 0 ? `${q}P` : '';
   }
 
-  /** 第二行文案：主视频标 ★；m3u8 显示清晰度（清单本身的大小没意义），其它显示类型·大小 */
+  /** 第二行文案：主视频标 ★；r713 起所有站点统一显示“时长 · 大小”——
+   * m3u8 时长取清单、直链取页面正片时长；单位为“X小时X分X秒”，大小 HLS 估算、直链探测。 */
   metaLabel(isPrimary: boolean): string {
     const star: string = isPrimary ? '★ 主视频 · ' : '';
+    const ad: string = this.link.adLike ? '广告/预览 · ' : '';
+    // r713：时长对所有站点生效——HLS 用清单时长，MP4 直链用页面正片时长（pageDurationSec）
+    const durSec: number = this.link.durationSec > 0 ? this.link.durationSec : this.link.pageDurationSec;
+    const dur: string = durSec > 0 ? ` · ${formatDurationLabel(durSec)}` : '';
     if (this.link.isM3u8) {
       const q: string = this.qualityLabel;
-      const dur: string = this.link.durationSec > 0 ? ` · ${this.link.durationSec} 秒` : '';
-      const ad: string = this.link.adLike ? '广告/预览 · ' : '';
-      return `${star}${ad}HLS 视频${q.length > 0 ? ` · ${q}` : ''}${dur}`;
+      // r712：显示估算文件大小（HLS 用码率×时长估，清单带 BANDWIDTH 时更准）
+      const bytes: number = estimateHlsBytes(this.link);
+      const sizeText: string = bytes > 0 ? ` · 约 ${formatSize(bytes)}` : '';
+      return `${star}${ad}HLS 视频${q.length > 0 ? ` · ${q}` : ''}${dur}${sizeText}`;
     }
-    const ad: string = this.link.adLike ? '广告/预览 · ' : '';
-    return `${star}${ad}${this.meta}`;
+    // 直链：meta 探测后形如“MP4 视频 · 12.5 MB”，拆成“类型 · 时长 · 大小”统一顺序
+    const sep: number = this.meta.indexOf(' · ');
+    let typePart: string = this.meta;
+    let sizePart: string = '';
+    if (sep > 0) {
+      typePart = this.meta.substring(0, sep);
+      sizePart = this.meta.substring(sep); // 含前导“ · ”
+    }
+    return `${star}${ad}${typePart}${dur}${sizePart}`;
   }
 }
 
@@ -700,6 +765,17 @@ function isAdMediaPath(url: string): boolean {
     }
   }
   return false;
+}
+
+/**
+ * r710：URL 级广告判定（域名 + 路径特征，纯地址、不依赖页面时长）。
+ * 嗅探入库当帧就能判——广告联盟域（growcdnssedge / doppiocdn 等）和
+ * 正站 CDN 广告目录（pre_videos / preroll 等）都在这里认。
+ * 注意：不含“页面在播正片、候选时长过短”那类判定——那类要等后台拿到页面时长
+ * 才能判，仍在抓取完成路径（见下方 pageDur 分支）做，别挪进来。
+ */
+function isAdByUrl(url: string): boolean {
+  return isKnownAdHost(url) || isAdMediaPath(url);
 }
 
 /**
@@ -859,10 +935,67 @@ function grabVideoScore(link: GrabbedLink): number {
   return score;
 }
 
-/** 地址里的画质数值（如 1080），取不到返回 0 */
+/** 地址里的画质数值（如 1080），取不到返回 0。
+ * r712：URL 里画质标记可能多处出现（如 xhamster 的 multi=256x144:144p,...,1920x1080:1080p），
+ * 旧版只取第一个匹配会把 1080p 清单读成 144p、让高画质变体比不过低画质——
+ * 改为扫全部匹配取最高档。 */
 function qualityNumOf(url: string): number {
-  const m: RegExpExecArray | null = /(\d{3,4})[pP]/.exec(url);
-  return m ? parseInt(m[1], 10) : 0;
+  const re: RegExp = /(\d{3,4})[pP]/g;
+  let best: number = 0;
+  let m: RegExpExecArray | null = re.exec(url);
+  while (m !== null) {
+    const v: number = parseInt(m[1], 10);
+    if (v > best) {
+      best = v;
+    }
+    m = re.exec(url);
+  }
+  return best;
+}
+
+/** r712：清单正文里 #EXT-X-STREAM-INF 的最高画质档（按 RESOLUTION 的“高”取最大值），
+ * 用于给一个含多画质的 HLS 条目定“它实际能达到的最高画质”，做主文件比较。
+ * 与 masterVariantQuality(按带宽选档) 口径不同：这里只要最高分辨率数字。 */
+function playlistMaxQualityNum(playlistText: string): number {
+  if (!playlistText || playlistText.length === 0) {
+    return 0;
+  }
+  let best: number = 0;
+  const lines: string[] = playlistText.split('\n');
+  for (const raw of lines) {
+    const line: string = raw.trim();
+    if (!line.startsWith('#EXT-X-STREAM-INF')) {
+      continue;
+    }
+    const res: RegExpExecArray | null = /RESOLUTION=\d+x(\d+)/.exec(line);
+    if (res) {
+      const h: number = parseInt(res[1], 10);
+      if (h > best) {
+        best = h;
+      }
+    }
+  }
+  // 清单没给 RESOLUTION 时退回 URL 已有的画质标记（在调用处合并，这里返回 0）
+  return best;
+}
+
+/** r712：一条候选的“主选画质分”——URL 画质与清单里最高画质取较大者。
+ * 主清单 URL 常只带 144p 之类首档，真实最高画质写在清单 #EXT-X-STREAM-INF 里，
+ * 合起来才能让 1080p 变体压过 144p 清单。 */
+function primaryQualityOf(link: GrabbedLink): number {
+  // r714：变体自身的画质档最准——xhamster 每条变体（144p/720p/1080p）挂的都是
+  // 含全档的 master 清单，旧版取三者最大值会把它们全判成 1080p、区分不出，只能比
+  // 波动的时长，导致 ★ 主视频在 144p/720p 之间乱跳。改为：文件名画质优先；
+  // 只有文件名没带画质（纯 master）时才退回 URL→清单，让变体各归各档。
+  const fromName: number = qualityNumOf(link.fileName);
+  if (fromName > 0) {
+    return fromName;
+  }
+  const fromUrl: number = qualityNumOf(link.url);
+  if (fromUrl > 0) {
+    return fromUrl;
+  }
+  return playlistMaxQualityNum(link.playlistText);
 }
 
 /**
@@ -879,10 +1012,97 @@ function hlsPrimaryCompare(a: GrabbedLink, b: GrabbedLink): number {
   if (durA !== durB) {
     return durA - durB;
   }
-  const qA: number = qualityNumOf(a.url);
-  const qB: number = qualityNumOf(b.url);
+  const qA: number = primaryQualityOf(a);
+  const qB: number = primaryQualityOf(b);
   if (qA !== qB) {
     return qA - qB;
+  }
+  return grabVideoScore(a) - grabVideoScore(b);
+}
+
+/** r713：把秒数按“X小时X分X秒”显示（用户要求时分秒都要有，秒不能再被四舍五入掉）。
+ * 高位为 0 的单位自动省略：3725s→“1小时2分5秒”，125s→“2分5秒”，45s→“45秒”。 */
+function formatDurationLabel(sec: number): string {
+  if (sec <= 0) {
+    return '';
+  }
+  const total: number = Math.round(sec);
+  const hours: number = Math.floor(total / 3600);
+  const minutes: number = Math.floor((total % 3600) / 60);
+  const seconds: number = total % 60;
+  let out: string = '';
+  if (hours > 0) {
+    out += `${hours}小时`;
+  }
+  if (hours > 0 || minutes > 0) {
+    out += `${minutes}分`;
+  }
+  out += `${seconds}秒`;
+  return out;
+}
+
+/** r712：HLS 条目估算视频大小（字节）——清单里带 BANDWIDTH(bps) 就用最高档×时长，
+ * 否则按画质给经验码率×时长。返回 -1 表示估不出（清单无时长）。
+ * HLS 探测 HEAD 只能拿到清单文本大小（几 KB），不是视频大小，故必须按码率估。 */
+function estimateHlsBytes(link: GrabbedLink): number {
+  const dur: number = link.durationSec;
+  if (dur <= 0) {
+    return -1;
+  }
+  // r714：变体自身画质档（文件名最准）。xhamster 每条变体挂的都是含全档的 master
+  // 清单，旧版取所有 BANDWIDTH 最大值 → 144p/720p/1080p 全按 1080p 码率算、大小一样。
+  // 改为按自身画质档匹配清单里 RESOLUTION 对应的 BANDWIDTH，各档各算各的。
+  const selfQ: number = primaryQualityOf(link);
+  let bps: number = 0;
+  const lines: string[] = (link.playlistText ?? '').split('\n');
+  let maxBps: number = 0;
+  for (const raw of lines) {
+    const line: string = raw.trim();
+    if (!line.startsWith('#EXT-X-STREAM-INF')) {
+      continue;
+    }
+    const bm: RegExpExecArray | null = /BANDWIDTH=(\d+)/.exec(line);
+    if (!bm) {
+      continue;
+    }
+    const bw: number = parseInt(bm[1], 10);
+    if (bw > maxBps) {
+      maxBps = bw;
+    }
+    const rm: RegExpExecArray | null = /RESOLUTION=\d+x(\d+)/.exec(line);
+    if (selfQ > 0 && rm && parseInt(rm[1], 10) === selfQ && bw > bps) {
+      bps = bw;
+    }
+  }
+  if (bps <= 0) {
+    // 没匹配到该档带宽：按自身画质给经验码率（通用经验值，非针对特定站）
+    if (selfQ >= 1080) {
+      bps = 3000000;
+    } else if (selfQ >= 720) {
+      bps = 1800000;
+    } else if (selfQ >= 480) {
+      bps = 1000000;
+    } else if (selfQ >= 360) {
+      bps = 650000;
+    } else if (selfQ >= 240) {
+      bps = 400000;
+    } else if (selfQ > 0) {
+      bps = 250000;
+    } else {
+      // 纯 master、连自身画质都没有：退回清单最大码率
+      bps = maxBps;
+    }
+  }
+  return bps > 0 ? Math.round(bps * dur / 8) : -1;
+}
+
+/** r712：抓取列表最终排序用的通用比较——HLS 之间按“真实时长→最高画质→评分”
+ * （hlsPrimaryCompare），非 HLS 仍按原评分。返回正数 = a 排前。
+ * 之所以 HLS 不能再用 grabVideoScore：它给无时长 master 清单兜底 3600 秒（360 万分），
+ * 会把显示 144P、无时长的主清单顶成 ★，而 323 秒的 1080p 正片变体反被压后面。 */
+function grabPrimaryCompare(a: GrabbedLink, b: GrabbedLink): number {
+  if (a.isM3u8 && b.isM3u8) {
+    return hlsPrimaryCompare(a, b);
   }
   return grabVideoScore(a) - grabVideoScore(b);
 }
@@ -1148,10 +1368,15 @@ struct GrabListDialog {
   /** 主视频判定：排第一的视频，或 DOM 里播放器正在用的那个 <video> 源（非广告）。
    * r253：以前只认排第一的，HLS 分高时主视频 MP4 拿不到星标，用户以为 MP4 都是广告/预览。 */
   private isPrimary(item: GrabItem, index: number): boolean {
+    // r710：广告/预览永不占 ★ 主视频位——快速填充路径刚打开时 adLike 可能还没被
+    // 后台判定，这里再按 URL 特征兜一道，避免广告 master 靠高评分排第一就戴上主视频星标。
+    if (item.link.adLike || isAdByUrl(item.link.url)) {
+      return false;
+    }
     if (index === 0 && isVideoLink(item.link)) {
       return true;
     }
-    return item.link.domVideo && !item.link.adLike;
+    return item.link.domVideo;
   }
 
   /** r584/r588：诊断行——来源/请求头数/清单长度/时长/评分/主源标记，帮助定位哪条源没进来。
@@ -1983,6 +2208,8 @@ export struct BrowserLite {
   private pendingPasswordValue: string = '';
   private pendingMediaQueue: PendingMedia[] = [];
   private mediaDialogScheduled: boolean = false;
+  /** r716①：本页是否已在导航早段补注过嗅探 Hook（换页清零，避免每帧进度回调重复注入） */
+  private sniffEarlyInjectedThisPage: boolean = false;
   /** 嗅探到的视频地址（已去重）：抓取列表打开时合并进去，静态抓取拿不到 XHR 加载的 m3u8；
    * 换页面时清掉；数量显示在“抓取本页”按钮上 */
   @State foundMediaLinks: GrabbedLink[] = [];
@@ -2997,6 +3224,21 @@ export struct BrowserLite {
               } catch (e) {
                 // 取不到请求头就按老路走
               }
+              // r716④：广告源头拦截（默认关）——只拦高置信广告域名，且媒体/文档请求一律豁免。
+              // 与嗅探同源：在请求发出前就掐掉，候选池更干净。用严格 host 匹配（域名相等或子域），
+              // 不碰任何视频 CDN，避免误拦正片。
+              if (SettingsStore.getInstance().sniffAdSourceBlock && !isDocumentRequest && !isMediaRequest) {
+                try {
+                  const adHost: string = hostOf(reqUrl).toLowerCase();
+                  const hit: boolean = AD_SOURCE_HOSTS.some((h: string) => adHost === h || adHost.endsWith('.' + h));
+                  if (hit) {
+                    this.adBlockCount++;
+                    return AdBlocker.emptyResponse();
+                  }
+                } catch (e) {
+                  // URL 解析失败就跳过源头拦截，按后面的常规规则走
+                }
+              }
               // 广告拦截：命中规则且当前站不在白名单里，返回空响应或 $redirect 替换响应
               // 文档请求（text/html）与媒体请求（清单/分片）除外——拦了就直接是黑屏/一直缓冲。
               if (!isDocumentRequest && !isMediaRequest) {
@@ -3187,6 +3429,12 @@ export struct BrowserLite {
             }
           })
           .onPageBegin((event: OnPageBeginEvent) => {
+            // r716①：对齐 1DM「页面开始就注入」——在文档开始加载时尽早装上 XHR/fetch Hook，
+            // 避免播放器在 onPageEnd 之前就把流地址请求完导致漏嗅。脚本自带 __onedmHooked
+            // 幂等守卫，重复注入安全；受 sniffEarlyInject 开关控制（默认开）。
+            if (SettingsStore.getInstance().sniffEarlyInject) {
+              this.injectSniffScript();
+            }
             // r254：新导航开始，网页加载进度复位到 0（进度条从头走）
             this.pageProgress = 0;
             // r469：导航一开始就清上一页嗅探结果（口径与时机见 resetSniffForPage）；
@@ -3203,6 +3451,14 @@ export struct BrowserLite {
           .onProgressChange((event: OnProgressChangeEvent) => {
             // r254：WebView 真实加载进度驱动进度条；到 100 自动隐藏
             this.pageProgress = event.newProgress;
+            // r716①：导航进度早段（约 10–30%）再补注一次 Hook。onPageBegin 时文档上下文
+            // 可能还没就绪导致注入失败，这里文档已开始解析、补注一次抢在播放器拉流之前。
+            // 脚本幂等，重复注入无副作用；只在早段触发一次，别每次进度回调都注。
+            if (SettingsStore.getInstance().sniffEarlyInject &&
+              event.newProgress >= 10 && event.newProgress <= 30 && !this.sniffEarlyInjectedThisPage) {
+              this.sniffEarlyInjectedThisPage = true;
+              this.injectSniffScript();
+            }
           })
           .onPageEnd(() => {
             MountTrace.append('onPageEnd');
@@ -4029,6 +4285,7 @@ export struct BrowserLite {
     this.pageMaxVideoDuration = 0;
     this.sniffLogSeen.clear();
     this.domVideoSrcSeen.clear();
+    this.sniffEarlyInjectedThisPage = false;
     this.sniffLogCount = 0;
     this.sniffSuppressedCount = 0;
     this.sniffSummaryLogged = false;
@@ -4324,11 +4581,14 @@ export struct BrowserLite {
 
   /** 向当前页面注入嗅探脚本（每次页面加载完都注一次，跳转后 JS 环境会重置） */
   private injectSniffScript(): void {
-    if (!SettingsStore.getInstance().sniffEnabled) {
+    const settings: SettingsStore = SettingsStore.getInstance();
+    if (!settings.sniffEnabled) {
       return;
     }
     try {
-      this.webController.runJavaScript(SNIFF_SCRIPT).catch((e: Error) => {
+      // r716②：把正文过筛开关注入脚本常量（脚本本身有 __onedmHooked 幂等守卫，重复注入安全）
+      const script: string = SNIFF_SCRIPT.replace('__BODY_MINE__', settings.sniffBodyMine ? 'true' : 'false');
+      this.webController.runJavaScript(script).catch((e: Error) => {
         logWarn(`注入嗅探脚本失败: ${e.message}`);
       });
     } catch (e) {
@@ -4564,9 +4824,16 @@ export struct BrowserLite {
             }
           }
         } else {
+          // r710：URL 级广告（广告联盟域 / 正站 CDN 广告目录）在入库当帧就打标，
+          // 且不用页面正片标题命名——传空标题让它走站点来源名兜底，
+          // 杜绝“广告顶着正片标题、名字和内容对不上”。
+          const adByUrl: boolean = isAdByUrl(pendingUrl);
           const created: GrabbedLink = new GrabbedLink(pendingUrl, pendingHeaders, pendingPlaylist,
-            this.grabPageTitle(), pendingContentType);
+            adByUrl ? '' : this.grabPageTitle(), pendingContentType);
           created.domVideo = pendingDomVideo;
+          if (adByUrl) {
+            created.adLike = true;
+          }
           createdBatch.push(created);
           // 本页第一次发现视频：轻提示一次，不弹框挡住页面
           if (this.foundMediaLinks.length === 0 && createdBatch.length === 1) {
@@ -4838,10 +5105,25 @@ export struct BrowserLite {
     // r221：不再只留得分最高的一条——非广告视频都列出来让用户挑（原版 1DM 是列表任选），
     // 只默认勾排第一的（得分最高、最可能是主视频）；其余不勾，等抓取结果回来再定。
     const sniffed: GrabbedLink[] = this.foundMediaLinks.filter((l: GrabbedLink) => !isHlsInitSegment(l));
+    // r710：快速填充是点抓取瞬间先填列表、后台判定还没跑——这里按 URL 特征
+    // 先给广告打标（域名/路径，纯地址不依赖页面时长），别让广告 master 靠评分
+    // 抢到首位被默认勾选、戴上 ★ 主视频。
+    for (const l of sniffed) {
+      if (!l.adLike && isAdByUrl(l.url)) {
+        l.adLike = true;
+      }
+    }
     const sniffedVideos: GrabbedLink[] = sniffed.filter((l: GrabbedLink) => isVideoLink(l));
+    // r710：有正片时把广告踢出“默认勾选主候选”的排序池（列表里仍保留、不勾），
+    // 全是广告时退回原样让用户自己选，别把唯一广告又顶成主视频。
+    const sniffedReal: GrabbedLink[] = sniffedVideos.filter((l: GrabbedLink) => !l.adLike);
     const sniffedOrdered: GrabbedLink[] = sniffedVideos.length > 0
       // 先倒序再按分排：同分时取最新的地址（播放器刚换的新签名），旧的签名可能已过期（404）
-      ? sniffedVideos.slice().reverse().sort((a: GrabbedLink, b: GrabbedLink) => grabVideoScore(b) - grabVideoScore(a))
+      // r712：最终主排序改用 grabPrimaryCompare（HLS 按时长→画质），不再用
+      // grabVideoScore——后者给无时长 master 兜底 3600 秒，会把 144P/无时长的
+      // 主清单顶成 ★，压过真实 323 秒的 1080p 正片变体。
+      ? (sniffedReal.length > 0 ? sniffedReal : sniffedVideos).slice().reverse()
+        .sort((a: GrabbedLink, b: GrabbedLink) => grabPrimaryCompare(b, a))
       : sniffed;
     // r464：同一视频的 HLS 候选在组内按主选规则（真实时长→画质→评分）重排、组外不动：
     // grabVideoScore 给主清单记了 3600 秒兜底时长，它恒排在自家变体前面，
@@ -4870,8 +5152,11 @@ export struct BrowserLite {
         });
       });
     }
+    // r710：默认勾选只给排在首位的非广告视频；全广告时不默认勾任何一条。
+    const primaryPick: number = sniffedOrdered.findIndex((l: GrabbedLink) => !l.adLike);
     this.grabItems = sniffedOrdered.map((link: GrabbedLink, i: number) => {
-      const item: GrabItem = new GrabItem(link, sniffedVideos.length > 0 ? i === 0 : true);
+      const selected: boolean = sniffedVideos.length > 0 ? i === primaryPick : true;
+      const item: GrabItem = new GrabItem(link, selected);
       if (link.isM3u8) {
         item.meta = '';
       }
@@ -5011,9 +5296,15 @@ export struct BrowserLite {
     // 定主，★ 用纯标题、其余档用“标题-画质”；静态抓取定稿已跑过时这里算出来一致、不变样，
     // 没等定稿就点下载（嗅探列表阶段）时靠这里兜住。
     const prefix: string = titleAsPrefix(title);
+    // r710：广告条目不能被当 ★ 主档、也不能套页面正片标题——派发前再按 URL 特征兜一道。
+    for (const link of links) {
+      if (link.adLike || isAdByUrl(link.url)) {
+        link.adLike = true;
+      }
+    }
     let primaryHls: GrabbedLink | null = null;
     for (const link of links) {
-      if (!link.isM3u8 || !isVideoLink(link)) {
+      if (!link.isM3u8 || !isVideoLink(link) || link.adLike) {
         continue;
       }
       const curPrimary: GrabbedLink | null = primaryHls;
@@ -5022,10 +5313,13 @@ export struct BrowserLite {
       }
     }
     for (const link of links) {
+      // r710：广告用站点来源名（空标题），不套页面正片标题
+      const nameTitle: string = link.adLike ? '' : title;
+      const namePrefix: string = link.adLike ? '' : prefix;
       if (link.isM3u8 && (isHashLikeName(link.fileName) || isGenericMediaName(link.fileName) ||
         isHlsTechName(link.fileName) || isStubMediaName(link.fileName) ||
-        (prefix.length > 0 && link.fileName.startsWith(prefix)))) {
-        const titled: string = hlsTitleFileName(link.url, title, link.playlistText, link === primaryHls);
+        (namePrefix.length > 0 && link.fileName.startsWith(namePrefix)))) {
+        const titled: string = hlsTitleFileName(link.url, nameTitle, link.playlistText, link === primaryHls, primaryQualityOf(link));
         if (titled.length > 0) {
           link.fileName = titled;
           continue;
@@ -5033,10 +5327,10 @@ export struct BrowserLite {
       }
       // 兜底：还是哈希名/通用名就换成“标题/站点_清晰度_短码”（下载列表里也才会是人话）
       if (isHashLikeName(link.fileName) || isGenericMediaName(link.fileName)) {
-        link.fileName = fallbackMediaName(link.url, link.isM3u8, title);
-      } else if (isStubMediaName(link.fileName) && prefix.length > 0) {
+        link.fileName = fallbackMediaName(link.url, link.isM3u8, nameTitle);
+      } else if (isStubMediaName(link.fileName) && namePrefix.length > 0) {
         // r537：残名兜底（"v.ts" 类）——有标题才换标题名，没标题保留原名
-        link.fileName = fallbackMediaName(link.url, link.isM3u8, title);
+        link.fileName = fallbackMediaName(link.url, link.isM3u8, nameTitle);
       }
     }
     if (links.length === 0) {
@@ -5237,7 +5531,8 @@ export struct BrowserLite {
       {
         const groups: Map<string, GrabbedLink[]> = new Map<string, GrabbedLink[]>();
         for (const l of links) {
-          if (!l.isM3u8 || !isVideoLink(l)) {
+          // r710：广告不参与“★ 纯标题主档”定主
+          if (!l.isM3u8 || !isVideoLink(l) || l.adLike || isAdByUrl(l.url)) {
             continue;
           }
           const k: string = grabVideoKey(l.url);
@@ -5259,14 +5554,18 @@ export struct BrowserLite {
         });
       }
       for (const l of links) {
+        // r710：广告用站点来源名（空标题），不套页面正片标题——名字和内容才对得上
+        const isAd: boolean = l.adLike || isAdByUrl(l.url);
+        const nameTitle: string = isAd ? '' : nowTitle;
+        const namePrefix: string = isAd ? '' : nowPrefix;
         const orig: string = l.isM3u8
           ? guessFileName(l.url).replace(/\.m3u8$/i, '.ts')
           : guessFileName(l.url);
         // HLS：原名是技术名/哈希名/通用名/残名，或构造时已按标题命过名（标题可能已变，按新标题重算）
         if (l.isM3u8 && (isHashLikeName(orig) || isGenericMediaName(orig) || isHlsTechName(orig) ||
           isStubMediaName(orig) ||
-          (nowPrefix.length > 0 && l.fileName.startsWith(nowPrefix)))) {
-          const titled: string = hlsTitleFileName(l.url, nowTitle, l.playlistText, hlsPrimarySet.has(l));
+          (namePrefix.length > 0 && l.fileName.startsWith(namePrefix)))) {
+          const titled: string = hlsTitleFileName(l.url, nameTitle, l.playlistText, hlsPrimarySet.has(l), primaryQualityOf(l));
           if (titled.length > 0) {
             let nm: string = titled;
             if (l.playlistText.includes('#EXT-X-MAP') && nm.toLowerCase().endsWith('.ts')) {
@@ -5277,14 +5576,14 @@ export struct BrowserLite {
           }
         }
         if (isHashLikeName(orig) || isGenericMediaName(orig)) {
-          let nm: string = fallbackMediaName(l.url, l.isM3u8, nowTitle);
+          let nm: string = fallbackMediaName(l.url, l.isM3u8, nameTitle);
           if (l.playlistText.includes('#EXT-X-MAP') && nm.toLowerCase().endsWith('.ts')) {
             nm = nm.substring(0, nm.length - 3) + '.mp4';
           }
           l.fileName = nm;
-        } else if (isStubMediaName(orig) && nowPrefix.length > 0) {
+        } else if (isStubMediaName(orig) && namePrefix.length > 0) {
           // r537：残名兜底（"v.ts" 类）——有标题才换标题名，没标题保留原推导名
-          let nm: string = fallbackMediaName(l.url, l.isM3u8, nowTitle);
+          let nm: string = fallbackMediaName(l.url, l.isM3u8, nameTitle);
           if (l.playlistText.includes('#EXT-X-MAP') && nm.toLowerCase().endsWith('.ts')) {
             nm = nm.substring(0, nm.length - 3) + '.mp4';
           }
@@ -5322,6 +5621,12 @@ export struct BrowserLite {
             logInfo(`候选判为广告/预览：${l.durationSec} 秒（页面正片 ${Math.round(pageDur)} 秒）`);
           }
         }
+      }
+      // r713：把页面正片时长挂到每条候选上，供第二行“X小时X分X秒”显示用。
+      // MP4 直链没有清单时长（durationSec=0），页面 <video>.duration 是唯一可得的真时长；
+      // 用独立字段 pageDurationSec，不碰 durationSec，避免影响主文件排序/广告判定。
+      for (const l of links) {
+        l.pageDurationSec = pageDur > 0 && !l.adLike ? pageDur : 0;
       }
       // r537：列表/搜索页降权——这类页面按定义没有正片，在播的 <video>
       // 只会是广告位或列表预览；此页又没嗅到任何 HLS 候选时，DOM 探来的
@@ -5374,7 +5679,9 @@ export struct BrowserLite {
         }
       }
       const bestVideos: GrabbedLink[] = Array.from(bestByKey.values());
-      bestVideos.sort((a: GrabbedLink, b: GrabbedLink) => grabVideoScore(b) - grabVideoScore(a));
+      // r712：同上使用时长→画质主选规则，确保 ★ 落在时长最长、画质最高的正片上，
+      // 而不是被 master 清单的 3600 秒兜底分顶上来的低画质/无时长条目。
+      bestVideos.sort((a: GrabbedLink, b: GrabbedLink) => grabPrimaryCompare(b, a));
       // r221：不再只留得分最高的一条——非广告视频（已按 key 去重、按分排好）都列出来让用户挑
       // （原版 1DM 是列表任选；只留一条时一旦排第一的是广告/预览，用户就以为“主视频没嗅到”）。
       // 默认只勾排第一的（得分最高、最可能是主视频），其余不勾；没视频时保持原样。
@@ -5431,8 +5738,10 @@ export struct BrowserLite {
       logInfo(`抓取：清单候选命中 host 标记，跳过大小探测: ${url.substring(0, 100)}`);
       return;
     }
-    // r580：并发闸 4 路排队 + forGrab 熔断口径（同 host 连续失败后跳过）
-    if (this.probeRunning >= 4) {
+    // r716③：对齐 1DM「候选主动探测验证」——开关打开时把并发闸从 4 提到 8，
+    // 让列表里每条候选更快探到真实类型/大小（已有 HEAD/Range 探测本体不变）。
+    const probeLimit: number = SettingsStore.getInstance().sniffProbeOnEnqueue ? 8 : 4;
+    if (this.probeRunning >= probeLimit) {
       this.probeQueue.push(url);
       return;
     }

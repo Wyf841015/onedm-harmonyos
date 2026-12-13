@@ -8,6 +8,7 @@
  */
 import common from '@ohos.app.ability.common';
 import backgroundTaskManager from '@ohos.resourceschedule.backgroundTaskManager';
+import notificationManager from '@ohos.notificationManager';
 import wantAgent from '@ohos.app.ability.wantAgent';
 import promptAction from '@ohos.promptAction';
 import { SettingsStore } from './SettingsStore';
@@ -115,6 +116,7 @@ export class BackgroundRunner {
     } catch (qe) {
       // 查询失败照旧释放
     }
+    const staleNotifId: number = BackgroundRunner.notifId;
     try {
       await backgroundTaskManager.stopBackgroundRunning(context);
       logInfo('已释放后台常驻任务');
@@ -124,6 +126,18 @@ export class BackgroundRunner {
       // 释放失败也把标志清掉，否则下次 start() 以为还在运行直接返回，后台就再也保不住了
       BackgroundRunner.running = false;
       BackgroundRunner.notifId = -1;
+      // r711：无论 stopBackgroundRunning 成败（含旁听合并任务在持导致的 9800005
+      // 「未申请」），都主动撤掉系统实况窗进度通知。否则它停在「下载中 99%」
+      // 不消失，与随后发出的「下载完成」通知并存——用户看到两条矛盾通知。
+      // best-effort：通知可能已被系统随任务释放级联撤掉，cancel 幂等、失败忽略。
+      if (staleNotifId > 0) {
+        try {
+          await notificationManager.cancel(staleNotifId);
+          logInfo(`已撤销系统实况窗进度通知（id=${staleNotifId}），避免与完成通知并存`);
+        } catch (e) {
+          // 忽略：通知可能已被系统撤掉
+        }
+      }
     }
   }
 }

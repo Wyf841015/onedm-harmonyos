@@ -590,11 +590,15 @@ export function isHlsTechName(name: string): boolean {
     if (['hls', 'master', 'index', 'playlist', 'chunk', 'chunks', 'seg', 'segment', 'segments',
       'media', 'video', 'vid', 'movie', 'film', 'clip', 'play', 'stream', 'watch', 'player',
       'live', 'main', 'file', 'mp4', 'm3u8', 'ts', 'webm', 'mkv', 'mov', 'avi', 'flv',
-      'fb'].includes(lower)) {
+      'fb',
+      // r714：编解码/分辨率占位段（xhamster 变体名如 144p.h264.mp4、_TPL_.h264.mp4）——
+      // 这些是技术标识不是真名，漏了会让变体名对不上正片标题。
+      'h264', 'h265', 'h266', 'hevc', 'avc', 'av1', 'vp9', 'x264', 'x265',
+      'tpl', 'template', 'init'].includes(lower)) {
       continue;
     }
-    // 清晰度：720 / 720p / 1080p / 4k
-    if (/^\d{3,4}p?$/.test(lower) || lower === '4k') {
+    // 清晰度：720 / 720p / 1080p / 4k；分辨率：850x480 / 1280x720
+    if (/^\d{3,4}p?$/.test(lower) || lower === '4k' || /^\d{2,4}x\d{2,4}$/i.test(lower)) {
       continue;
     }
     // 码率：360k / 1500k
@@ -670,7 +674,7 @@ function masterVariantQuality(playlistText: string): string {
  * 主清单地址里没有，就按主清单正文里实际会下到的档取。
  * 标题不可用（空/占位/通用词）返回空串，调用方回退原有命名行为。
  */
-export function hlsTitleFileName(url: string, title: string, playlistText: string, isPrimary: boolean): string {
+export function hlsTitleFileName(url: string, title: string, playlistText: string, isPrimary: boolean, selfQuality: number = 0): string {
   const prefix: string = titleAsPrefix(title ?? '');
   if (prefix.length === 0) {
     return '';
@@ -678,7 +682,9 @@ export function hlsTitleFileName(url: string, title: string, playlistText: strin
   if (isPrimary) {
     return `${prefix}.ts`;
   }
-  let quality: string = urlQualityLabel(url);
+  // r714：优先用变体自身画质档（如 720p.h264.mp4.ts 的 720）——master URL 里常含
+  // 完整 multi=...144p,...,1080p，urlQualityLabel 只取第一个会全变 144P。
+  let quality: string = selfQuality > 0 ? `${selfQuality}P` : urlQualityLabel(url);
   if (quality.length === 0) {
     quality = masterVariantQuality(playlistText ?? '');
   }

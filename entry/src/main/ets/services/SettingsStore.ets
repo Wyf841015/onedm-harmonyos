@@ -136,8 +136,8 @@ export class SettingsStore {
   aria2MaxConnectionPerServer: number = 16;
   /** 单任务最大线程数 */
   aria2Split: number = 16;
-  /** 最小分片大小（MB） */
-  aria2MinSplitSizeMB: number = 20;
+  /** 最小分片大小（MB）：r705 默认 4MB（1DM 约 2MiB，普通站切更多段提速；原 20MB 太大） */
+  aria2MinSplitSizeMB: number = 4;
   /** 全局最大下载速度（KB/s，0 = 不限制） */
   aria2MaxOverallDownloadLimitKBps: number = 0;
   /** 单任务最大下载速度（KB/s，0 = 不限制） */
@@ -156,8 +156,8 @@ export class SettingsStore {
   aria2TimeoutSec: number = 60;
   /** 最大重试次数（0 = 不限制） */
   aria2MaxTries: number = 5;
-  /** 重试等待时间（秒） */
-  aria2RetryWaitSec: number = 0;
+  /** 重试等待时间（秒）：v2 速度包默认 3s（原 0 导致失败立刻重试、容易被站点风控） */
+  aria2RetryWaitSec: number = 3;
 
   // ---- 广告拦截 ----
   /** 广告拦截总开关 */
@@ -257,10 +257,12 @@ export class SettingsStore {
   // ---- 下载重试与清理 ----
   /** 失败自动重试 */
   autoRetry: boolean = true;
-  /** 自动重试次数 */
+  /** 自动重试次数（-1 = 无限重试，对标 1DM 永不放弃） */
   retryCount: number = 3;
   /** 重试间隔（秒） */
   retryIntervalSec: number = 5;
+  /** r705：切网自动重连——Wi-Fi↔流量切换/复网时立即叫醒等待退避的任务 */
+  networkSwitchReconnect: boolean = true;
   /** 下载超时（秒，0 = 默认 30 秒） */
   downloadTimeoutSec: number = 30;
   /** N 天后自动删除旧下载记录（0 = 不删） */
@@ -287,6 +289,15 @@ export class SettingsStore {
   // ---- 嗅探 ----
   /** 嗅探附加文件类型（逗号分隔，如 mp3,flac,zip） */
   sniffExtraTypes: string = '';
+  /** r716：对齐 1DM 的嗅探增强（全部默认保守，逐条可开） */
+  /** ①注入时机前移：页面开始/导航/进度处重复注入嗅探 Hook（幂等，脚本自带 __onedmHooked 守卫） */
+  sniffEarlyInject: boolean = true;
+  /** ②正文过筛挖流：对所有 XHR/fetch 响应正文过筛，挖 JSON/HTML 里嵌的流地址（带去重节流） */
+  sniffBodyMine: boolean = true;
+  /** ③候选入列前主动探测：候选入列前先 HEAD 探真实类型/大小，提升列表可信度 */
+  sniffProbeOnEnqueue: boolean = true;
+  /** ④广告源头拦截：只拦高置信广告域名（不碰媒体/文档），带开关默认保守 */
+  sniffAdSourceBlock: boolean = false;
   /** 抓取链接后关闭标签页 */
   closeTabAfterCapture: boolean = false;
   /** 嗅探时同时记页面标题 */
@@ -378,7 +389,7 @@ export class SettingsStore {
     this.aria2MaxConcurrent = SettingsStore.clampInt((await p.get('aria2_max_concurrent', 5)) as number, 1, 10, 5);
     this.aria2MaxConnectionPerServer = SettingsStore.clampInt((await p.get('aria2_max_conn_per_server', 16)) as number, 1, 16, 16);
     this.aria2Split = SettingsStore.clampInt((await p.get('aria2_split', 16)) as number, 1, 16, 16);
-    this.aria2MinSplitSizeMB = SettingsStore.clampInt((await p.get('aria2_min_split_mb', 20)) as number, 1, 100, 20);
+    this.aria2MinSplitSizeMB = SettingsStore.clampInt((await p.get('aria2_min_split_mb', 4)) as number, 1, 100, 4);
     this.aria2MaxOverallDownloadLimitKBps = Math.max(0, (await p.get('aria2_max_overall_kbps', 0)) as number);
     this.aria2MaxDownloadLimitKBps = Math.max(0, (await p.get('aria2_max_download_kbps', 0)) as number);
     this.aria2Continue = (await p.get('aria2_continue', true)) as boolean;
@@ -390,7 +401,7 @@ export class SettingsStore {
     this.aria2ConnectTimeoutSec = SettingsStore.clampInt((await p.get('aria2_connect_timeout', 60)) as number, 10, 300, 60);
     this.aria2TimeoutSec = SettingsStore.clampInt((await p.get('aria2_timeout', 60)) as number, 10, 600, 60);
     this.aria2MaxTries = SettingsStore.clampInt((await p.get('aria2_max_tries', 5)) as number, 0, 20, 5);
-    this.aria2RetryWaitSec = SettingsStore.clampInt((await p.get('aria2_retry_wait', 0)) as number, 0, 60, 0);
+    this.aria2RetryWaitSec = SettingsStore.clampInt((await p.get('aria2_retry_wait', 3)) as number, 0, 60, 3);
     this.adblockEnabled = (await p.get('adblock_enabled', true)) as boolean;
     this.blockPopups = (await p.get('block_popups', true)) as boolean;
     this.adblockWhitelist = SettingsStore.parseJsonArray(
@@ -451,6 +462,7 @@ export class SettingsStore {
     this.autoRetry = (await p.get('auto_retry', true)) as boolean;
     this.retryCount = (await p.get('retry_count', 3)) as number;
     this.retryIntervalSec = (await p.get('retry_interval_sec', 5)) as number;
+    this.networkSwitchReconnect = (await p.get('network_switch_reconnect', true)) as boolean;
     this.downloadTimeoutSec = (await p.get('download_timeout_sec', 30)) as number;
     this.deleteLinksAfterDays = (await p.get('delete_links_after_days', 0)) as number;
     this.deleteOnlyFinished = (await p.get('delete_only_finished', true)) as boolean;
@@ -462,6 +474,11 @@ export class SettingsStore {
     this.playSoundOnComplete = (await p.get('play_sound_on_complete', false)) as boolean;
     this.vibrateOnComplete = (await p.get('vibrate_on_complete', false)) as boolean;
     this.sniffExtraTypes = (await p.get('sniff_extra_types', '')) as string;
+    // r716：对齐 1DM 的四条嗅探增强（默认保守，逐条可开）
+    this.sniffEarlyInject = (await p.get('sniff_early_inject', true)) as boolean;
+    this.sniffBodyMine = (await p.get('sniff_body_mine', true)) as boolean;
+    this.sniffProbeOnEnqueue = (await p.get('sniff_probe_on_enqueue', true)) as boolean;
+    this.sniffAdSourceBlock = (await p.get('sniff_ad_source_block', false)) as boolean;
     this.closeTabAfterCapture = (await p.get('close_tab_after_capture', false)) as boolean;
     this.capturePageTitle = (await p.get('capture_page_title', true)) as boolean;
     this.smartDownload = (await p.get('smart_download', false)) as boolean;
@@ -564,6 +581,7 @@ export class SettingsStore {
     await this.putChanged(p, 'auto_retry', this.autoRetry);
     await this.putChanged(p, 'retry_count', this.retryCount);
     await this.putChanged(p, 'retry_interval_sec', this.retryIntervalSec);
+    await this.putChanged(p, 'network_switch_reconnect', this.networkSwitchReconnect);
     await this.putChanged(p, 'download_timeout_sec', this.downloadTimeoutSec);
     await this.putChanged(p, 'delete_links_after_days', this.deleteLinksAfterDays);
     await this.putChanged(p, 'delete_only_finished', this.deleteOnlyFinished);
@@ -575,6 +593,11 @@ export class SettingsStore {
     await this.putChanged(p, 'play_sound_on_complete', this.playSoundOnComplete);
     await this.putChanged(p, 'vibrate_on_complete', this.vibrateOnComplete);
     await this.putChanged(p, 'sniff_extra_types', this.sniffExtraTypes);
+    // r716：四条嗅探增强开关落盘
+    await this.putChanged(p, 'sniff_early_inject', this.sniffEarlyInject);
+    await this.putChanged(p, 'sniff_body_mine', this.sniffBodyMine);
+    await this.putChanged(p, 'sniff_probe_on_enqueue', this.sniffProbeOnEnqueue);
+    await this.putChanged(p, 'sniff_ad_source_block', this.sniffAdSourceBlock);
     await this.putChanged(p, 'close_tab_after_capture', this.closeTabAfterCapture);
     await this.putChanged(p, 'capture_page_title', this.capturePageTitle);
     await this.putChanged(p, 'smart_download', this.smartDownload);

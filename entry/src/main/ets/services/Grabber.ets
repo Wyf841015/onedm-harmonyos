@@ -30,6 +30,9 @@ export class GrabbedLink {
   contentType: string = '';
   /** 清单总时长（秒，抓取时按 #EXTINF 累加）：用来分辨正片和几十秒的广告/预览 */
   durationSec: number = 0;
+  /** r713：页面 <video> 读到的正片时长（秒）。MP4 直链没有清单时长，用它兜底显示，
+   * 独立于 durationSec（排序/广告判定仍用 durationSec），对所有站点一致生效。 */
+  pageDurationSec: number = 0;
   /** 判定为广告/预览分片：页面里真正在播的视频远长于它 */
   adLike: boolean = false;
   /** r253：从页面 DOM 的 <video> 里读到的源地址——播放器正在用的就是主视频（见 collectDomVideoSources） */
