@@ -2586,15 +2586,22 @@ export class DownloadEngine {
     if (!task.fileName.toLowerCase().endsWith('.mp4')) {
       return;
     }
+    const src: string = task.filePath;
     const pubDir: string = PublicDownloadDir.resolveDir();
-    if (pubDir.length === 0) {
+    const inPublic: boolean = (pubDir.length > 0 && src.startsWith(pubDir + '/')) ||
+      src.includes('/Download/com.example.onedm.lite/');
+    if (!inPublic) {
+      // 已在沙箱 / 别处：无需搬（存量孤儿公共副本由 dedupeLegacyGalleryVideos 对账清理）
       return;
     }
-    const prefix: string = pubDir + '/';
-    const src: string = task.filePath;
-    if (!src.startsWith(prefix)) {
-      // 已在沙箱 / 别处：无需搬
-      return;
+    // r620：手机公共目录是 DOWNLOAD 选择器临时授权，单次/短时有效。下载时取的授权
+    // 到收尾/重启对账时多半已过期，直接 fs.copy/unlink 公共正本会失败——旧代码删
+    // 失败只记日志且任务已切沙箱，公共孤儿从此永不重试、双份残留。搬移前先新取
+    // 一次目录授权（DOWNLOAD 模式无弹窗），失败也继续尝试原路径。
+    try {
+      await PublicDownloadDir.ensurePublicDirPath(this.context as common.UIAbilityContext);
+    } catch (e) {
+      logWarn(`去重前刷新公共目录授权失败，继续尝试: ${(e as Error).message}`);
     }
     // 相册里必须有这一份，才敢删公共正本
     if (!MediaHelper.hasGalleryCopy(src)) {
@@ -2676,7 +2683,19 @@ export class DownloadEngine {
       fs.unlinkSync(src);
       logInfo(`视频去重完成: ${src} -> ${dest}（公共副本已删，相册那份保留）`);
     } catch (e) {
-      logWarn(`删公共副本失败（正本已归位，可手动删）: ${(e as Error).message}`);
+      // r620：删公共副本失败必须回滚任务指向公共正本，否则任务切沙箱后存量对账
+      // 再也看不到这份孤儿。回滚后下次启动/回前台对账会重试（沙箱副本已就位，
+      // 重试只剩删公共那一步）。软件内播放仍走公共正本，不受影响。
+      MediaHelper.remapGalleryCopy(dest, src);
+      task.filePath = oldPath;
+      task.fileName = oldName;
+      try {
+        await this.persistTask(task);
+      } catch (e2) {
+        logWarn(`删公共副本失败且回滚落库失败: ${(e2 as Error).message}`);
+      }
+      this.emitStatus(task);
+      logWarn(`删公共副本失败，已回滚任务指向待下次对账重试: ${(e as Error).message}`);
     }
   }
 
@@ -2689,6 +2708,76 @@ export class DownloadEngine {
     const tasks: DownloadTaskInfo[] = Array.from(this.tasks.values());
     for (const task of tasks) {
       await this.collapseVideoToSandbox(task);
+      await this.cleanPublicOrphanCopy(task);
+    }
+  }
+
+  /**
+   * r620：存量孤儿对账——旧版删公共副本失败时任务已切沙箱，公共目录留下一份
+   * 无人跟踪的同名文件（图库里与相册资产成对出现）。任务已完成 mp4、正本在
+   * 沙箱、相册映射存在、公共目录同名文件大小与沙箱正本一致，四者齐备才删
+   * 公共孤儿；大小不一致绝不删（可能是用户自己的同名文件）。
+   */
+  private async cleanPublicOrphanCopy(task: DownloadTaskInfo): Promise<void> {
+    if (!this.context || task.status !== TaskStatus.COMPLETED) {
+      return;
+    }
+    if (!task.fileName.toLowerCase().endsWith('.mp4')) {
+      return;
+    }
+    const sandboxDir: string = MediaHelper.sandboxDownloadDir(this.context);
+    if (!task.filePath.startsWith(sandboxDir + '/')) {
+      return;
+    }
+    if (!MediaHelper.hasGalleryCopy(task.filePath)) {
+      return;
+    }
+    let pubDir: string = PublicDownloadDir.resolveDir();
+    if (pubDir.length === 0 || !pubDir.includes('/Download/')) {
+      pubDir = '/storage/Users/currentUser/Download/com.example.onedm.lite';
+    }
+    // 正本名可能带去重后缀「 (1)」，公共孤儿是原名，两个候选都查
+    const orphanNames: string[] = [task.fileName];
+    const suffixMatch: RegExpExecArray | null = /^(.*) \(\d+\)(\.mp4)$/i.exec(task.fileName);
+    if (suffixMatch) {
+      orphanNames.push(`${suffixMatch[1]}${suffixMatch[2]}`);
+    }
+    let orphan: string = '';
+    for (const name of orphanNames) {
+      const candidate: string = `${pubDir}/${name}`;
+      try {
+        if (fs.accessSync(candidate)) {
+          orphan = candidate;
+          break;
+        }
+      } catch (e) {
+        // 继续查下一个候选
+      }
+    }
+    if (orphan.length === 0) {
+      return;
+    }
+    try {
+      if (!fs.accessSync(orphan) || !fs.accessSync(task.filePath)) {
+        return;
+      }
+      if (fs.statSync(orphan).size !== fs.statSync(task.filePath).size) {
+        logWarn(`公共目录同名文件大小与正本不一致，保留不删: ${task.fileName}`);
+        return;
+      }
+    } catch (e) {
+      return;
+    }
+    try {
+      await PublicDownloadDir.ensurePublicDirPath(this.context as common.UIAbilityContext);
+    } catch (e) {
+      logWarn(`孤儿清理前刷新公共目录授权失败，继续尝试: ${(e as Error).message}`);
+    }
+    try {
+      fs.unlinkSync(orphan);
+      logInfo(`存量公共孤儿副本已清理: ${orphan}（正本在沙箱，相册那份保留）`);
+    } catch (e) {
+      logWarn(`存量公共孤儿副本清理失败，下次对账重试: ${(e as Error).message}`);
     }
   }
 
