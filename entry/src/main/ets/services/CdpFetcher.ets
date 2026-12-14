@@ -77,7 +77,8 @@ interface PlaylistCaptureWaiter {
 export class CdpFetcher {
   /** DevTools 服务端口（0–1024 禁用，9222 是惯用端口）。 */
   private static readonly PORT: number = 9222;
-  private static readonly TIMEOUT_MS: number = 90000;
+  /** r600：单次 CDP 拉取超时 90s→20s 快速降级（挂起补片不再死等） */
+  private static readonly TIMEOUT_MS: number = 12000; // r606：20s→12s，宿主繁忙时早降级 fetch（11:03 实证 CDP 级白等 20s 后 fetch 秒回）
   private static readonly CMD_TIMEOUT_MS: number = 15000;
   private static debuggingEnabled: boolean = false;
   private static ws: webSocket.WebSocket | null = null;

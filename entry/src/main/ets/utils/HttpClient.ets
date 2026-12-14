@@ -20,7 +20,7 @@ import fs from '@ohos.file.fs';
 import { BusinessError } from '@ohos.base';
 import { SettingsStore } from '../services/SettingsStore';
 import { SiteSettingsStore, SiteSettings } from '../services/SiteSettingsStore';
-import { logWarn } from './Logger';
+import { logInfo, logWarn } from './Logger';
 import { originOf, hostOf, registrableDomain, maskUrlPassword, isMediaContentType } from './UrlUtils';
 
 /** 错误前缀：上层按前缀判断类型，避免依赖自定义 Error 子类的 instanceof */
@@ -58,6 +58,17 @@ export interface StreamResult {
   written: number;
   total: number;
   responseCode: number;
+}
+
+/** r584：Range 试探不合法（416 / Content-Range 起点不符 / 响应头迟迟不来）——
+ * 上层据此回退为不带 Range 的全量重下，不算下载失败。 */
+export const ERR_STREAM_RANGE_INVALID: string = 'STREAM_RANGE_INVALID';
+
+/** r584：streamToFile 附加选项（续传偏移 + 在途请求注册/注销回调，供暂停瞬间秒断） */
+export interface StreamToFileOptions {
+  resumeFrom: number;
+  onRequestReady?: (request: http.HttpRequest) => void;
+  onRequestDone?: (request: http.HttpRequest) => void;
 }
 
 /**
@@ -201,6 +212,10 @@ export class HttpClient {
       m.indexOf('connection reset') >= 0 || m.indexOf('connection abort') >= 0 ||
       m.indexOf('connection closed') >= 0 || m.indexOf('network') >= 0 ||
       m.indexOf('econnrefused') >= 0 || m.indexOf('econnreset') >= 0 ||
+      // r618：VPN/代理抖动三形态（2300999 Internal error 已含、2300028
+      // timeout 已含、2300018 Transferred a partial file 补归类）——
+      // partial 不归类时原生同路线空重试且兜底尾巴门进不去。
+      m.indexOf('partial file') >= 0 || m.indexOf('2300018') >= 0 ||
       m.indexOf('internal error') >= 0 || HttpClient.isTlsError(e);
   }
 
@@ -442,23 +457,54 @@ export class HttpClient {
     extraHeaders: Record<string, string>,
     onChunk: (chunkBytes: number, received: number, total: number) => void,
     shouldStop: () => StreamStopDecision,
-    override?: Timeouts): Promise<StreamResult> {
+    override?: Timeouts,
+    options?: StreamToFileOptions): Promise<StreamResult> {
     const request: http.HttpRequest = http.createHttp();
     const t: Timeouts = override ?? HttpClient.timeouts();
-    const file: fs.File = fs.openSync(filePath, fs.OpenMode.READ_WRITE | fs.OpenMode.CREATE | fs.OpenMode.TRUNC);
-    const fd: number = file.fd;
-    // 停止原因：null=继续；'pause'/'cancel'=用户要求中止。用显式联合类型，不用 any。
+    const resumeFrom: number = options?.resumeFrom ?? 0;
+    // r584：resumeFrom>0 时先不打开文件——等 headersReceive 判定 200/206 再决定
+    // TRUNC 全量写还是 APPEND 追加写；判定前到达的数据块先缓冲（上限见下），
+    // 绝不能把 200 全量响应体 append 到旧文件尾。resumeFrom=0 口径不变：立即 TRUNC 直写。
+    let fd: number = -1;
+    let decided: boolean = false;
+    let appendMode: boolean = false;
+    let pendingChunks: Array<ArrayBuffer> = [];
+    let pendingBytes: number = 0;
+    // Phase 2：预决策缓冲封顶 4MB，给在途单块留余量，流式路径内存恒定 <10MB
+    const PENDING_CAP: number = 4 * 1024 * 1024;
     let stopReason: 'pause' | 'cancel' | null = null;
     let received: number = 0;
     let total: number = -1;
     let responseCode: number = -1;
     let streamErrorMessage: string = '';
+    let rangeInvalid: boolean = false;
+
+    const openForWrite = (append: boolean): void => {
+      const mode: number = append
+        ? (fs.OpenMode.READ_WRITE | fs.OpenMode.APPEND)
+        : (fs.OpenMode.READ_WRITE | fs.OpenMode.CREATE | fs.OpenMode.TRUNC);
+      fd = fs.openSync(filePath, mode).fd;
+      appendMode = append;
+      decided = true;
+      if (append) {
+        received = resumeFrom;
+      }
+      // 判定前缓冲的块按序落盘
+      for (const buf of pendingChunks) {
+        if (buf.byteLength > 0) {
+          fs.writeSync(fd, buf);
+          received += buf.byteLength;
+          onChunk(buf.byteLength, received, total);
+        }
+      }
+      pendingChunks = [];
+      pendingBytes = 0;
+    };
 
     const dataHandler = (chunk: ArrayBuffer): void => {
-      if (stopReason !== null) {
+      if (stopReason !== null || rangeInvalid) {
         return;
       }
-      // 毫秒级暂停响应：每块数据到达先检查用户操作
       const decision: StreamStopDecision = shouldStop();
       if (decision !== 'continue') {
         stopReason = decision;
@@ -466,11 +512,24 @@ export class HttpClient {
         return;
       }
       try {
-        if (chunk.byteLength > 0) {
-          fs.writeSync(fd, chunk);
-          received += chunk.byteLength;
-          onChunk(chunk.byteLength, received, total);
+        if (chunk.byteLength === 0) {
+          return;
         }
+        if (!decided) {
+          pendingChunks.push(chunk);
+          pendingBytes += chunk.byteLength;
+          if (pendingBytes > PENDING_CAP) {
+            // 响应头迟迟不来还一直来数据：不敢猜 200/206，判 Range 试探无效，
+            // 上层回退全量重下（安全优先于省流量）。
+            rangeInvalid = true;
+            logWarn(`Range 试探: 响应头未到已缓冲 ${pendingBytes} 字节，回退全量重下`);
+            try { request.destroy(); } catch (e) { /* 忽略 */ }
+          }
+          return;
+        }
+        fs.writeSync(fd, chunk);
+        received += chunk.byteLength;
+        onChunk(chunk.byteLength, received, total);
       } catch (e) {
         streamErrorMessage = e instanceof Error ? e.message : `${e}`;
         try { request.destroy(); } catch (e2) { /* 忽略 */ }
@@ -478,26 +537,101 @@ export class HttpClient {
     };
     const progressHandler = (info: http.DataReceiveProgressInfo): void => {
       if (info.totalSize > 0) {
-        total = info.totalSize;
+        // 206 追加时 totalSize 是剩余长度，补上已下偏移才是全长
+        const full: number = appendMode ? resumeFrom + info.totalSize : info.totalSize;
+        if (full > total) {
+          total = full;
+        }
       }
     };
     const endHandler = (): void => {
       // 数据全部到达；真正的完成判定在 await requestInStream resolve 后做
     };
+    const headersHandler = (header: Object): void => {
+      if (decided || resumeFrom <= 0) {
+        return;
+      }
+      const headers: Record<string, string> = header as Record<string, string>;
+      let statusLine: string = '';
+      let contentRange: string = '';
+      for (const key of Object.keys(headers)) {
+        const lk: string = key.toLowerCase();
+        if (lk === 'status-line') {
+          statusLine = `${headers[key]}`;
+        } else if (lk === 'content-range') {
+          contentRange = `${headers[key]}`;
+        }
+      }
+      const statusMatch: RegExpExecArray | null = /(\d{3})/.exec(statusLine);
+      const status: number = statusMatch ? parseInt(statusMatch[1], 10) : -1;
+      try {
+        if (status === 206 || contentRange.length > 0) {
+          const m: RegExpExecArray | null = /bytes\s+(\d+)-(\d+)\/(\d+|\*)/.exec(contentRange);
+          const start: number = m ? parseInt(m[1], 10) : -1;
+          if (start === resumeFrom) {
+            if (m && m[3] !== '*') {
+              total = parseInt(m[3], 10);
+            }
+            logInfo(`Range 试探: 206 合法，从 ${resumeFrom} 字节追加续传`);
+            openForWrite(true);
+          } else {
+            rangeInvalid = true;
+            logWarn(`Range 试探: 206 但 Content-Range 起点不符（期望 ${resumeFrom}，头=${contentRange}），回退全量重下`);
+            try { request.destroy(); } catch (e) { /* 忽略 */ }
+          }
+        } else if (status === 200) {
+          logInfo(`Range 试探: 服务器回 200 不支持续传，清空临时文件从 0 重下`);
+          openForWrite(false);
+        } else if (status === 416) {
+          rangeInvalid = true;
+          logWarn(`Range 试探: 416（偏移 ${resumeFrom} 不可满足），回退全量重下`);
+          try { request.destroy(); } catch (e) { /* 忽略 */ }
+        }
+        // status 读不到（-1）时不判定：继续缓冲，等 requestInStream 的状态码
+        // 在收尾处兜底（见下方 decided 兜底），缓冲上限防内存堆积。
+      } catch (e) {
+        streamErrorMessage = e instanceof Error ? e.message : `${e}`;
+        try { request.destroy(); } catch (e2) { /* 忽略 */ }
+      }
+    };
 
     try {
+      if (resumeFrom <= 0) {
+        openForWrite(false);
+      }
+      // r584：启动前注册在途请求，暂停/取消可当场 off+destroy 秒断，不等下一块
+      if (options?.onRequestReady) {
+        options.onRequestReady(request);
+      }
+      request.on('headersReceive', headersHandler);
       request.on('dataReceive', dataHandler);
       request.on('dataReceiveProgress', progressHandler);
       request.on('dataEnd', endHandler);
+      const headers: Record<string, string> = HttpClient.mergeHeaders(HttpClient.defaultHeaders, extraHeaders);
+      if (resumeFrom > 0) {
+        headers['Range'] = `bytes=${resumeFrom}-`;
+        headers['Accept-Encoding'] = 'identity';
+      }
       responseCode = await request.requestInStream(url, {
         method: http.RequestMethod.GET,
-        header: HttpClient.mergeHeaders(HttpClient.defaultHeaders, extraHeaders),
+        header: headers,
         expectDataType: http.HttpDataType.ARRAY_BUFFER,
         connectTimeout: t.connect,
         readTimeout: t.read
       });
+      if (rangeInvalid) {
+        throw new Error(`${ERR_STREAM_RANGE_INVALID}: Range 试探不合法`);
+      }
       if (responseCode !== 200 && responseCode !== 206) {
         throw new Error(`HTTP ${responseCode}`);
+      }
+      if (!decided) {
+        // headersReceive 没给出可判定状态（无 Status-Line 等）：用最终状态码兜底。
+        // 206 但没校验过 Content-Range 起点，不敢 append，回退全量；200 直接 TRUNC 写缓冲。
+        if (responseCode === 206) {
+          throw new Error(`${ERR_STREAM_RANGE_INVALID}: 206 但响应头无法校验区间`);
+        }
+        openForWrite(false);
       }
       if (streamErrorMessage.length > 0) {
         throw new Error(streamErrorMessage);
@@ -511,17 +645,39 @@ export class HttpClient {
       return { written: received, total: total, responseCode: responseCode };
     } catch (e) {
       const err: Error = e instanceof Error ? e : new Error(`${e}`);
-      // 暂停/取消错误原样抛出，别被 normalizeError 包成网络错误
-      if (err.message.startsWith(ERR_STREAM_PAUSED) || err.message.startsWith(ERR_STREAM_CANCELED)) {
+      if (err.message.startsWith(ERR_STREAM_PAUSED) || err.message.startsWith(ERR_STREAM_CANCELED) ||
+        err.message.startsWith(ERR_STREAM_RANGE_INVALID)) {
         throw err;
+      }
+      if (rangeInvalid) {
+        throw new Error(`${ERR_STREAM_RANGE_INVALID}: Range 试探不合法`);
+      }
+      // r583/r584：destroy()（含暂停瞬间外部秒断）后 requestInStream 多以通用异常
+      // reject，只要停止原因已置位、或此刻 shouldStop 仍要求停，就归类为暂停/取消，
+      // 绝不能包成网络错误触发上层自动重试。
+      let decision: StreamStopDecision = stopReason ?? 'continue';
+      if (decision === 'continue') {
+        try { decision = shouldStop(); } catch (e2) { /* 问不到就按原错误走 */ }
+      }
+      if (decision === 'pause') {
+        throw new Error(`${ERR_STREAM_PAUSED}: 用户暂停`);
+      }
+      if (decision === 'cancel') {
+        throw new Error(`${ERR_STREAM_CANCELED}: 用户取消`);
       }
       throw HttpClient.normalizeError(e as Object);
     } finally {
-      request.off('dataReceive', dataHandler);
-      request.off('dataReceiveProgress', progressHandler);
-      request.off('dataEnd', endHandler);
+      try { request.off('headersReceive', headersHandler); } catch (e) { /* 忽略 */ }
+      try { request.off('dataReceive', dataHandler); } catch (e) { /* 忽略 */ }
+      try { request.off('dataReceiveProgress', progressHandler); } catch (e) { /* 忽略 */ }
+      try { request.off('dataEnd', endHandler); } catch (e) { /* 忽略 */ }
       try { request.destroy(); } catch (e) { /* 忽略 */ }
-      try { fs.closeSync(fd); } catch (e) { /* 忽略 */ }
+      if (fd >= 0) {
+        try { fs.closeSync(fd); } catch (e) { /* 忽略 */ }
+      }
+      if (options?.onRequestDone) {
+        options.onRequestDone(request);
+      }
     }
   }
 

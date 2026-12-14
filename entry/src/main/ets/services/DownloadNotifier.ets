@@ -38,6 +38,9 @@ export class DownloadNotifier {
   /** r580：实况窗连续全模式失败次数与下次重试时刻（退避防刷屏） */
   private liveViewFailStreak: number = 0;
   private liveViewNextRetryAt: number = 0;
+  /** r592：首次 Invalid parameter 后本会话停发实况窗进度更新（防刷屏）；
+   * 长时任务保活/释放走 BackgroundRunner，不受影响。 */
+  private liveViewDisabledThisSession: boolean = false;
 
   static getInstance(): DownloadNotifier {
     if (!DownloadNotifier.instance) {
@@ -71,7 +74,8 @@ export class DownloadNotifier {
 
   /** 下载进度通知（每秒最多更新一次） */
   async notifyProgress(taskId: string, fileName: string, downloaded: number, total: number,
-    speed: number = 0, percentOverride: number = -1, segmentText: string = ''): Promise<void> {
+    speed: number = 0, percentOverride: number = -1, segmentText: string = '',
+    stageText: string = '下载中'): Promise<void> {
     const settings: SettingsStore = SettingsStore.getInstance();
     if (!settings.notificationsEnabled || !settings.showPersistentNotification) {
       return;
@@ -80,9 +84,15 @@ export class DownloadNotifier {
     // 通知中心只留一条；保活未开/系统通知 id 未知时才退回应用自有通知。
     const now: number = Date.now();
     const last: number = this.lastUpdate.get(taskId) ?? 0;
-    const percent: number = percentOverride >= 0 ? Math.min(99, Math.floor(percentOverride))
+    let percent: number = percentOverride >= 0 ? Math.min(99, Math.floor(percentOverride))
       : (total > 0 ? Math.min(99, Math.floor((downloaded / total) * 100)) : -1);
     const lastPct: number = this.lastPercent.get(taskId) ?? -1;
+    // 单调钳位（第二道防线，引擎 notifyBasis 是第一道）：同阶段内
+    // 百分比不回退；整任务重下由引擎调 resetProgressFloor 清地板。
+    // 转码阶段 lastPercent 已被完成通知清掉，从 0 起不被下载高位钉住。
+    if (percent >= 0 && lastPct > percent) {
+      percent = lastPct;
+    }
     // 节流：2 秒一次，或百分比变化 ≥1% 且距上次 ≥500ms（防高频 publish 唤醒面板）
     if (now - last < 2000 && !(percent - lastPct >= 1 && now - last >= 500)) {
       return;
@@ -93,9 +103,9 @@ export class DownloadNotifier {
     const segText: string = segmentText.length > 0 ? ` · ${segmentText}` : '';
     const text: string = percent >= 0
       ? (total > 0
-        ? `下载中 ${percent}% · ${formatSize(downloaded)}/${formatSize(total)}${segText}${speedText}`
-        : `下载中 ${percent}% · ${formatSize(downloaded)}${segText}${speedText}`)
-      : `下载中 · ${formatSize(downloaded)}${segText}${speedText}`;
+        ? `${stageText} ${percent}% · ${formatSize(downloaded)}/${formatSize(total)}${segText}${speedText}`
+        : `${stageText} ${percent}% · ${formatSize(downloaded)}${segText}${speedText}`)
+      : `${stageText} · ${formatSize(downloaded)}${segText}${speedText}`;
     const sysId: number = BackgroundRunner.notificationId();
     if (sysId > 0) {
       // 已有应用自有进度通知（保活后开等时序）先撤，避免双条
@@ -104,14 +114,24 @@ export class DownloadNotifier {
         this.lastUpdate.set(taskId, now);
         this.lastPercent.set(taskId, percent);
       }
-      await this.publishSystemLiveView(sysId, fileName, text, percent);
+      await this.publishSystemLiveView(sysId, fileName, text, percent, downloaded, total);
       return;
     }
     await this.publish(taskId, fileName, text, true, false, 'openHome', percent);
   }
 
+  /** 整任务重下重置时清单调地板（引擎 notifyBasis 判读到进度单位变小
+   * 时调）；不清 lastUpdate，节流节奏不变。 */
+  resetProgressFloor(taskId: string): void {
+    this.lastPercent.delete(taskId);
+  }
+
   /** 下载完成通知 */
   async notifyComplete(taskId: string, fileName: string): Promise<void> {
+    // Phase 7 防僵尸：先撤常驻进度通知再看开关——此前通知关闭/退订时
+    // 直接 return，进度通知永远挂着成僵尸。清理与是否发结果通知解耦。
+    this.lastUpdate.delete(taskId);
+    await this.cancel(taskId);
     const settings: SettingsStore = SettingsStore.getInstance();
     if (!settings.notificationsEnabled) {
       return;
@@ -119,9 +139,6 @@ export class DownloadNotifier {
     if (NotificationOptOutStore.getInstance().isOptedOut(NotificationType.DOWNLOAD_COMPLETE)) {
       return;
     }
-    this.lastUpdate.delete(taskId);
-    // 先把常驻的进度通知撤掉，再发结果通知，避免两条同时挂着
-    await this.cancel(taskId);
     // r194：接线 playSoundOnComplete / vibrateOnComplete（原 1DM 的完成提醒）。
     // 提示音走通知槽 SERVICE_INFORMATION（LEVEL_HIGH，带系统默认提示音 + 横幅）；
     // 震动直接调 vibrator（通知槽的震动开关本版 API 改不了，只能走这个）。
@@ -148,6 +165,9 @@ export class DownloadNotifier {
 
   /** 下载失败通知 */
   async notifyFailed(taskId: string, fileName: string, reason: string): Promise<void> {
+    // Phase 7 防僵尸：同 notifyComplete，先撤进度通知再看开关
+    this.lastUpdate.delete(taskId);
+    await this.cancel(taskId);
     const settings: SettingsStore = SettingsStore.getInstance();
     if (!settings.notificationsEnabled) {
       return;
@@ -155,8 +175,6 @@ export class DownloadNotifier {
     if (NotificationOptOutStore.getInstance().isOptedOut(NotificationType.DOWNLOAD_FAILED)) {
       return;
     }
-    this.lastUpdate.delete(taskId);
-    await this.cancel(taskId);
     await this.publish(taskId, fileName, `下载失败：${reason}`, false, false, 'openDetails');
     this.notificationIds.delete(taskId);
   }
@@ -193,6 +211,10 @@ export class DownloadNotifier {
   async cancel(taskId: string): Promise<void> {
     const id: number | undefined = this.notificationIds.get(taskId);
     if (id === undefined) {
+      // 进度合并进系统实况窗时无自有通知 id，但节流/单调状态仍须清，
+      // 否则转码/重下阶段的百分比会被上一阶段高位钳住。
+      this.lastUpdate.delete(taskId);
+      this.lastPercent.delete(taskId);
       return;
     }
     try {
@@ -206,42 +228,121 @@ export class DownloadNotifier {
   }
 
   /**
+   * Phase 7 防僵尸启动对账：进程被杀/异常退出后，上个进程发的 ongoing
+   * 进度通知可能残留在通知中心（新进程 notificationIds 为空、按 id
+   * 撤不掉）。启动时查系统活跃通知，撤掉本应用全部 ongoing 条目
+   * （进度类）；完成/失败等非 ongoing 结果通知保留给用户看。
+   * 失败静默降级，不影响启动与下载。
+   */
+  async cleanupStaleOngoing(): Promise<void> {
+    try {
+      const active: notificationManager.NotificationRequest[] =
+        await notificationManager.getActiveNotifications();
+      let removed: number = 0;
+      for (const req of active) {
+        if (req.isOngoing === true && req.id !== undefined && req.id > 0) {
+          try {
+            await notificationManager.cancel(req.id);
+            removed++;
+          } catch (e) {
+            // 单条撤失败忽略，继续清其余
+          }
+        }
+      }
+      if (removed > 0) {
+        logInfo(`防僵尸清理：启动对账撤掉 ${removed} 条残留进度通知`);
+      }
+    } catch (e) {
+      logWarn(`防僵尸清理：查活跃通知失败（忽略）: ${(e as Error).message}`);
+    }
+    this.notificationIds.clear();
+    this.lastUpdate.clear();
+    this.lastPercent.clear();
+  }
+
+  /**
    * r575：同 id 更新系统长时任务实况窗通知（官方口径：三方不能直接建
    * 实况窗，系统代理创建后同 id 发布更新指定内容；数据传输进度更新必须
    * 为实况窗）。typeCode 8 = 数据传输场景（官方示例口径），title/text
    * 必填非空，进度条走 downloadTemplate（title/fileName/progressValue）。
    * 发布失败只留痕，下轮进度再试，不退回双条。
    */
+  /** r590：百分比归一化——NaN/Infinity/负数/小数/current>total 全部钳位。
+   * 总量未知/非法时返回 0（降级口径，不传越界百分比）。 */
+  private static normalizePercent(percent: number, current: number, total: number): number {
+    let raw: number = percent;
+    if (!Number.isFinite(raw) && Number.isFinite(current) && Number.isFinite(total) && total > 0) {
+      raw = (Math.max(0, current) / total) * 100;
+    }
+    if (!Number.isFinite(raw)) {
+      return 0;
+    }
+    return Math.min(99, Math.max(0, Math.floor(raw)));
+  }
+
   private async publishSystemLiveView(sysId: number, title: string, text: string,
-    percent: number): Promise<void> {
+    percent: number, currentBytes: number = -1, totalBytes: number = -1): Promise<void> {
     // r580：真机 Aria2 单文件任务（总量未知 percent=-1、长中文文件名）每轮
     // Invalid parameter 刷屏。参数合法化：标题/文本截断、百分比钳制、
     // 总量未知也给 progress 0（不再传 undefined 字段）；失败按模式降级
     // （全量→无模板→最小参数）逐级试，成功记住模式；全模式连续失败
     // 3 次后退避 60 秒且只记一行，不再每 2 秒刷日志。
+    // r590：入参全归一化——sysId 正整数校验、percent 取整钳 [0,99]
+    // （NaN 时 Math.max(0,NaN)=NaN 曾直传系统）、title/text 空兜底；
+    // 首次失败打字段快照；异常全吞不外抛，与下载链路完全解耦。
     const now: number = Date.now();
-    if (now < this.liveViewNextRetryAt) {
+    if (this.liveViewDisabledThisSession || now < this.liveViewNextRetryAt) {
       return;
     }
-    const safeTitle: string = title.length > 60 ? `${title.substring(0, 57)}…` : title;
-    const safeText: string = text.length > 120 ? `${text.substring(0, 117)}…` : text;
-    const pct: number = Math.min(99, Math.max(0, percent));
+    if (!Number.isFinite(sysId) || sysId <= 0 || Math.floor(sysId) !== sysId) {
+      return;
+    }
+    const titleOrFallback: string = title.trim().length > 0 ? title : 'OneDM';
+    const textOrFallback: string = text.trim().length > 0 ? text : '下载中';
+    const safeTitle: string = titleOrFallback.length > 60
+      ? `${titleOrFallback.substring(0, 57)}…` : titleOrFallback;
+    const safeText: string = textOrFallback.length > 120
+      ? `${textOrFallback.substring(0, 117)}…` : textOrFallback;
+    const pct: number = DownloadNotifier.normalizePercent(percent, currentBytes, totalBytes);
+    // r592：字节进度须 total>0、current>=0 且均有限才算有效钳位；
+    // 分片百分比（percentOverride）无字节总量时仍有效。
+    const byteProgressValid: boolean = Number.isFinite(totalBytes) && totalBytes > 0 &&
+      Number.isFinite(currentBytes) && currentBytes >= 0;
+    const hasPercent: boolean = Number.isFinite(percent) && percent >= 0 &&
+      (totalBytes <= 0 || byteProgressValid);
+    // r592：真机三轮证据——总量未知时带 progress{100,0} 被拒（r590）、
+    // 不带 progress 也被拒（r591 快照 total=-1/mode=2/title=OneDM/
+    // textLen=9，title/text 均在 SDK 上限 1024/3072B 内），而百分比
+    // 已知的 HLS 任务同路径全程正常。结论：typeCode 8 数据传输实况窗
+    // 实际要求有效进度，百分比未知无合法 payload。此时不发布实况窗
+    // 更新（系统长时任务通知本身仍在），总量一已知下轮自动恢复。
+    if (!hasPercent) {
+      return;
+    }
     for (let mode: number = this.liveViewMode; mode <= 2; mode++) {
+      // r591：真机快照 total=-1/pct=0/mode=2 仍 Invalid parameter，而总量
+      // 已知任务全程正常——总量未知时 progress{100,0,true} 本身被系统拒。
+      // SDK 中 NotificationSystemLiveViewContent.progress 为可选字段
+      // （notificationContent.d.ts），未知总量时整段不带 progress，
+      // 只发 typeCode/title/text；已知总量保持原样。
+      const liveView: notificationManager.NotificationSystemLiveViewContent = {
+        typeCode: 8,
+        title: mode >= 2 ? 'OneDM' : safeTitle,
+        text: safeText
+      };
+      if (hasPercent) {
+        liveView.progress = { maxValue: 100, currentValue: pct, isPercentage: true };
+      }
       const request: notificationManager.NotificationRequest = {
         id: sysId,
         notificationSlotType: notificationManager.SlotType.LIVE_VIEW,
         content: {
           notificationContentType: notificationManager.ContentType.NOTIFICATION_CONTENT_SYSTEM_LIVE_VIEW,
-          systemLiveView: {
-            typeCode: 8,
-            title: mode >= 2 ? 'OneDM' : safeTitle,
-            text: safeText,
-            progress: { maxValue: 100, currentValue: pct, isPercentage: true }
-          }
+          systemLiveView: liveView
         },
         isOngoing: true
       };
-      if (mode === 0 && percent >= 0) {
+      if (mode === 0 && hasPercent) {
         request.template = {
           name: 'downloadTemplate',
           data: {
@@ -261,15 +362,22 @@ export class DownloadNotifier {
         return;
       } catch (e) {
         if (mode === 2) {
-          this.liveViewFailStreak++;
-          if (this.liveViewFailStreak >= 3) {
-            this.liveViewNextRetryAt = now + 60000;
-            this.liveViewFailStreak = 0;
-            this.liveViewMode = 0;
-            logWarn(`更新系统长时任务通知进度连续失败，退避 60 秒: ${(e as Error).message}`);
-          } else {
-            logWarn(`更新系统长时任务通知进度失败（第 ${this.liveViewFailStreak} 次）: ${(e as Error).message}`);
+          // r590：每轮退避周期首次全模式失败打字段快照，便于定位
+          // Invalid parameter 到底是哪个字段越界（只打长度不打原文）。
+          if (this.liveViewFailStreak === 0) {
+            logWarn(`系统长时任务通知首次失败快照: id=${sysId} current=${currentBytes} ` +
+              `total=${totalBytes} pct=${pct} mode=${mode} titleLen=${safeTitle.length} ` +
+              `textLen=${safeText.length} err=${(e as Error).message}`);
+            // r592：payload 实际值诊断（无敏感信息），下次一锤定音
+            logWarn(`系统长时任务通知失败payload: slot=LIVE_VIEW typeCode=8 ` +
+              `title=${liveView.title.substring(0, 20)} text=${liveView.text} ` +
+              `progress=${liveView.progress ? `${liveView.progress.currentValue}/${liveView.progress.maxValue}` : '无'} ` +
+              `isOngoing=true template=${request.template ? '有' : '无'}`);
           }
+          // r592：首次全模式失败立即降级——本会话不再重试实况窗进度
+          // 更新，避免刷屏；长时任务保活/释放不受影响。
+          this.liveViewDisabledThisSession = true;
+          logWarn(`更新系统长时任务通知进度失败，本会话停发进度更新（保活不受影响）: ${(e as Error).message}`);
         }
       }
     }
@@ -294,13 +402,16 @@ export class DownloadNotifier {
         // 忽略：槽已存在
       }
     }
+    // r590：标题/正文非空兜底（系统对空串同样报 Invalid parameter）
+    const safeTitle: string = title.trim().length > 0 ? title : 'OneDM';
+    const safeText: string = text.trim().length > 0 ? text : '下载中';
     const request: notificationManager.NotificationRequest = {
       id: id,
       content: {
         notificationContentType: notificationManager.ContentType.NOTIFICATION_CONTENT_BASIC_TEXT,
         normal: {
-          title: title,
-          text: text,
+          title: safeTitle,
+          text: safeText,
           additionalText: '1DM'
         }
       },
@@ -318,13 +429,13 @@ export class DownloadNotifier {
     // SDK notificationTemplate.d.ts：name 固定 downloadTemplate，data 含
     // title/fileName/progressValue 0-100，系统渲染进度条/进度环）。
     // 总量未知（progressPercent<0）时不挂模板，只发文本。
-    if (progressPercent >= 0) {
+    if (Number.isFinite(progressPercent) && progressPercent >= 0) {
       request.template = {
         name: 'downloadTemplate',
         data: {
-          title: title,
-          fileName: text,
-          progressValue: Math.min(99, Math.max(0, progressPercent))
+          title: safeTitle,
+          fileName: safeText,
+          progressValue: DownloadNotifier.normalizePercent(progressPercent, -1, -1)
         }
       };
     }

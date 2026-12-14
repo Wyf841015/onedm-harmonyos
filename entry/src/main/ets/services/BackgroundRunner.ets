@@ -19,6 +19,29 @@ export class BackgroundRunner {
   /** r575：系统长时任务通知 id（实况窗）。进度更新同 id 发布即原地刷新
    *  系统那条通知，不再另发应用进度通知，通知中心只留一条。-1=未知。 */
   private static notifId: number = -1;
+  /** 是否仍有活动下载需要 dataTransfer 保活（refreshBackgroundState
+   * 经 start/stop 表达意图）。旁听保活延后释放时据此判读：仍需要就
+   * 降级交还、不再需要就整条停掉，不留僵尸长时任务。 */
+  private static desired: boolean = false;
+
+  static isDesired(): boolean {
+    return BackgroundRunner.desired;
+  }
+
+  /** 合并长时任务已被旁听保活整条停掉时同步标志并撤实况窗通知 */
+  static async markStopped(): Promise<void> {
+    const staleNotifId: number = BackgroundRunner.notifId;
+    BackgroundRunner.running = false;
+    BackgroundRunner.notifId = -1;
+    BackgroundRunner.desired = false;
+    if (staleNotifId > 0) {
+      try {
+        await notificationManager.cancel(staleNotifId);
+      } catch (e) {
+        // 忽略：可能已被系统随任务释放级联撤掉
+      }
+    }
+  }
 
   static notificationId(): number {
     return BackgroundRunner.notifId;
@@ -38,14 +61,16 @@ export class BackgroundRunner {
   }
 
   static async start(context: common.Context): Promise<void> {
+    if (!SettingsStore.getInstance().backgroundKeepAlive) {
+      BackgroundRunner.desired = false;
+      return;
+    }
+    BackgroundRunner.desired = true;
     if (BackgroundRunner.running) {
       return;
     }
     // 用户关掉“后台保活”就不申请长时任务：通知栏不会出现系统那条，
     // 代价是切后台一段时间后系统可能冻结进程（回前台会自动续传）
-    if (!SettingsStore.getInstance().backgroundKeepAlive) {
-      return;
-    }
     try {
       const agent = await wantAgent.getWantAgent({
         wants: [{
@@ -95,8 +120,61 @@ export class BackgroundRunner {
     }
   }
 
+  /**
+   * Phase 7 防僵尸启动对账：进程被杀/异常退出后，系统长时任务与其实况窗
+   * 通知可能残留（新进程 running=false，stop() 会直接返回、清不掉）。
+   * 启动时（尚无活跃下载）查系统在持任务：含 audioPlayback 说明旁听
+   * 合并任务在持，不动；只有 dataTransfer 残留则释放并撤其实况窗通知。
+   * 全程 best-effort，失败静默降级不影响启动。
+   */
+  static async reconcileStale(context: common.Context): Promise<void> {
+    if (BackgroundRunner.running) {
+      return;
+    }
+    try {
+      const infos: backgroundTaskManager.ContinuousTaskInfo[] =
+        await backgroundTaskManager.getAllContinuousTasks(context);
+      if (infos.length === 0) {
+        return;
+      }
+      const sniffHeld: boolean = infos.some((info: backgroundTaskManager.ContinuousTaskInfo) =>
+        info.backgroundModes.includes('audioPlayback'));
+      if (sniffHeld) {
+        return;
+      }
+      const staleIds: number[] = infos
+        .filter((info: backgroundTaskManager.ContinuousTaskInfo) =>
+          info.backgroundModes.includes('dataTransfer'))
+        .map((info: backgroundTaskManager.ContinuousTaskInfo) => info.notificationId);
+      if (staleIds.length === 0) {
+        return;
+      }
+      try {
+        await backgroundTaskManager.stopBackgroundRunning(context);
+      } catch (e) {
+        // 释放失败也继续撤通知
+      }
+      for (const id of staleIds) {
+        if (id > 0) {
+          try {
+            await notificationManager.cancel(id);
+          } catch (e) {
+            // 忽略：可能已被系统级联撤掉
+          }
+        }
+      }
+      BackgroundRunner.notifId = -1;
+      logInfo(`防僵尸清理：启动对账释放 ${staleIds.length} 个残留长时任务并撤实况窗`);
+    } catch (e) {
+      logWarn(`防僵尸清理：启动对账失败（忽略）: ${(e as Error).message}`);
+    }
+  }
+
   /** 没有活动下载就释放常驻任务 */
   static async stop(context: common.Context): Promise<void> {
+    // 先记意图：旁听合并任务在持时本函数会暂缓释放，延后释放的
+    // 保活侧靠 desired 判读是降级交还还是整条停掉。
+    BackgroundRunner.desired = false;
     if (!BackgroundRunner.running) {
       return;
     }
@@ -121,7 +199,14 @@ export class BackgroundRunner {
       await backgroundTaskManager.stopBackgroundRunning(context);
       logInfo('已释放后台常驻任务');
     } catch (e) {
-      logWarn(`释放后台常驻任务失败: ${(e as Error).message}`);
+      const msg: string = (e as Error).message;
+      if (msg.includes('9800005')) {
+        // r603：系统侧已无在持任务（被回收/保活侧已停），幂等视为已释放，
+        // finally 照常清标志撤通知，不刷警告。
+        logInfo('释放后台常驻任务：系统已无在持任务（9800005），视为已释放');
+      } else {
+        logWarn(`释放后台常驻任务失败: ${msg}`);
+      }
     } finally {
       // 释放失败也把标志清掉，否则下次 start() 以为还在运行直接返回，后台就再也保不住了
       BackgroundRunner.running = false;

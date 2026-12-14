@@ -23,6 +23,9 @@ export class SpeedLimiter {
   /** r491：单任务限速覆盖表（taskId → KB/s，>0 才有项）；引擎在启动任务时按
    * 任务记录写入、任务收尾时随 clear() 一并摘除。优先级：单任务 > 站点 > 全局 */
   private taskLimits: Map<string, number> = new Map<string, number>();
+  /** Phase 4：活跃任务优先级登记（taskId → priority，1=极速优先）。
+   * 引擎 startTask 登记、任务退出（finally）摘除；setTaskPriority 运行时改。 */
+  private taskPriorities: Map<string, number> = new Map<string, number>();
 
   static getInstance(): SpeedLimiter {
     if (!SpeedLimiter.instance) {
@@ -37,7 +40,28 @@ export class SpeedLimiter {
       this.taskLimits.set(taskId, kbps);
     } else {
       this.taskLimits.delete(taskId);
+    this.taskPriorities.delete(taskId);
     }
+  }
+
+  /** Phase 4：登记/摘除活跃任务优先级（active=false 摘除）。 */
+  setTaskPriority(taskId: string, priority: number, active: boolean): void {
+    if (active) {
+      this.taskPriorities.set(taskId, priority);
+    } else {
+      this.taskPriorities.delete(taskId);
+    }
+  }
+
+  /** Phase 4：当前是否有极速优先任务在活跃（配额模式是否开启）。 */
+  hasActivePriority(): boolean {
+    let found: boolean = false;
+    this.taskPriorities.forEach((v: number) => {
+      if (v === 1) {
+        found = true;
+      }
+    });
+    return found;
   }
 
   /**
@@ -63,6 +87,18 @@ export class SpeedLimiter {
     }
     const globalLimit: number = settings.speedLimitKBps;
     if (globalLimit > 0) {
+      // Phase 4 优先级配额：有极速任务活跃时，极速任务共用 80% 全局配额桶、
+      // 普通任务共用剩余 20% 桶（保连接存活）；无极速任务时回落单一全局桶。
+      // 单任务/站点限速仍优先于配额（上方已 return）。未设全局限速时配额不生效。
+      if (this.hasActivePriority()) {
+        const mine: number = this.taskPriorities.get(taskId) ?? 0;
+        if (mine === 1) {
+          await this.consume('prio80', Math.max(1, Math.floor(globalLimit * 0.8)) * 1024, bytes);
+        } else {
+          await this.consume('normal20', Math.max(1, Math.floor(globalLimit * 0.2)) * 1024, bytes);
+        }
+        return;
+      }
       await this.consume(GLOBAL_KEY, globalLimit * 1024, bytes);
     }
   }

@@ -14,6 +14,7 @@ import { HttpClient } from '../utils/HttpClient';
 import { SettingsStore } from './SettingsStore';
 import { guessFileName, isDownloadableUrl, resolveUrl, isHashLikeName, isGenericMediaName, fallbackMediaName, isM3u8ContentType, isHlsTechName, hlsTitleFileName, isStubMediaName, titleAsPrefix } from '../utils/UrlUtils';
 import { logInfo, logWarn } from '../utils/Logger';
+import { isDashContentType, isMpdUrl, looksLikeMpdText } from './MpdParser';
 import common from '@ohos.app.ability.common';
 
 /** 抓到的可下载链接 */
@@ -22,6 +23,8 @@ export class GrabbedLink {
   fileName: string = '';
   /** 是否为 HLS 流 */
   isM3u8: boolean = false;
+  /** r587：是否为 DASH（MPD）流 */
+  isMpd: boolean = false;
   /** 页面请求该地址时用的原请求头（JSON 字符串，1DM 的做法：下载时原样带上） */
   headersJson: string = '';
   /** 嗅探时浏览器自己拉到的 m3u8 清单正文（1DM 的做法：下载时直接用它，不重新拉清单） */
@@ -46,9 +49,11 @@ export class GrabbedLink {
     // 不等 body 被读成 text——播放器用 arrayBuffer 读清单时正文根本拿不到）。
     this.isM3u8 = url.split('?')[0].toLowerCase().endsWith('.m3u8') ||
       (playlistText ?? '').trim().startsWith('#EXTM3U') || isM3u8ContentType(contentType ?? '');
+    this.isMpd = !this.isM3u8 && (isMpdUrl(url) || isDashContentType(contentType ?? '') ||
+      looksLikeMpdText(playlistText ?? ''));
     this.fileName = this.isM3u8
       ? guessFileName(url).replace(/\.m3u8$/i, '.ts')
-      : guessFileName(url);
+      : (this.isMpd ? guessFileName(url).replace(/\.mpd$/i, '.mp4') : guessFileName(url));
     // r464：HLS 的名字是技术名（hls、hls-1080p-8a92c）/哈希名/通用名时一样没法读，
     // 有页面标题就按“标题-画质”命名（与 MP4 候选用的是同一套标题来源）。
     // 这里还不知道谁是 ★ 主视频，先按非主档给（带画质后缀）；抓取定稿/派发时

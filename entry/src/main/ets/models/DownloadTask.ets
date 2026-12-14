@@ -89,6 +89,8 @@ export class DownloadTaskInfo {
   transcodeProgress: number = -1;
   /** 是否为 HLS（m3u8）任务 */
   isM3u8: boolean = false;
+  /** r587：是否为 DASH（MPD）任务。运行时字段不落库——重启后按 URL 后缀/清单正文再判定 */
+  isMpd: boolean = false;
   /** HLS 是否加密 */
   isM3u8Encrypted: boolean = false;
   /** HLS 解密密钥（十六进制字符串，任务完成后可清除） */
@@ -165,6 +167,17 @@ export class DownloadTaskInfo {
    */
   parkedWaiting: boolean = false;
   /**
+   * r616：独立音轨阶段（运行时字段，不落库）：'' = 视频下载/无分离音轨，
+   * 'audio' = 拉取独立音轨分片中，'merge' = 合并音视频中。视频分片
+   * 100/100 后还要下音轨+合并，卡面/通知据此切换阶段文案与阶段进度，
+   * 不再满条假停。暂停/取消/失败/完成各收尾点与 sessionWaiting 同点位清；
+   * 重启后为 ''，续传走 alreadyDone 路径重进音轨阶段时重新置位。
+   */
+  audioStage: string = '';
+  /** r616：独立音轨已下/总分片（运行时字段，不落库；音轨整条重拉不续片） */
+  audioDoneSegments: number = 0;
+  audioTotalSegments: number = 0;
+  /**
    * r491：单任务限速（KB/s，落库）；0 = 未设置（跟随全局/站点限速）。
    * 启动任务时经 Aria2Bridge 以 max-download-limit 下发（aria2 路径），
    * 非 aria2 路径由 SpeedLimiter 的单任务桶兜底（优先级 单任务 > 站点 > 全局）。
@@ -176,6 +189,21 @@ export class DownloadTaskInfo {
    * 任务（补跑前先清本字段，防重复触发）；用户手动开始任务时也清。
    */
   scheduledAt: number = 0;
+  /** Phase 1：多镜像源 URL 数组 JSON（同文件备用 CDN），默认 '[]'；调度使用留待 Phase 4 */
+  mirrorUrlsJson: string = '[]';
+  /** Phase 1：调度优先级（0 普通 / 1 极速优先），默认 0 */
+  priority: number = 0;
+
+  /**
+   * Phase 1 rawHeadersJson：嗅探时完整请求头快照。既有 additionalHeaders
+   * 语义完全相同（Referer/Origin/Cookie/UA/Sec-Fetch-* 原样 JSON 落库），
+   * 故以别名映射同一存储，不双写两份。
+   */
+  get rawHeadersJson(): string { return this.additionalHeaders; }
+  set rawHeadersJson(v: string) { this.additionalHeaders = v; }
+  /** Phase 1 cleanFingerprint：清单去参指纹，即既有 hlsPlaylistKey（v2 剥签名），别名映射不双写 */
+  get cleanFingerprint(): string { return this.hlsPlaylistKey; }
+  set cleanFingerprint(v: string) { this.hlsPlaylistKey = v; }
 
   /** 浅拷贝（分段数组复制一份，段对象共用），供列表页刷新 UI 用 */
   clone(): DownloadTaskInfo {
@@ -206,8 +234,13 @@ export class DownloadTaskInfo {
     c.pausedByWebView = this.pausedByWebView;
     c.sessionWaiting = this.sessionWaiting;
     c.parkedWaiting = this.parkedWaiting;
+    c.audioStage = this.audioStage;
+    c.audioDoneSegments = this.audioDoneSegments;
+    c.audioTotalSegments = this.audioTotalSegments;
     c.speedLimitKBps = this.speedLimitKBps;
     c.scheduledAt = this.scheduledAt;
+    c.mirrorUrlsJson = this.mirrorUrlsJson;
+    c.priority = this.priority;
     c.etag = this.etag;
     c.lastModified = this.lastModified;
     c.hlsDoneSegments = this.hlsDoneSegments;
@@ -218,6 +251,39 @@ export class DownloadTaskInfo {
     c.failCount = this.failCount;
     return c;
   }
+}
+
+/** r616：独立音轨阶段文案（卡面副标题/通知阶段共用）；非音轨阶段回空串 */
+export function audioStageText(task: DownloadTaskInfo): string {
+  if (task.audioStage === 'audio') {
+    return task.audioTotalSegments > 0
+      ? `拉取独立音轨 ${task.audioDoneSegments}/${task.audioTotalSegments}`
+      : '拉取独立音轨';
+  }
+  if (task.audioStage === 'merge') {
+    return '合并音视频中';
+  }
+  return '';
+}
+
+/**
+ * r617：阶段直显进度（用户定版，替代 r616 权重 90/8/2）——视频段按视频
+ * 分片百分比；进入独立音轨段进度条直接切换为音轨进度（已下/总音轨片），
+ * 合并段固定 99，完成才 100。卡面/详情/通知三处共用，口径一致。
+ * 音轨总数未解析出时回 0（文案「拉取独立音轨」无片数，条从 0 起涨）。
+ */
+export function stageHlsPercent(task: DownloadTaskInfo, videoPercent: number): number {
+  if (task.audioStage === 'merge') {
+    return 99;
+  }
+  if (task.audioStage === 'audio') {
+    if (task.audioTotalSegments > 0) {
+      return Math.min(100, Math.max(0,
+        (task.audioDoneSegments / task.audioTotalSegments) * 100));
+    }
+    return 0;
+  }
+  return videoPercent;
 }
 
 /** 进度回调事件 */

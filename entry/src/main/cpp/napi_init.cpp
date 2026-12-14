@@ -30,6 +30,9 @@ struct AsyncCtx {
   napi_threadsafe_function progressTsfn = nullptr;
   bool is_merge = false;
   bool is_hls = false; // r228：FFmpeg 直接拉 HLS
+  int64_t remux_offset = 0;    // remux 可选：输入字节偏移（裁头直读）
+  int64_t remux_max_bytes = 0; // remux 可选：至多读的输入字节（小样本探测）
+  bool remux_faststart = true; // remux 可选：false 时 moov 留文件尾
   bool is_aria2 = false; // r247：Aria2 下载单个文件
   bool is_aria2_batch = false; // r463：Aria2 单会话批量下载（HLS 分片）
   // r463：批量下载的四组平行数组（下标对齐）与结果 JSON（ExecuteWork 里生成）
@@ -219,8 +222,10 @@ void ExecuteWork(napi_env /*env*/, void *data) {
     ctx->result = ffmpeg_merge(ctx->input.c_str(), ctx->input2.c_str(),
                                ctx->output.c_str(), ctx->errbuf, sizeof(ctx->errbuf));
   } else {
-    ctx->result = ffmpeg_remux(ctx->input.c_str(), ctx->output.c_str(),
-                               ctx->errbuf, sizeof(ctx->errbuf));
+    ctx->result = ffmpeg_remux_ex(ctx->input.c_str(), ctx->output.c_str(),
+                                  ctx->remux_offset, ctx->remux_max_bytes,
+                                  ctx->remux_faststart ? 1 : 0,
+                                  ctx->errbuf, sizeof(ctx->errbuf));
   }
 }
 
@@ -255,10 +260,10 @@ void CompleteWork(napi_env env, napi_status /*status*/, void *data) {
 }
 
 napi_value StartAsync(napi_env env, napi_callback_info info, bool is_merge, bool is_hls = false) {
-  // remux 2 个参数（input, output）；merge 3 个（video, audio, output）；
-  // r228 downloadHls 3 个（url, output, headers）
-  size_t argc = (is_merge || is_hls) ? 3 : 2;
-  napi_value args[3] = {nullptr, nullptr, nullptr};
+  // remux 2-5 个参数（input, output, offset?, maxBytes?, faststart?）；
+  // merge 3 个（video, audio, output）；r228 downloadHls 3 个（url, output, headers）
+  size_t argc = (is_merge || is_hls) ? 3 : 5;
+  napi_value args[5] = {nullptr, nullptr, nullptr, nullptr, nullptr};
   napi_value this_arg = nullptr;
   if (napi_get_cb_info(env, info, &argc, args, &this_arg, nullptr) != napi_ok) {
     return nullptr;
@@ -269,7 +274,7 @@ napi_value StartAsync(napi_env env, napi_callback_info info, bool is_merge, bool
         ? "downloadHls(url, output, headers) 需要 3 个字符串参数"
         : (is_merge
           ? "merge(video, audio, output) 需要 3 个字符串参数"
-          : "remux(input, output) 需要 2 个字符串参数"));
+          : "remux(input, output, offset?, maxBytes?, faststart?) 需要至少 2 个字符串参数"));
     return nullptr;
   }
   AsyncCtx *ctx = new AsyncCtx();
@@ -284,6 +289,37 @@ napi_value StartAsync(napi_env env, napi_callback_info info, bool is_merge, bool
     delete ctx;
     napi_throw_type_error(env, nullptr, "参数必须是字符串");
     return nullptr;
+  }
+  if (!is_merge && !is_hls) {
+    // remux 可选参数：offset/maxBytes 为 number（字节数，double 承载 2GB+ 无损），
+    // faststart 为 boolean；传了但类型不对直接报错，不静默忽略。
+    if (argc >= 3 && args[2]) {
+      double v = 0;
+      if (napi_get_value_double(env, args[2], &v) != napi_ok || v < 0) {
+        delete ctx;
+        napi_throw_type_error(env, nullptr, "remux offset 必须是非负 number");
+        return nullptr;
+      }
+      ctx->remux_offset = static_cast<int64_t>(v);
+    }
+    if (argc >= 4 && args[3]) {
+      double v = 0;
+      if (napi_get_value_double(env, args[3], &v) != napi_ok || v < 0) {
+        delete ctx;
+        napi_throw_type_error(env, nullptr, "remux maxBytes 必须是非负 number");
+        return nullptr;
+      }
+      ctx->remux_max_bytes = static_cast<int64_t>(v);
+    }
+    if (argc >= 5 && args[4]) {
+      bool v = true;
+      if (napi_get_value_bool(env, args[4], &v) != napi_ok) {
+        delete ctx;
+        napi_throw_type_error(env, nullptr, "remux faststart 必须是 boolean");
+        return nullptr;
+      }
+      ctx->remux_faststart = v;
+    }
   }
 
   napi_value promise = nullptr;

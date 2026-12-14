@@ -36,3 +36,16 @@ export async function utlsFetchToFileText(url: string, referer: string, cookie: 
   ua: string, destPath: string): Promise<string> {
   return utlsProbe.utlsFetchToFile(url, referer, cookie, ua, destPath);
 }
+
+/**
+ * r602：清 libfetcher 的共享连接池（切网时调）——旧网络上建的池连接
+ * 切网后全是死连接，留着会被后续分片复用撞 unexpected EOF。同步调用
+ * （Go 侧只丢一张 map）；桥/libfetcher 不可用时回 false、不抛。
+ */
+export function utlsResetPool(): boolean {
+  try {
+    return utlsProbe.utlsResetPool();
+  } catch (e) {
+    return false;
+  }
+}

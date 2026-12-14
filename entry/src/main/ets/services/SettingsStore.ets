@@ -93,6 +93,10 @@ export class SettingsStore {
   // ---- 下载 ----
   /** 最大并行线程数（单个任务内的分段并发数，1-8） */
   maxThreads: number = 4;
+  /** r588：门禁接管并发配置（2/4/8/12，默认 8）——接管自适应并发的
+   * 起步值与上限；慢速均时降并发、429/503 降至 4 路退避的保护不变，
+   * 恢复上限即此值。普通 HLS 路线并发（maxThreads）不动。 */
+  takeoverConcurrency: number = 8;
   /** 同时下载的任务数上限（排队执行，默认 3） */
   maxParallelTasks: number = 3;
   /** 仅 Wi-Fi 下载 */
@@ -298,6 +302,8 @@ export class SettingsStore {
   sniffProbeOnEnqueue: boolean = true;
   /** ④广告源头拦截：只拦高置信广告域名（不碰媒体/文档），带开关默认保守 */
   sniffAdSourceBlock: boolean = false;
+  /** r587：MSE 加密流提示——页面用 MediaSource 播放且没嗅到明文清单时提示会话旁听 */
+  sniffMseHint: boolean = true;
   /** 抓取链接后关闭标签页 */
   closeTabAfterCapture: boolean = false;
   /** 嗅探时同时记页面标题 */
@@ -351,6 +357,9 @@ export class SettingsStore {
       this.siteUaModes = {};
     }
     this.maxThreads = (await p.get('max_threads', 4)) as number;
+    // r588：接管并发只认 2/4/8/12 四档，存值异常回默认 8
+    const tc: number = (await p.get('takeover_concurrency', 8)) as number;
+    this.takeoverConcurrency = (tc === 2 || tc === 4 || tc === 8 || tc === 12) ? tc : 8;
     this.maxParallelTasks = (await p.get('max_parallel_tasks', 3)) as number;
     if (this.maxParallelTasks < 1) {
       this.maxParallelTasks = 1;
@@ -390,6 +399,17 @@ export class SettingsStore {
     this.aria2MaxConnectionPerServer = SettingsStore.clampInt((await p.get('aria2_max_conn_per_server', 16)) as number, 1, 16, 16);
     this.aria2Split = SettingsStore.clampInt((await p.get('aria2_split', 16)) as number, 1, 16, 16);
     this.aria2MinSplitSizeMB = SettingsStore.clampInt((await p.get('aria2_min_split_mb', 4)) as number, 1, 100, 4);
+    // r583 一次性迁移：411 把 min-split 默认 20MB→4MB，但已存旧值的用户不受新默认影响。
+    // 仅当存值恰为旧默认 20 且无迁移标记时改 4 并置标记；用户后来手动改回 20 不再被覆盖。
+    const minSplitMigrated: boolean = (await p.get('aria2_min_split_migrated_411', false)) as boolean;
+    if (!minSplitMigrated) {
+      if (this.aria2MinSplitSizeMB === 20) {
+        this.aria2MinSplitSizeMB = 4;
+        await p.put('aria2_min_split_mb', 4);
+      }
+      await p.put('aria2_min_split_migrated_411', true);
+      await p.flush();
+    }
     this.aria2MaxOverallDownloadLimitKBps = Math.max(0, (await p.get('aria2_max_overall_kbps', 0)) as number);
     this.aria2MaxDownloadLimitKBps = Math.max(0, (await p.get('aria2_max_download_kbps', 0)) as number);
     this.aria2Continue = (await p.get('aria2_continue', true)) as boolean;
@@ -479,6 +499,7 @@ export class SettingsStore {
     this.sniffBodyMine = (await p.get('sniff_body_mine', true)) as boolean;
     this.sniffProbeOnEnqueue = (await p.get('sniff_probe_on_enqueue', true)) as boolean;
     this.sniffAdSourceBlock = (await p.get('sniff_ad_source_block', false)) as boolean;
+    this.sniffMseHint = (await p.get('sniff_mse_hint', true)) as boolean;
     this.closeTabAfterCapture = (await p.get('close_tab_after_capture', false)) as boolean;
     this.capturePageTitle = (await p.get('capture_page_title', true)) as boolean;
     this.smartDownload = (await p.get('smart_download', false)) as boolean;
@@ -513,6 +534,7 @@ export class SettingsStore {
     await this.putChanged(p, 'browser_return_chain', this.browserReturnChain);
     await p.put('site_ua_modes', JSON.stringify(this.siteUaModes));
     await this.putChanged(p, 'max_threads', this.maxThreads);
+    await this.putChanged(p, 'takeover_concurrency', this.takeoverConcurrency);
     await this.putChanged(p, 'max_parallel_tasks', this.maxParallelTasks);
     await this.putChanged(p, 'wifi_only', this.wifiOnly);
     await this.putChanged(p, 'download_dir', this.downloadDir);
@@ -598,6 +620,7 @@ export class SettingsStore {
     await this.putChanged(p, 'sniff_body_mine', this.sniffBodyMine);
     await this.putChanged(p, 'sniff_probe_on_enqueue', this.sniffProbeOnEnqueue);
     await this.putChanged(p, 'sniff_ad_source_block', this.sniffAdSourceBlock);
+    await this.putChanged(p, 'sniff_mse_hint', this.sniffMseHint);
     await this.putChanged(p, 'close_tab_after_capture', this.closeTabAfterCapture);
     await this.putChanged(p, 'capture_page_title', this.capturePageTitle);
     await this.putChanged(p, 'smart_download', this.smartDownload);

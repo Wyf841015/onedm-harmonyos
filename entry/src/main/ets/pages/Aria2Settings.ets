@@ -84,7 +84,7 @@ export struct Aria2Settings {
   @State maxConcurrent: number = 5;
   @State maxConnectionPerServer: number = 16;
   @State split: number = 16;
-  @State minSplitSizeMB: number = 5;
+  @State minSplitSizeMB: number = 4;
   @State maxOverallDownloadLimitKBps: number = 0;
   @State maxDownloadLimitKBps: number = 0;
   @State continueDownload: boolean = true;

@@ -1285,7 +1285,18 @@ export struct FileListView {
 
   private async deleteSelected(): Promise<void> {
     const paths: string[] = this.selectedPaths.slice();
-    for (const p of paths) {
+    // r618：先删相册副本，未删掉（弹窗取消等）的路径整条保留（文件+任务
+    // 记录都不删），保证相册与软件内状态一致；其余照常删除。
+    let galleryFailed: string[] = [];
+    try {
+      const res = await MediaHelper.deleteGalleryCopies(paths,
+        getContext(this) as common.UIAbilityContext);
+      galleryFailed = res.failedPaths;
+    } catch (e) {
+      galleryFailed = paths.slice();
+    }
+    const deletable: string[] = paths.filter((p: string) => galleryFailed.indexOf(p) < 0);
+    for (const p of deletable) {
       const f: ListedFile | undefined = this.files.find((x: ListedFile) => x.path === p);
       if (!f) {
         continue;
@@ -1320,14 +1331,16 @@ export struct FileListView {
         }
       }
     }
-    // r332：删掉的文件若登记过相册副本（r330），一并同步删除（无映射的路径自动跳过）
-    await MediaHelper.deleteGalleryCopies(paths, getContext(this) as common.UIAbilityContext).catch(() => {
-      // MediaHelper 内部已兜底，这里只是防 Promise 漏网
-    });
     this.clearSelection();
     this.multiSelect = false;
     await this.refresh();
-    promptAction.showToast({ message: `已删除 ${paths.length} 个文件` });
+    if (galleryFailed.length > 0) {
+      promptAction.showToast({
+        message: `相册副本未删除，已保留 ${galleryFailed.length} 个文件`
+      });
+    } else {
+      promptAction.showToast({ message: `已删除 ${paths.length} 个文件` });
+    }
   }
 
   // ---------------- 渲染 ----------------

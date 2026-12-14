@@ -5191,3 +5191,52 @@ export struct SpeedLimitDialog {
     .width('100%')
   }
 }
+
+/**
+ * Phase 4：添加备用源输入弹窗（首页长按菜单用）。样式照 SpeedLimitDialog：
+ * 标题 + 圆角输入框 + 说明小字 + 玻璃动作钮，无取消钮（点外侧/侧滑关）。
+ * 点「确定」把原始输入交 onConfirm，校验在引擎 addMirrorUrl，关弹窗由调用方做。
+ */
+@CustomDialog
+export struct MirrorUrlDialog {
+  controller?: CustomDialogController;
+  /** 已有备用源个数（说明文案用） */
+  mirrorCount: number = 0;
+  onConfirm: (url: string) => void = () => {};
+  onDismiss: () => void = () => {};
+  @State localText: string = '';
+
+  aboutToDisappear(): void {
+    this.onDismiss();
+  }
+
+  build() {
+    Column({ space: 8 }) {
+      Text('添加备用源').fontSize(18).fontWeight(FontWeight.Bold).fontColor(Theme.text())
+      TextInput({ placeholder: '粘贴同一文件的备用 CDN 链接', text: this.localText })
+        .height(40).borderRadius(20).padding({ left: 16, right: 16 })
+        .backgroundColor(Theme.isDark() ? '#262629' : '#F2F3F5')
+        .placeholderColor('#8E8E93')
+        .fontColor($r('sys.color.font_primary'))
+        .onChange((v: string) => {
+          this.localText = v;
+        })
+      Text(this.mirrorCount > 0
+        ? `已有 ${this.mirrorCount} 个备用源。下载时分片在主链接与各备用源间轮询拉取，坏源自动剔除。`
+        : '下载时分片在主链接与备用源间轮询拉取，坏源自动剔除；须为同一文件且支持断点续传。')
+        .fontSize(12).fontColor(Theme.muted())
+      Button('确定')
+        .border({ width: 1, color: Theme.controlBorder() })
+        .systemMaterial(Theme.material())
+        .width('100%').height(56).borderRadius(28)
+        .fontSize(15)
+        .backgroundColor(Theme.glass()).backgroundBlurStyle(BlurStyle.Thin)
+        .fontColor($r('sys.color.font_primary'))
+        .onClick(() => {
+          this.onConfirm(this.localText);
+        })
+    }
+    .padding(16)
+    .width('100%')
+  }
+}

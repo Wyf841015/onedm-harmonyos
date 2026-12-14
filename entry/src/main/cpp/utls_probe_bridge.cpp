@@ -25,11 +25,15 @@ namespace {
 using FetchFn = char *(*)(const char *, const char *, const char *, const char *);
 using FetchToFileFn = char *(*)(const char *, const char *, const char *, const char *, const char *);
 using FetchFreeFn = void (*)(char *);
+// r602: optional export (older libfetcher.so lacks it) — drop Go-side
+// shared connection pools on network switch.
+using ResetPoolFn = void (*)();
 
 std::mutex g_mu;
 FetchFn g_fetch = nullptr;
 FetchToFileFn g_fetchToFile = nullptr;
 FetchFreeFn g_fetchFree = nullptr;
+ResetPoolFn g_resetPool = nullptr;
 std::string g_loadError;
 
 bool EnsureLoaded() {
@@ -49,6 +53,8 @@ bool EnsureLoaded() {
     g_fetch = reinterpret_cast<FetchFn>(dlsym(handle, "Fetch"));
     g_fetchToFile = reinterpret_cast<FetchToFileFn>(dlsym(handle, "FetchToFile"));
     g_fetchFree = reinterpret_cast<FetchFreeFn>(dlsym(handle, "FetchFree"));
+    // r602: ResetPool is optional — absence only loses pool clearing.
+    g_resetPool = reinterpret_cast<ResetPoolFn>(dlsym(handle, "ResetPool"));
     if (g_fetch == nullptr || g_fetchToFile == nullptr || g_fetchFree == nullptr) {
         g_loadError = "dlsym Fetch/FetchToFile/FetchFree failed";
         g_fetch = nullptr;
@@ -168,10 +174,24 @@ napi_value UtlsFetchToFile(napi_env env, napi_callback_info info) {
     return promise;
 }
 
+// r602: synchronous pool reset (Go side just drops a map) — called from
+// the network-switch listener; returns whether the reset actually ran.
+napi_value UtlsResetPool(napi_env env, napi_callback_info /*info*/) {
+    bool ok = false;
+    if (EnsureLoaded() && g_resetPool != nullptr) {
+        g_resetPool();
+        ok = true;
+    }
+    napi_value res = nullptr;
+    napi_get_boolean(env, ok, &res);
+    return res;
+}
+
 napi_value Init(napi_env env, napi_value exports) {
     napi_property_descriptor desc[] = {
         {"utlsFetch", nullptr, UtlsFetch, nullptr, nullptr, nullptr, napi_default, nullptr},
         {"utlsFetchToFile", nullptr, UtlsFetchToFile, nullptr, nullptr, nullptr, napi_default, nullptr},
+        {"utlsResetPool", nullptr, UtlsResetPool, nullptr, nullptr, nullptr, napi_default, nullptr},
     };
     napi_define_properties(env, exports, sizeof(desc) / sizeof(desc[0]), desc);
     return exports;

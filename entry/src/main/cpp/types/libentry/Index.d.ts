@@ -2,7 +2,12 @@
  * FFmpeg NAPI 桥接的 ArkTS 侧声明（与 entry/src/main/cpp/napi_init.cpp 对应）。
  * 两个函数都是异步的，返回 Promise；失败时 reject 一个 Error（message 是 FFmpeg 的错误文本）。
  */
-export const remux: (input: string, output: string) => Promise<void>;
+export const remux: (input: string, output: string, offset?: number,
+  maxBytes?: number, faststart?: boolean) => Promise<void>;
+/** r228：FFmpeg 直接拉 HLS 并流复制转 MP4（声明此前缺失，补齐与 napi_init.cpp 对应）。 */
+export const downloadHls: (url: string, output: string, headers: string) => Promise<void>;
+/** r157：设置 native 里程碑追踪文件路径（声明此前缺失，补齐）。 */
+export const setTracePath: (path: string) => void;
 export const merge: (video: string, audio: string, output: string) => Promise<void>;
 /** r247：Aria2 下载单个文件；r253：可选第 6 个参数 onProgress，下载进行中约每 200ms 报一次（已下载字节、总字节，总字节未知为 0）。
  *  r456：可选第 7 个参数 cancelKey——本轮下载的取消键，cancelAria2Download(同键) 可中断它；

@@ -27,7 +27,8 @@ const CREATE_TASK_TABLE: string =
   'cookies TEXT, additional_headers TEXT, playlist_text TEXT, transcode_error TEXT, ' +
   'etag TEXT, last_modified TEXT, hls_done_segments INTEGER, ' +
   'hls_playlist_key TEXT, hls_bytes_done INTEGER, hls_total_segments INTEGER, ' +
-  'speed_limit_kb INTEGER, scheduled_at INTEGER, audio_url TEXT)';
+  'speed_limit_kb INTEGER, scheduled_at INTEGER, audio_url TEXT, ' +
+  "mirror_urls TEXT DEFAULT '[]', priority INTEGER DEFAULT 0)";
 
 const CREATE_SEGMENT_TABLE: string =
   'CREATE TABLE IF NOT EXISTS segments (' +
@@ -52,14 +53,15 @@ const TASK_COLUMNS: string[] = ['id', 'url', 'file_name', 'file_path', 'total_si
   'is_m3u8', 'is_m3u8_encrypted', 'm3u8_key_hex', 'm3u8_iv_hex', 'fail_count', 'referer',
   'cookies', 'additional_headers', 'transcode_error', 'etag', 'last_modified',
   'hls_done_segments', 'hls_playlist_key', 'hls_bytes_done', 'playlist_text',
-  'hls_total_segments', 'speed_limit_kb', 'scheduled_at'];
+  'hls_total_segments', 'speed_limit_kb', 'scheduled_at', 'audio_url',
+  'mirror_urls', 'priority'];
 
 const TASK_COLUMNS_LITE: string[] = ['id', 'url', 'file_name', 'file_path', 'total_size',
   'downloaded_size', 'status', 'speed', 'created_at', 'error_message',
   'is_m3u8', 'is_m3u8_encrypted', 'm3u8_key_hex', 'm3u8_iv_hex', 'fail_count', 'referer',
   'cookies', 'additional_headers', 'transcode_error', 'etag', 'last_modified',
   'hls_done_segments', 'hls_playlist_key', 'hls_bytes_done', 'hls_total_segments',
-  'speed_limit_kb', 'scheduled_at'];
+  'speed_limit_kb', 'scheduled_at', 'audio_url', 'mirror_urls', 'priority'];
 
 export class DownloadStore {
   private static instance: DownloadStore | null = null;
@@ -89,7 +91,8 @@ export class DownloadStore {
       'playlist_text TEXT', 'transcode_error TEXT', 'etag TEXT', 'last_modified TEXT',
       'hls_done_segments INTEGER', 'hls_playlist_key TEXT', 'hls_bytes_done INTEGER',
       'hls_total_segments INTEGER', 'speed_limit_kb INTEGER', 'scheduled_at INTEGER',
-      'audio_url TEXT'];
+      'audio_url TEXT', "mirror_urls TEXT DEFAULT '[]'",
+      'priority INTEGER DEFAULT 0'];
     for (const col of addedColumns) {
       try {
         await this.rdbStore.executeSql(`ALTER TABLE downloads ADD COLUMN ${col}`);
@@ -140,7 +143,9 @@ export class DownloadStore {
       hls_total_segments: task.hlsTotalSegments,
       speed_limit_kb: task.speedLimitKBps,
       scheduled_at: task.scheduledAt,
-      audio_url: task.audioUrl
+      audio_url: task.audioUrl,
+      mirror_urls: task.mirrorUrlsJson,
+      priority: task.priority
     };
     // 清单正文只在确实持有它时才写，避免用空串覆盖库里已有的值
     if (includePlaylist) {
@@ -370,6 +375,15 @@ export class DownloadStore {
     const audioUrlCol: number = resultSet.getColumnIndex('audio_url');
     if (audioUrlCol >= 0) {
       task.audioUrl = resultSet.getString(audioUrlCol) ?? '';
+    }
+    // Phase 1：多镜像/优先级按列名读（老库迁移前缺列保持默认 '[]'/0）
+    const mirrorCol: number = resultSet.getColumnIndex('mirror_urls');
+    if (mirrorCol >= 0) {
+      task.mirrorUrlsJson = resultSet.getString(mirrorCol) ?? '[]';
+    }
+    const priorityCol: number = resultSet.getColumnIndex('priority');
+    if (priorityCol >= 0) {
+      task.priority = resultSet.getLong(priorityCol);
     }
     if (withPlaylist) {
       task.playlistText = resultSet.getString(24) ?? '';

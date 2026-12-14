@@ -15,3 +15,9 @@ export const utlsFetch: (url: string, referer: string, cookie: string, ua: strin
  */
 export const utlsFetchToFile: (url: string, referer: string, cookie: string, ua: string,
   destPath: string) => Promise<string>;
+
+/**
+ * r602: drop libfetcher's shared connection pools (network switch).
+ * Synchronous; true when the Go-side ResetPool actually ran.
+ */
+export const utlsResetPool: () => boolean;

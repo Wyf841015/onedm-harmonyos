@@ -30,7 +30,7 @@ import { SettingsStore } from '../services/SettingsStore';
 import { Scheduler } from '../services/Scheduler';
 import { Theme } from '../services/Theme';
 import { TabScrollers, HOME_BAR_BOTTOM_HEIGHT, TabBarScrollHideTracker } from '../services/TabScrollers';
-import { DownloadTaskInfo, ProgressEvent, TaskStatus } from '../models/DownloadTask';
+import { DownloadTaskInfo, ProgressEvent, TaskStatus, audioStageText, stageHlsPercent } from '../models/DownloadTask';
 import { TwitterResolver, TwitterVideo } from '../services/TwitterResolver';
 import { ShareParser, ShareParseResult, ShareCandidate, DouyinShareTarget, TwHttpOutcome } from '../services/ShareParser';
 import { extOfFile } from '../services/FilePostProcess';
@@ -41,7 +41,7 @@ import { CdpPassiveSniffer } from '../services/CdpPassiveSniffer';
 import { buildMsBarContent, MsBarParams, MultiSelectBarHost, MS_BAR_SWAP_DELAY_MS } from '../components/MultiSelectBarDialog';
 import { PublicDownloadDir } from '../services/PublicDownloadDir';
 import { logInfo, logWarn } from '../utils/Logger';
-import { NewDownloadDialog, DeleteConfirmDialog, ShareParseDialog, ShareResultDialog, SpeedLimitDialog } from '../components/TaskDialogs';
+import { NewDownloadDialog, DeleteConfirmDialog, ShareParseDialog, ShareResultDialog, SpeedLimitDialog, MirrorUrlDialog } from '../components/TaskDialogs';
 import { GlassDialog } from '../components/GlassDialog';
 import { uiMaterial, ComponentContent } from '@kit.ArkUI';
 
@@ -428,6 +428,8 @@ export struct HomeTab {
   @State sharePrefillText: string = '';
   /** r491：单任务限速弹窗控制器（长按菜单「限速」用） */
   private speedLimitController: CustomDialogController | null = null;
+  /** Phase 4：添加备用源弹窗控制器（长按菜单用） */
+  private mirrorController: CustomDialogController | null = null;
   private lastHomeShownTick: number = 0;
   private lastMultiSignal: number = 0;
   private lastMoreSignal: number = 0;
@@ -1218,7 +1220,7 @@ export struct HomeTab {
         // r393：暂停态只按落盘分片比显示——downloadedSize 含在途批次字节，
         // 暂停后百分比还涨会像没停住；在途字节落盘前被杀会丢弃，不算已下载
         if (task.status === TaskStatus.PAUSED) {
-          return (prog.done / prog.total) * 100;
+          return stageHlsPercent(task, (prog.done / prog.total) * 100);
         }
         const live: DownloadTaskInfo | undefined = this.engine.getTask(task.id);
         const written: number = live ? live.hlsBytesDone : 0;
@@ -1234,15 +1236,15 @@ export struct HomeTab {
             Math.max(0, task.downloadedSize - written) / avgSeg, prog.total - writtenSegs);
           const effective: number = Math.min(prog.total,
             Math.max(prog.done, writtenSegs + partial));
-          return (effective / prog.total) * 100;
+          return stageHlsPercent(task, (effective / prog.total) * 100);
         }
-        return (prog.done / prog.total) * 100;
+        return stageHlsPercent(task, (prog.done / prog.total) * 100);
       }
       // r392：内存分片表不存在时（重启后、还没点继续）用落库的已下/总数兜底，
       // 暂停态的卡片进度条不再是空条；无落库总数（没解析过清单）才回落 0/100
       if (task.hlsTotalSegments > 0) {
         const pct: number = (task.hlsDoneSegments / task.hlsTotalSegments) * 100;
-        return Math.min(100, Math.max(0, pct));
+        return stageHlsPercent(task, Math.min(100, Math.max(0, pct)));
       }
       return task.status === TaskStatus.COMPLETED ? 100 : 0;
     }
@@ -1278,7 +1280,11 @@ export struct HomeTab {
   private progressText(taskIn: DownloadTaskInfo): string {
     const task: DownloadTaskInfo = this.liveTask(taskIn);
     let base = '';
-    if (task.isM3u8) {
+    // r616：独立音轨/合并阶段副标题换阶段文案（音轨 X/总数），不再停「分片 100/100」
+    const stageText: string = audioStageText(task);
+    if (stageText.length > 0) {
+      base = stageText;
+    } else if (task.isM3u8) {
       const prog = HlsDownloader.getInstance().getSegmentProgress(task.id);
       if (prog) {
         base = `已下载 ${formatSize(this.displayDownloadedBytes(task))} · 分片 ${prog.done}/${prog.total}`;
@@ -1314,6 +1320,10 @@ export struct HomeTab {
     // r543：只剩挂起片等回前台补抓——行尾速度位显示「等待补片」
     if (task.parkedWaiting) {
       return '等待补片';
+    }
+    // r616：合并段无字节流动，行尾不挂旧速度假装在下
+    if (task.audioStage === 'merge') {
+      return '';
     }
     const speed: number = task.isM3u8 ? this.hlsDisplaySpeed(task) : task.speed;
     return speed > 0 ? this.formatSpeedCompact(speed) : '';
@@ -1462,6 +1472,13 @@ export struct HomeTab {
     // 的总大小分支进不去、原先只能落 progressText 的文案；这里直接按分片
     // 进度拼「已下载 · 分片」（速度由 taskSpeedText 以事件尾部平均单挂行尾）
     if (task.isM3u8 && task.status === TaskStatus.DOWNLOADING) {
+      // r617：音轨/合并阶段文案优先——r616 只把阶段分支加进 progressText，
+      // 但下载中卡面实际走本函数 HLS 分支直接拼「分片 d/t」，从不落到
+      // progressText，副标题故停在「分片 100/100」（真机截图实证）
+      const stageText: string = audioStageText(task);
+      if (stageText.length > 0) {
+        return stageText;
+      }
       const prog = HlsDownloader.getInstance().getSegmentProgress(task.id);
       if (prog) {
         // r455：重要项前置，分片数放尾；速度不在串内（taskSpeedText 行尾
@@ -1918,13 +1935,38 @@ export struct HomeTab {
    * 文件管理器里没了、相册里还在）。按 MediaHelper 的路径→资产映射删，
    * best-effort，失败只记日志、不影响删除本身。
    */
-  private syncDeleteGalleryCopies(paths: string[]): void {
-    if (paths.length === 0) {
-      return;
+  /**
+   * r618：删任务与相册副本联动——先删相册副本，成功（或无副本/开关关）
+   * 才删对应任务记录；相册未删掉（系统弹窗取消/权限未授权等）的任务
+   * 保留并提示，保证相册与软件内状态一致。多选部分成功只删成功的。
+   */
+  private async deleteTasksWithGallery(ids: string[]): Promise<void> {
+    const paths: string[] = this.taskFilePaths(ids);
+    let failedPaths: string[] = [];
+    if (paths.length > 0) {
+      try {
+        const res = await MediaHelper.deleteGalleryCopies(paths,
+          getContext(this) as common.UIAbilityContext);
+        failedPaths = res.failedPaths;
+      } catch (e) {
+        failedPaths = paths.slice();
+      }
     }
-    MediaHelper.deleteGalleryCopies(paths, getContext(this) as common.UIAbilityContext).catch(() => {
-      // MediaHelper 内部已兜底，这里只是防 Promise 漏网
-    });
+    let kept: number = 0;
+    for (const id of ids) {
+      const t: DownloadTaskInfo | undefined = this.tasks.find((x: DownloadTaskInfo) => x.id === id);
+      if (t && t.filePath.length > 0 && failedPaths.indexOf(t.filePath) >= 0) {
+        kept++;
+        continue;
+      }
+      this.logDeleteTask(id);
+      this.engine.deleteTask(id).catch(() => {
+        // 忽略
+      });
+    }
+    if (kept > 0) {
+      promptAction.showToast({ message: `相册副本未删除，已保留 ${kept} 个任务` });
+    }
   }
 
   /** 删除选中任务（多选底部栏，删前先弹确认） */
@@ -1941,14 +1983,9 @@ export struct HomeTab {
         taskName: this.deleteTaskName,
         onConfirm: () => {
           this.closeDeleteConfirm();
-          const paths: string[] = this.taskFilePaths(ids);
-          for (const id of ids) {
-            this.logDeleteTask(id);
-            this.engine.deleteTask(id).catch(() => {
-              // 忽略
-            });
-          }
-          this.syncDeleteGalleryCopies(paths);
+          this.deleteTasksWithGallery(ids).catch(() => {
+            // 忽略
+          });
           this.selectedTaskIds = [];
           this.multiSelect = false;
         },
@@ -2041,14 +2078,9 @@ export struct HomeTab {
         taskName: this.deleteTaskName,
         onConfirm: () => {
           this.closeDeleteConfirm();
-          const paths: string[] = this.taskFilePaths(ids);
-          for (const id of ids) {
-            this.logDeleteTask(id);
-            this.engine.deleteTask(id).catch(() => {
-              // 忽略
-            });
-          }
-          this.syncDeleteGalleryCopies(paths);
+          this.deleteTasksWithGallery(ids).catch(() => {
+            // 忽略
+          });
         },
         onDismiss: () => {
           this.showDeleteConfirm = false;
@@ -2075,12 +2107,9 @@ export struct HomeTab {
         onConfirm: () => {
           const id: string = this.deleteTaskId;
           this.closeDeleteConfirm();
-          const paths: string[] = this.taskFilePaths([id]);
-          this.logDeleteTask(id);
-          this.engine.deleteTask(id).catch(() => {
+          this.deleteTasksWithGallery([id]).catch(() => {
             // 忽略
           });
-          this.syncDeleteGalleryCopies(paths);
         },
         onDismiss: () => {
           this.showDeleteConfirm = false;
@@ -2794,12 +2823,13 @@ export struct HomeTab {
     if (task.status === TaskStatus.COMPLETED) {
       return this.canShareTask(task) ? 6 : 3;
     }
+    // Phase 4：下载中/暂停/排队/失败 +极速优先 +添加备用源 = 各 +2
     if (task.status === TaskStatus.DOWNLOADING) {
-      return 5;
+      return 7;
     }
     if (task.status === TaskStatus.PAUSED || task.status === TaskStatus.QUEUED ||
       task.status === TaskStatus.FAILED) {
-      return 6;
+      return 8;
     }
     return 4;
   }
@@ -2917,6 +2947,38 @@ export struct HomeTab {
     this.speedLimitController.open();
   }
 
+  /** Phase 4：长按菜单「添加备用源」——输入弹窗，校验/落库走引擎 addMirrorUrl */
+  private openMirrorDialog(task: DownloadTaskInfo): void {
+    this.mirrorController?.close();
+    this.mirrorController = new CustomDialogController({
+      builder: MirrorUrlDialog({
+        mirrorCount: DownloadEngine.parseMirrorUrls(task).length,
+        onConfirm: (url: string) => {
+          this.engine.addMirrorUrl(task.id, url).then((err: string) => {
+            if (err.length > 0) {
+              promptAction.showToast({ message: err });
+            } else {
+              this.mirrorController?.close();
+              promptAction.showToast({ message: '备用源已添加，下次下载走多镜像' });
+            }
+          }).catch((e: Error) => {
+            logWarn(`添加备用源失败: ${e.message}`);
+          });
+        },
+        onDismiss: () => {
+        }
+      }),
+      alignment: DialogAlignment.Center,
+      autoCancel: true,
+      customStyle: false,
+      backgroundColor: Color.Transparent,
+      cornerRadius: 24,
+      maskColor: 'rgba(0, 0, 0, 0.22)',
+      systemMaterial: Theme.materialOrFallback()
+    });
+    this.mirrorController.open();
+  }
+
   /** r491：长按菜单「定时开始」——系统日期时间选择器（showTime 带时间），
    * 选定且在未来才落库；过去时间直接提示重选 */
   private openSchedulePicker(task: DownloadTaskInfo): void {
@@ -3006,6 +3068,30 @@ export struct HomeTab {
             const t: DownloadTaskInfo = this.menuTask!;
             this.menuController?.close();
             this.openSpeedLimitDialog(t);
+          })
+        Divider().strokeWidth(0.5).color('rgba(128,128,128,0.18)').margin({ left: 24, right: 24 })
+      }
+      if (this.menuTask!.status === TaskStatus.DOWNLOADING || this.menuTask!.status === TaskStatus.PAUSED ||
+        this.menuTask!.status === TaskStatus.QUEUED || this.menuTask!.status === TaskStatus.FAILED) {
+        // Phase 4：极速优先开关 + 添加备用源（真生效：配额/多镜像，见引擎）
+        Button(this.menuTask!.priority === 1 ? '取消极速优先' : '设为极速优先')
+          .width('100%').height(48).fontSize(16).fontColor(Theme.text())
+          .backgroundColor(Color.Transparent).onClick(() => {
+            const t: DownloadTaskInfo = this.menuTask!;
+            const next: number = t.priority === 1 ? 0 : 1;
+            this.menuController?.close();
+            this.engine.setTaskPriority(t.id, next).then(() => {
+              promptAction.showToast({ message: next === 1 ? '已设为极速优先' : '已取消极速优先' });
+            }).catch((e: Error) => {
+              logWarn(`设置极速优先失败: ${e.message}`);
+            });
+          })
+        Divider().strokeWidth(0.5).color('rgba(128,128,128,0.18)').margin({ left: 24, right: 24 })
+        Button('添加备用源').width('100%').height(48).fontSize(16).fontColor(Theme.text())
+          .backgroundColor(Color.Transparent).onClick(() => {
+            const t: DownloadTaskInfo = this.menuTask!;
+            this.menuController?.close();
+            this.openMirrorDialog(t);
           })
         Divider().strokeWidth(0.5).color('rgba(128,128,128,0.18)').margin({ left: 24, right: 24 })
       }
@@ -3426,6 +3512,10 @@ export struct HomeTab {
             // layoutWeight，撤掉后自动合拢不留空位
             // r491：带未到期定时标记的任务优先显示「定时 M/d HH:mm」（与
             // 「等待中」区分，蓝色以便扫一眼认出）；定时被消费/取消后自动回落
+            // Phase 4：极速优先角标（蓝字，与定时标记同语言）
+            if (task.priority === 1) {
+              Text('⚡极速 ').fontSize(12).fontColor('#007AFF')
+            }
             if (task.scheduledAt > Date.now()) {
               Text(`定时 ${formatScheduleTime(task.scheduledAt)}`).fontSize(12).fontColor('#007AFF')
             } else if (task.status !== TaskStatus.DOWNLOADING && task.status !== TaskStatus.PAUSED) {
@@ -3686,8 +3776,8 @@ export struct HomeTab {
                 });
               })
             }, (task: DownloadTaskInfo) => task.status === TaskStatus.DOWNLOADING
-              ? `${task.id}|${task.status}`
-              : `${task.id}|${task.status}|${task.downloadedSize}|${task.totalSize}|${task.scheduledAt}|${task.errorMessage}`)
+              ? `${task.id}|${task.status}|${task.priority}`
+              : `${task.id}|${task.status}|${task.downloadedSize}|${task.totalSize}|${task.scheduledAt}|${task.priority}|${task.errorMessage}`)
           }.width('100%').height('100%').padding({ left: 16, right: 16, bottom: 0 })
           // r406：多选时列表底部留白 = 弹窗操作条壳高 58 + 距底（页签栏同式
           // max(bottomInsetVp, 28) + 8）+ 间隙 8——操作条改弹窗悬浮覆盖后

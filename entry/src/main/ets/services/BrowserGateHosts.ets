@@ -47,6 +47,15 @@ export class BrowserGateHosts {
   /** r555：待重验标记（旧格式存量降级入此等；快路径不认、普通路线
    * 出活即证伪删除、探针实证即转正进 marks） */
   private static pendingMarks: Map<string, number> = new Map<string, number>();
+  /** r610：清单前置链路线记忆（host→记账时刻）落盘——r608 进程内版
+   * 被 11:34/11:41 两次进程重启清账，11:41 仍重走四级 403。30 分钟
+   * 有效期由调用方判读，过期/失效删账 */
+  private static playlistRoute: Map<string, number> = new Map<string, number>();
+  /** r612：宿主链内路线记忆（host→记账时刻）落盘——r607 进程内版
+   * 同样被重启清账（11:48:55 记账、11:55:15 重启后 11:55:18 仍走
+   * CDP 403）。与 playlistRoute 同口径：30 分钟有效、命中刷新、
+   * 失效删账 */
+  private static playlistFetchRoute: Map<string, number> = new Map<string, number>();
   private static filePath: string = '';
   private static loaded: boolean = false;
 
@@ -138,6 +147,40 @@ export class BrowserGateHosts {
     return BrowserGateHosts.dropPending(BrowserGateHosts.hostOf(url));
   }
 
+  static playlistRouteAt(host: string): number {
+    return BrowserGateHosts.playlistRoute.get(host.toLowerCase()) ?? 0;
+  }
+
+  static notePlaylistRoute(host: string): void {
+    const key: string = host.toLowerCase();
+    if (key.length === 0) { return; }
+    BrowserGateHosts.playlistRoute.set(key, Date.now());
+    BrowserGateHosts.saveToDisk();
+  }
+
+  static dropPlaylistRoute(host: string): void {
+    if (BrowserGateHosts.playlistRoute.delete(host.toLowerCase())) {
+      BrowserGateHosts.saveToDisk();
+    }
+  }
+
+  static playlistFetchRouteAt(host: string): number {
+    return BrowserGateHosts.playlistFetchRoute.get(host.toLowerCase()) ?? 0;
+  }
+
+  static notePlaylistFetchRoute(host: string): void {
+    const key: string = host.toLowerCase();
+    if (key.length === 0) { return; }
+    BrowserGateHosts.playlistFetchRoute.set(key, Date.now());
+    BrowserGateHosts.saveToDisk();
+  }
+
+  static dropPlaylistFetchRoute(host: string): void {
+    if (BrowserGateHosts.playlistFetchRoute.delete(host.toLowerCase())) {
+      BrowserGateHosts.saveToDisk();
+    }
+  }
+
   private static loadFromDisk(): void {
     if (BrowserGateHosts.filePath.length === 0) {
       return;
@@ -191,8 +234,35 @@ export class BrowserGateHosts {
           logInfo(`浏览器门：已载入 ${BrowserGateHosts.pendingMarks.size} 个旧 host 标记，r555 起降为待重验（不再凭其跳过试错；真门控站经探针实证自动转正，普通站普通路线出活即证伪删除）`);
         }
       }
+      const route: Record<string, Object> | undefined =
+        parsed['playlistRoute'] as Record<string, Object> | undefined;
+      if (route) {
+        for (const key of Object.keys(route)) {
+          const ts: number = Number(route[key]);
+          if (!isNaN(ts) && Date.now() - ts < 1800000) {
+            BrowserGateHosts.playlistRoute.set(key.toLowerCase(), ts);
+          }
+        }
+      }
+      const fetchRoute: Record<string, Object> | undefined =
+        parsed['playlistFetchRoute'] as Record<string, Object> | undefined;
+      if (fetchRoute) {
+        for (const key of Object.keys(fetchRoute)) {
+          const ts: number = Number(fetchRoute[key]);
+          if (!isNaN(ts) && Date.now() - ts < 1800000) {
+            BrowserGateHosts.playlistFetchRoute.set(key.toLowerCase(), ts);
+          }
+        }
+      }
       if (BrowserGateHosts.marks.size > 0) {
         logInfo(`浏览器门：已载入 ${BrowserGateHosts.marks.size} 个已确认 host 标记`);
+      }
+      // r611：路线记忆载入数打一行——此前无日志，跨重启是否生效无从判读
+      if (BrowserGateHosts.playlistRoute.size > 0) {
+        logInfo(`浏览器门：已载入 ${BrowserGateHosts.playlistRoute.size} 条清单前置链路线记忆（30 分钟内有效）`);
+      }
+      if (BrowserGateHosts.playlistFetchRoute.size > 0) {
+        logInfo(`浏览器门：已载入 ${BrowserGateHosts.playlistFetchRoute.size} 条宿主链跳过 CDP 路线记忆（30 分钟内有效）`);
       }
     } catch (e) {
       // 读不到按无标记处理：最多退回逐任务发现流程，绝不因此失败
@@ -213,7 +283,15 @@ export class BrowserGateHosts {
       BrowserGateHosts.pendingMarks.forEach((ts: number, host: string) => {
         pending[host] = ts;
       });
-      const root: Record<string, Object> = { 'version': 2, 'hosts': hosts, 'pending': pending };
+      const route: Record<string, number> = {};
+      BrowserGateHosts.playlistRoute.forEach((ts: number, host: string) => {
+        route[host] = ts;
+      });
+      const fetchRoute: Record<string, number> = {};
+      BrowserGateHosts.playlistFetchRoute.forEach((ts: number, host: string) => {
+        fetchRoute[host] = ts;
+      });
+      const root: Record<string, Object> = { 'version': 2, 'hosts': hosts, 'pending': pending, 'playlistRoute': route, 'playlistFetchRoute': fetchRoute };
       const f: fs.File = fs.openSync(BrowserGateHosts.filePath,
         fs.OpenMode.CREATE | fs.OpenMode.TRUNC | fs.OpenMode.READ_WRITE);
       try {

@@ -40,10 +40,14 @@ export function fileSizeImpl(path: string): number {
 }
 
 /** r568：扫描文件前 16MB 找 TS 同步候选点（0x47 且 +188/+376 处同为 0x47），
- * 优先返回带 PAT（PID 0）的候选，至多 3 个、彼此至少隔 256KB，
- * 避免同一坏头区反复重试。同步点为 0（文件头本身对齐）时不返回 0，
+ * 优先带 PAT（PID 0）的候选。同步点为 0（文件头本身对齐）时不返回 0，
  * 返回更深处的 PAT 点——头对齐却 Invalid data 多半是首段内容坏/加密，
- * 跳过一段再试。 */
+ * 跳过一段再试。
+ * 候选选取改几何间隔（旧口径取最浅 3 个、至少隔 256KB，SSIS-477 两次
+ * 候选都是 188/389339/708508；坏区超过 708KB 时无更深候选可试，整单
+ * 落系统转码）：按目标深度 [0, 256K, 768K, 2M, 4M, 8M, 12M] 各取第一个
+ * 不小于目标的 PAT 点，去重后升序返回（至多 7 个）。调用方先逐个小样本
+ * 探测、只对探测通过的最小偏移跑全量，深候选不增加全量试错成本。 */
 export function findTsSyncCandidatesImpl(path: string): number[] {
   const scanLimit: number = 16 * 1024 * 1024;
   let data: Uint8Array;
@@ -91,29 +95,26 @@ export function findTsSyncCandidatesImpl(path: string): number[] {
     // 跳到本对齐相位的下一包，避免同一相位逐字节重复命中
     i += 187;
   }
+  const targets: number[] = [0, 256 * 1024, 768 * 1024, 2 * 1024 * 1024,
+    4 * 1024 * 1024, 8 * 1024 * 1024, 12 * 1024 * 1024];
   const picked: number[] = [];
   const consider = (points: number[]): void => {
-    for (const pt of points) {
-      if (picked.length >= 3) {
+    for (const target of targets) {
+      if (picked.length >= targets.length) {
         return;
       }
-      if (pt === 0) {
-        continue;
-      }
-      let farEnough: boolean = true;
-      for (const q of picked) {
-        if (Math.abs(pt - q) < 256 * 1024) {
-          farEnough = false;
+      for (const pt of points) {
+        if (pt > 0 && pt >= target && !picked.includes(pt)) {
+          picked.push(pt);
           break;
         }
-      }
-      if (farEnough) {
-        picked.push(pt);
       }
     }
   };
   consider(patPoints);
-  consider(syncPoints);
+  if (picked.length === 0) {
+    consider(syncPoints);
+  }
   picked.sort((a: number, b: number) => a - b);
   return picked;
 }

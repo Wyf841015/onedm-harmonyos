@@ -36,6 +36,14 @@ export interface PendingGalleryItem {
   kind: string;
 }
 
+/** r618：同步删相册副本结果。failedPaths 为有映射但未删掉的源路径
+ * （含系统弹窗取消/权限未授权/无上下文）；调用方据此中止对应任务删除，
+ * 保证相册与软件内状态一致。开关关闭/无映射时 failedPaths 为空。 */
+export interface GalleryDeleteResult {
+  failedPaths: string[];
+  removedCount: number;
+}
+
 export class MediaHelper {
   /**
    * 导出一个已下载文件到公共下载目录（系统“下载”文件夹），返回导出后的路径。
@@ -837,23 +845,18 @@ export class MediaHelper {
    * 整批删失败时退到逐个删：成功或资产已不存在（14000002）的摘掉映射，
    * 其余保留映射、下次删除时再试。单次调用上限 300 个，按 300 分片。
    */
-  static async deleteGalleryCopies(paths: string[], context?: common.UIAbilityContext): Promise<void> {
+  static async deleteGalleryCopies(paths: string[], context?: common.UIAbilityContext): Promise<GalleryDeleteResult> {
     try {
       if (!paths || paths.length === 0) {
-        return;
+        return { failedPaths: [], removedCount: 0 };
       }
       // r333：开关单点收口——关了就整批跳过，调用点（首页/文件页）不感知
       if (!MediaHelper.getGallerySyncDeleteEnabled(context)) {
         logInfo('同步删相册副本已关闭，跳过');
-        return;
+        return { failedPaths: [], removedCount: 0 };
       }
       if (context) {
         MediaHelper.stashGalleryContext(context);
-      }
-      const ctx: common.UIAbilityContext | null = MediaHelper.galleryMapContext;
-      if (ctx === null) {
-        logWarn('删除相册副本失败: 无可用上下文');
-        return;
       }
       const map: Map<string, string> = MediaHelper.loadGalleryMap();
       const hitPaths: string[] = [];
@@ -866,7 +869,12 @@ export class MediaHelper {
         }
       }
       if (hitUris.length === 0) {
-        return;
+        return { failedPaths: [], removedCount: 0 };
+      }
+      const ctx: common.UIAbilityContext | null = MediaHelper.galleryMapContext;
+      if (ctx === null) {
+        logWarn('删除相册副本失败: 无可用上下文');
+        return { failedPaths: hitPaths.slice(), removedCount: 0 };
       }
       // 与登记同一道权限（已授权不再弹窗）
       try {
@@ -874,13 +882,14 @@ export class MediaHelper {
         const res = await atm.requestPermissionsFromUser(ctx, ['ohos.permission.WRITE_IMAGEVIDEO']);
         if (res.authResults.length === 0 || res.authResults[0] !== 0) {
           logWarn('删除相册副本失败: 相册写入权限未授权');
-          return;
+          return { failedPaths: hitPaths.slice(), removedCount: 0 };
         }
       } catch (e) {
         logWarn(`删除相册副本失败: 申请权限出错 ${(e as Error).message}`);
-        return;
+        return { failedPaths: hitPaths.slice(), removedCount: 0 };
       }
       const removed: Set<string> = new Set<string>();
+      const failedPaths: string[] = [];
       let failed: number = 0;
       for (let start: number = 0; start < hitUris.length; start += 300) {
         const chunkUris: string[] = hitUris.slice(start, start + 300);
@@ -901,6 +910,7 @@ export class MediaHelper {
                 removed.add(chunkPaths[i]);
               } else {
                 failed++;
+                failedPaths.push(chunkPaths[i]);
               }
             }
           }
@@ -916,8 +926,11 @@ export class MediaHelper {
       if (failed > 0) {
         logWarn(`删除相册副本失败: ${failed} 个未删掉`);
       }
+      return { failedPaths: failedPaths, removedCount: removed.size };
     } catch (e) {
       logWarn(`删除相册副本失败: ${(e as Error).message}`);
+      // r618：异常时保守全报失败，调用方中止任务删除保一致
+      return { failedPaths: paths.slice(), removedCount: 0 };
     }
   }
 
@@ -1013,7 +1026,9 @@ export class MediaHelper {
   static downloadDir(context: Context): string {
     const pub: string = PublicDownloadDir.resolveDir();
     if (pub.length === 0) {
-      logWarn('系统下载目录未确立');
+      // r604：启动扫描期公共目录尚未确立属正常初始化顺序（新下载
+      // 入队时 ensurePublicDirPath 会确立），降 info 免误报
+      logInfo('系统下载目录尚未确立（启动期正常，入队下载时自动确立）');
       return '';
     }
     try {

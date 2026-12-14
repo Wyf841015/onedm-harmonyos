@@ -241,6 +241,22 @@ interface SniffWaiter {
 interface BodyJob {
   idx: number;
   requestId: string;
+  /** r602：登记时的导航代次（见 SniffSession.navGen）——重载/导航后
+   * 旧代 requestId 在浏览器侧已失效，泵到时直接跳过、不发
+   * getResponseBody（旧口径照发必回 No resource 并计 bodyFail） */
+  gen: number;
+}
+
+/** r602：requestId 登记（分片序号 + 导航代次） */
+interface RequestReg {
+  idx: number;
+  gen: number;
+}
+
+/** r602：清单 requestId 登记（清单地址 + 导航代次） */
+interface PlaylistReg {
+  url: string;
+  gen: number;
 }
 
 /**
@@ -368,7 +384,13 @@ class SniffSession {
   indexClaimByIndex: Map<number, IndexClaimSig[]> = new Map<number, IndexClaimSig[]>();
   /** r547：待取正文的清单响应（requestId → 清单地址）——媒体清单响应
    * 在 onResponseReceived 登记、onLoadingFinished 时取正文刷新地址表 */
-  playlistReqs: Map<string, string> = new Map<string, string>();
+  playlistReqs: Map<string, PlaylistReg> = new Map<string, PlaylistReg>();
+  /** r602：导航代次——每次宿主重载/导航前 +1 并清 requestIndex/
+   * playlistReqs/bodyJobs 里的旧代登记。重载后旧 requestId 的响应体
+   * 已被浏览器回收，拿它发 getResponseBody 必回「No resource with
+   * given identifier found」（2026-12-14 真机片 77/81/88 均在重载后
+   * 中招），旧代登记一律静默跳过、不计失败。 */
+  navGen: number = 0;
   /** r547：清单正文取用节流——同一时刻只取一份、两次取用至少间隔
    * PLAYLIST_FETCH_GAP_MS（播放器可能反复拉同一清单，刷新幂等） */
   playlistFetchBusy: boolean = false;
@@ -397,7 +419,7 @@ class SniffSession {
   /** stopSession 已拆：迟到的响应体不再落盘 */
   tornDown: boolean = false;
   /** requestId → 分片序号（响应 2xx 已到、等 loadingFinished 抄体） */
-  requestIndex: Map<string, number> = new Map<string, number>();
+  requestIndex: Map<string, RequestReg> = new Map<string, RequestReg>();
   /** r548：正文抄取的串行背压队列（见 BodyJob）——同一时刻只让一份正文
    * 在「取回 + worker 解码落盘」管线里，防多份多 MB 正文同刻压进
    * TaskPool 共享堆（2026-12-10 六次 OOM 崩溃的并发侧成因） */
@@ -485,6 +507,46 @@ class SniffSession {
 export class CdpPassiveSniffer {
   private static readonly PORT: number = 9222;
   private static readonly CMD_TIMEOUT_MS: number = 15000;
+  /** r606：CDP 命令超时分级——evaluate 是探针/心跳，6 秒未回即宿主
+   * 繁忙或页面卡死，等满 15 秒只堵扫掠与心跳；getResponseBody 传
+   * ~1MB 分片正文（base64 约 1.5MB），10 秒未回基本是正文泵被堵，
+   * 早失败早让泵放行下一项（串行泵一堵全队正文过期级联超时，
+   * 2026-12-14 11:03 实证 608/609/610/611 连环超时）。 */
+  private static readonly CMD_TIMEOUT_EVAL_MS: number = 6000;
+  private static readonly CMD_TIMEOUT_BODY_MS: number = 10000;
+  /** r606：连续 CDP 超时熔断——满 3 次进 60 秒降级期：正文抄取
+   * 跳过（不计 bodyFail、不判死，扫掠 re-seek 逼取或补片 fetch
+   * 收口）、补片链直达 fetch；evaluate 仍放行作恢复探针，任一
+   * 命令成功即清连败并提前解除降级。 */
+  private static readonly CDP_TIMEOUT_STREAK_MAX: number = 3;
+  private static readonly CDP_DEGRADED_MS: number = 60000;
+  private static cdpTimeoutStreak: number = 0;
+  private static cdpDegradedUntil: number = 0;
+
+  /** r606：CDP 是否处于连续超时降级期（补片链据此跳级直达 fetch） */
+  static isCdpDegraded(): boolean {
+    return Date.now() < CdpPassiveSniffer.cdpDegradedUntil;
+  }
+
+  private static noteCdpTimeout(method: string): void {
+    CdpPassiveSniffer.cdpTimeoutStreak++;
+    if (CdpPassiveSniffer.cdpTimeoutStreak >= CdpPassiveSniffer.CDP_TIMEOUT_STREAK_MAX &&
+      !CdpPassiveSniffer.isCdpDegraded()) {
+      CdpPassiveSniffer.cdpDegradedUntil = Date.now() + CdpPassiveSniffer.CDP_DEGRADED_MS;
+      logWarn(`旁听：CDP 连续超时 ${CdpPassiveSniffer.cdpTimeoutStreak} 次（最近 ${method}），` +
+        `进入 ${CdpPassiveSniffer.CDP_DEGRADED_MS / 1000} 秒降级期：跳过正文抄取、补片直达 fetch，evaluate 探针恢复即解除`);
+    }
+  }
+
+  private static noteCdpSuccess(): void {
+    if (CdpPassiveSniffer.cdpTimeoutStreak > 0 || CdpPassiveSniffer.isCdpDegraded()) {
+      if (CdpPassiveSniffer.isCdpDegraded()) {
+        logInfo('旁听：CDP 命令恢复应答，提前解除超时降级期');
+      }
+      CdpPassiveSniffer.cdpTimeoutStreak = 0;
+      CdpPassiveSniffer.cdpDegradedUntil = 0;
+    }
+  }
   /** 扫掠总时长上限：12 分钟。超了就如实收尾（缺片降级），不无限耗。 */
   private static readonly SESSION_MAX_MS: number = 12 * 60 * 1000;
   /** 每步跳播后等收获的上限 */
@@ -506,14 +568,20 @@ export class CdpPassiveSniffer {
   /** r528：半载入（halfLoaded）时抓错宽限放宽值 */
   private static readonly WRONG_TARGET_GRACE_HALF_MS: number = 45000;
   /** r528：首片之前复评候选的周期（与宿主心跳 20 秒同量级） */
-  private static readonly REEVAL_MS: number = 15000;
+  private static readonly REEVAL_MS: number = 5000;
   /** r528：半载入时复评周期放宽值 */
-  private static readonly REEVAL_HALF_MS: number = 30000;
+  private static readonly REEVAL_HALF_MS: number = 10000;
   /** r531：等待播放器就绪的上限——全部候选未就绪时先等它初始化，
    * 别在平局里抓错目标把会话耗死（r530 真机定性） */
-  private static readonly WAIT_READY_MS: number = 90000;
+  private static readonly WAIT_READY_MS: number = 45000;
+  /** r600：等待期首次重载触发（无清单主机请求时）；半载入放宽 */
+  private static readonly WAIT_RELOAD_AT_MS: number = 18000;
+  private static readonly WAIT_RELOAD_AT_HALF_MS: number = 36000;
+  /** r600：播放器上下文重探间隔/次数 */
+  private static readonly PREPARE_RETRY_MS: number = 1200;
+  private static readonly PREPARE_RETRY_MAX: number = 3;
   /** r531：半载入时等待就绪上限放宽值（150–180 秒量级取上限） */
-  private static readonly WAIT_READY_HALF_MS: number = 180000;
+  private static readonly WAIT_READY_HALF_MS: number = 90000;
 
   private static session: SniffSession | null = null;
   private static ws: webSocket.WebSocket | null = null;
@@ -635,7 +703,56 @@ export class CdpPassiveSniffer {
    * alreadyDone = 任务已落盘的分片数（续传跳过，不再扫它们）。
    * pageReferer = 任务的来源页 URL（r518 起同时是宿主的载入地址）。
    */
+  /** r602：startSession 在途防重入——同任务并发调用共享同一次启动
+   * （见 startSession 包装注）；不同任务的启动串行排队等前一次落定
+   * 再判读（会话独占口径不变）。 */
+  private static startInFlight: Promise<string> | null = null;
+  private static startInFlightTask: string = '';
+
+  /**
+   * r602：会话启动去重（源头治理）——旧口径 4 路回落工人同秒各调一次
+   * startSession：后台路径在会话赋值前先 await 宿主探针，4 路全穿过
+   * 「已有会话」检查、各建一个会话对象互相覆盖、各开一条 CDP WS 并
+   * 各 enable 一次 Network（2026-12-14 10:10:28 真机：会话启动×4、
+   * CDP 已连接×4、Network.enable×4、每条响应事件被处理 4 遍）。
+   * 修法：入口同步登记在途启动（首个 await 之前），同任务并发调用
+   * 直接共享同一 Promise 的结果；异任务调用等在途启动落定后重新
+   * 判读（届时已有会话检查/独占口径自然接住）。「会话启动」日志随
+   * 真正执行的内层只打一次。
+   */
   static async startSession(taskId: string, dir: string, infos: PassiveSegmentInfo[],
+    alreadyDone: number, pageReferer: string,
+    diagP0Headers?: Record<string, string>,
+    missingIndices?: Set<number>): Promise<string> {
+    const inFlight: Promise<string> | null = CdpPassiveSniffer.startInFlight;
+    if (inFlight !== null) {
+      if (CdpPassiveSniffer.startInFlightTask === taskId) {
+        return await inFlight;
+      }
+      try {
+        await inFlight;
+      } catch (e) {
+        // 前一次启动异常不阻塞本次判读（内层本就以字符串回错误）
+      }
+      return await CdpPassiveSniffer.startSession(taskId, dir, infos,
+        alreadyDone, pageReferer, diagP0Headers, missingIndices);
+    }
+    const p: Promise<string> = CdpPassiveSniffer.startSessionInner(taskId, dir,
+      infos, alreadyDone, pageReferer, diagP0Headers, missingIndices);
+    CdpPassiveSniffer.startInFlight = p;
+    CdpPassiveSniffer.startInFlightTask = taskId;
+    try {
+      return await p;
+    } finally {
+      if (CdpPassiveSniffer.startInFlight === p) {
+        CdpPassiveSniffer.startInFlight = null;
+        CdpPassiveSniffer.startInFlightTask = '';
+      }
+    }
+  }
+
+  private static async startSessionInner(taskId: string, dir: string,
+    infos: PassiveSegmentInfo[],
     alreadyDone: number, pageReferer: string,
     diagP0Headers?: Record<string, string>,
     missingIndices?: Set<number>): Promise<string> {
@@ -774,6 +891,7 @@ export class CdpPassiveSniffer {
     if (preErr.length === 0) {
       s.preMounted = true;
       let navOk: boolean;
+      CdpPassiveSniffer.bumpNavGen(s);
       if (SniffHost.isOnPage(pageReferer)) {
         logInfo('旁听：宿主已在来源页，enable 后重载来源页逼出首批请求');
         navOk = await SniffHost.reloadPage(pageReferer);
@@ -794,6 +912,7 @@ export class CdpPassiveSniffer {
       // 先拍宿主导航前的 CDP 目标快照（id → url），载入后连同 URL 片段标记
       // 一起锁定宿主目标，绝不误连用户的浏览器页（两边可能同开一个 123av 页）。
       const beforeUrls: Map<string, string> = await CdpPassiveSniffer.snapshotTargetUrls();
+      CdpPassiveSniffer.bumpNavGen(s);
       const loaded: boolean = await SniffHost.loadPage(pageReferer);
       if (!loaded) {
         CdpPassiveSniffer.endSession(s, '宿主页面加载失败', true);
@@ -804,6 +923,7 @@ export class CdpPassiveSniffer {
         CdpPassiveSniffer.endSession(s, connErr, true);
         return `旁听终止：${connErr}`;
       }
+      CdpPassiveSniffer.bumpNavGen(s);
       const reOk: boolean = await SniffHost.reloadPage(pageReferer);
       if (s.ended) {
         return `旁听终止：${s.endReason}`;
@@ -906,6 +1026,29 @@ export class CdpPassiveSniffer {
     }
   }
 
+  /**
+   * r605：只查不等的池内副本——某片是否已被本会话抄到且正文真落盘
+   * （covered 标记 + 临时文件存在且非空），是则回临时文件路径、否则 ''。
+   * 批次结算转挂起前与补片泵真抓前先问这里：2026-12-14 10:51 实证，
+   * 分片 588/590 的兜底工人先以 WEBVIEW_DETACHED 结算错误、旁听扫掠
+   * 随后已把两片抄进池，批结算仍按旧错误把它们误挂起，补片泵再以
+   * 4~5ms「秒补」空转一轮。计数播种的假 covered（文件不在）回 ''，
+   * 与 waitSegment 的落盘核查同口径；本方法不摘标记、不删文件，
+   * 消费方读走后自行 unlink（与 waitSegment 兑现路径的消费口径一致）。
+   */
+  static peekCopiedPath(taskId: string, index: number): string {
+    const s: SniffSession | null = CdpPassiveSniffer.session;
+    if (!s || s.taskId !== taskId || !s.covered.has(index)) {
+      return '';
+    }
+    const path: string = CdpPassiveSniffer.tmpPathFor(s, index);
+    try {
+      return fs.statSync(path).size > 0 ? path : '';
+    } catch (e) {
+      return '';
+    }
+  }
+
   /** 任务一轮结束（完成/暂停/取消/失败）时调：拆会话、清未消费的抄取文件。 */
   static stopSession(taskId: string): void {
     const s: SniffSession | null = CdpPassiveSniffer.session;
@@ -927,6 +1070,25 @@ export class CdpPassiveSniffer {
       }
     }
     CdpPassiveSniffer.session = null;
+  }
+
+  /**
+   * r602：导航/重载前推进代次并清旧代登记——requestIndex/playlistReqs
+   * 整表清（表内全是旧页请求），bodyJobs 里的旧代排队项丢弃（其
+   * requestId 已失效、发 getResponseBody 必回 No resource）；在途
+   * bodyBusy 项由泵的代次检查与 onBodyFail 的 No-resource 跳过兜底。
+   * 调用点：startSession 的导航/重载、tryReloadBreak、等待期重载——
+   * 一律在 reloadPage/loadPage 之前调（同 r525 清理前置口径）。
+   */
+  private static bumpNavGen(s: SniffSession): void {
+    s.navGen++;
+    const droppedJobs: number = s.bodyJobs.length;
+    s.requestIndex.clear();
+    s.playlistReqs.clear();
+    s.bodyJobs.length = 0;
+    if (droppedJobs > 0) {
+      logInfo(`旁听：导航代次推进（第 ${s.navGen} 代），丢弃 ${droppedJobs} 个旧代待抄正文登记`);
+    }
   }
 
   private static tmpPathFor(s: SniffSession, index: number): string {
@@ -1282,8 +1444,18 @@ export class CdpPassiveSniffer {
   /** 打开到指定目标的 WS 并 enable Network/Runtime。返回 '' 或失败原因。 */
   private static async openWsAndEnable(s: SniffSession, target: CdpTargetInfo): Promise<string> {
     try {
+      // r602：开新连接前先关旧连接——同一时刻只许一条 CDP WS 在场
+      // （旧口径多条并存时每条响应事件被重复处理、Network.enable
+      // 重复发）。旧连接的迟到 close/error/message 由下方身份守卫
+      // 挡下，不误杀新会话。
+      if (CdpPassiveSniffer.ws !== null) {
+        CdpPassiveSniffer.closeWs();
+      }
       const ws: webSocket.WebSocket = webSocket.createWebSocket();
       ws.on('message', (err: BusinessError, data: string | ArrayBuffer) => {
+        if (CdpPassiveSniffer.ws !== ws) {
+          return;
+        }
         let text: string = '';
         if (typeof data === 'string') {
           text = data;
@@ -1300,10 +1472,14 @@ export class CdpPassiveSniffer {
         }
       });
       ws.on('close', () => {
-        CdpPassiveSniffer.onWsDead(new Error('旁听：CDP 连接已断开'));
+        if (CdpPassiveSniffer.ws === ws) {
+          CdpPassiveSniffer.onWsDead(new Error('旁听：CDP 连接已断开'));
+        }
       });
       ws.on('error', () => {
-        CdpPassiveSniffer.onWsDead(new Error('旁听：CDP 连接出错'));
+        if (CdpPassiveSniffer.ws === ws) {
+          CdpPassiveSniffer.onWsDead(new Error('旁听：CDP 连接出错'));
+        }
       });
       const openPromise: Promise<boolean> = new Promise<boolean>((resolve: (v: boolean) => void) => {
         ws.on('open', () => {
@@ -1510,10 +1686,15 @@ export class CdpPassiveSniffer {
         return;
       }
       const id: number = CdpPassiveSniffer.nextMsgId++;
+      const timeoutMs: number = method === 'Runtime.evaluate' ?
+        CdpPassiveSniffer.CMD_TIMEOUT_EVAL_MS :
+        (method === 'Network.getResponseBody' ? CdpPassiveSniffer.CMD_TIMEOUT_BODY_MS :
+          CdpPassiveSniffer.CMD_TIMEOUT_MS);
       const timer: number = setTimeout(() => {
         CdpPassiveSniffer.pendingCommands.delete(id);
+        CdpPassiveSniffer.noteCdpTimeout(method);
         reject(new Error(`旁听：CDP 命令超时: ${method}`));
-      }, CdpPassiveSniffer.CMD_TIMEOUT_MS);
+      }, timeoutMs);
       CdpPassiveSniffer.pendingCommands.set(id, { resolve, reject, timer });
       const msg: string = paramsJson.length > 0 ?
         `{"id":${id},"method":"${method}","params":${paramsJson}}` :
@@ -1582,6 +1763,7 @@ export class CdpPassiveSniffer {
         cmd.reject(new Error(`CDP 命令出错: ${CdpPassiveSniffer.extractString(data, 'message')}`));
         return;
       }
+      CdpPassiveSniffer.noteCdpSuccess();
       cmd.resolve(data);
     }
   }
@@ -1605,8 +1787,12 @@ export class CdpPassiveSniffer {
     // r531：记下「哪个 frame 向清单主机发过请求」——清单（.m3u8）与分片
     // 同主机，播放器脚本开始工作后先拉清单、再拉分片，这个信号比分片
     // 流量更早出现；只供等待就绪状态判读，不参与 r528 打分与抄取匹配
-    if (s.diagExpectHost.length > 0 &&
-      CdpPassiveSniffer.diagHostOf(url) === s.diagExpectHost) {
+    // r600：子域名漂移兼容——主机相等或路径落在期望分片目录/清单目录内
+    // 都算「播放器脚本已工作」信号（认片本身早已按路径/序号，见下方四级）
+    if ((s.diagExpectHost.length > 0 &&
+      CdpPassiveSniffer.diagHostOf(url) === s.diagExpectHost) ||
+      (s.diagExpectPathDir.length > 0 &&
+        CdpPassiveSniffer.pathOnlyOf(url).indexOf(s.diagExpectPathDir) === 0)) {
       const hostFrame: string = CdpPassiveSniffer.extractString(data, 'frameId');
       if (hostFrame.length > 0) {
         s.playlistHostFrames.add(hostFrame);
@@ -1622,7 +1808,7 @@ export class CdpPassiveSniffer {
       CdpPassiveSniffer.isRefreshablePlaylist(s, url, mime)) {
       if (!s.playlistFetchBusy &&
         Date.now() - s.lastPlaylistFetchAt >= CdpPassiveSniffer.PLAYLIST_FETCH_GAP_MS) {
-        s.playlistReqs.set(requestId, url);
+        s.playlistReqs.set(requestId, { url: url, gen: s.navGen });
       }
       return;
     }
@@ -1728,7 +1914,7 @@ export class CdpPassiveSniffer {
         logInfo(`旁听：序号认片：第 ${idx} 片现行地址已登记（补片可用，与清单登记地址不同源）`);
       }
     }
-    s.requestIndex.set(requestId, idx);
+    s.requestIndex.set(requestId, { idx: idx, gen: s.navGen });
     s.matchedResponses++;
     if (s.matchedResponses === 1) {
       const type: string = CdpPassiveSniffer.extractString(data, 'type');
@@ -1748,12 +1934,14 @@ export class CdpPassiveSniffer {
     }
     // r547：清单响应到齐——取正文刷新地址表（与抄片走同一条
     // getResponseBody 通道，但正文只在内存里解析、不落盘）
-    const playlistUrl: string | undefined = s.playlistReqs.get(requestId);
-    if (playlistUrl !== undefined) {
+    const playlistReg: PlaylistReg | undefined = s.playlistReqs.get(requestId);
+    if (playlistReg !== undefined) {
       s.playlistReqs.delete(requestId);
-      if (s.tornDown || s.ended) {
+      // r602：旧代清单登记（重载前发出）正文已失效，静默跳过
+      if (playlistReg.gen !== s.navGen || s.tornDown || s.ended) {
         return;
       }
+      const playlistUrl: string = playlistReg.url;
       s.playlistFetchBusy = true;
       s.lastPlaylistFetchAt = Date.now();
       CdpPassiveSniffer.sendCommand('Network.getResponseBody',
@@ -1767,15 +1955,25 @@ export class CdpPassiveSniffer {
         })
         .catch((e: Error) => {
           s.playlistFetchBusy = false;
-          logWarn(`旁听：清单刷新取正文失败: ${e.message}`);
+          // r602：No resource = 正文已被浏览器回收（多为重载后旧
+          // requestId），不是刷新通道故障，静默跳过不刷警告
+          if (e.message.indexOf('No resource with given identifier') < 0) {
+            logWarn(`旁听：清单刷新取正文失败: ${e.message}`);
+          }
         });
       return;
     }
-    const idx: number | undefined = s.requestIndex.get(requestId);
-    if (idx === undefined) {
+    const reg: RequestReg | undefined = s.requestIndex.get(requestId);
+    if (reg === undefined) {
       return;
     }
     s.requestIndex.delete(requestId);
+    // r602：旧代登记（重载/导航前发出）直接跳过——正文已被回收，
+    // 入队照发 getResponseBody 只会回 No resource 并误计失败
+    if (reg.gen !== s.navGen) {
+      return;
+    }
+    const idx: number = reg.idx;
     if (s.covered.has(idx) || s.tornDown) {
       return;
     }
@@ -1784,7 +1982,7 @@ export class CdpPassiveSniffer {
     // 正文改在泵到该片时才取回：扫掠交付速率约 1–3 秒/片、单片管线
     // 处理远快于此，队列常态近空，正文被浏览器回收的窗口与 r537 前的
     // 主线程串行实现同量级；真被回收时走既有 onBodyFail 口径回落。
-    s.bodyJobs.push({ idx: idx, requestId: requestId });
+    s.bodyJobs.push({ idx: idx, requestId: requestId, gen: reg.gen });
     CdpPassiveSniffer.pumpBodyJobs(s);
   }
 
@@ -1806,7 +2004,21 @@ export class CdpPassiveSniffer {
     if (job === undefined) {
       return;
     }
+    // r602：旧代排队项（登记后发生过重载/导航）静默丢弃、继续泵
+    // 下一项，不发注定 No resource 的 getResponseBody、不计失败
+    if (job.gen !== s.navGen) {
+      CdpPassiveSniffer.pumpBodyJobs(s);
+      return;
+    }
     const idx: number = job.idx;
+    // r606：降级期跳过正文抄取——宿主繁忙时逐片等满超时只堵串行泵、
+    // 让排队正文级联过期；跳过不计失败（onBodyFail 认标记），缺片由
+    // 扫掠 re-seek 或挂起补片 fetch 收口
+    if (CdpPassiveSniffer.isCdpDegraded()) {
+      CdpPassiveSniffer.onBodyFail(s, idx, 'CDP 熔断降级跳过正文抄取');
+      CdpPassiveSniffer.pumpBodyJobs(s);
+      return;
+    }
     s.bodyBusy = true;
     const copyStart: number = Date.now();
     CdpPassiveSniffer.sendCommand('Network.getResponseBody',
@@ -1867,7 +2079,7 @@ export class CdpPassiveSniffer {
     s.lastCaptureAt = Date.now();
     s.lastCaptureMs = Date.now() - copyStart;
     if (s.bodyOk === 1) {
-      logInfo(`旁听：首片抄取成功（第 ${idx} 片，${bytes} 字节）——getResponseBody 对播放器响应可用`);
+      logInfo(`旁听：首片抄取成功（第 ${idx} 片，${bytes} 字节，首片耗时 ${s.startedAt > 0 ? Date.now() - s.startedAt : -1}ms）——getResponseBody 对播放器响应可用`);
     } else if (s.captured % 10 === 0) {
       logInfo(`旁听：已抄到 ${s.covered.size}/${s.total} 片`);
     }
@@ -1882,6 +2094,19 @@ export class CdpPassiveSniffer {
 
   private static onBodyFail(s: SniffSession, idx: number, msg: string): void {
     if (CdpPassiveSniffer.session !== s || s.ended) {
+      return;
+    }
+    // r602：No resource = 该 requestId 的正文已被浏览器回收（重载后
+    // 旧代在途项、或队列等待过久被逐出），不是 getResponseBody 通道
+    // 不可用——不计 bodyFail、不触发「连续失败判死」，扫掠会重新
+    // seek 逼播放器再发该片。2026-12-14 真机片 77/81/88 均此形。
+    // r606：熔断降级跳过同理不计失败、不触发判死
+    if (msg.indexOf('CDP 熔断降级') >= 0) {
+      logInfo(`旁听：第 ${idx} 片正文抄取因 CDP 降级跳过（不计失败），待扫掠逼取或补片 fetch 收口`);
+      return;
+    }
+    if (msg.indexOf('No resource with given identifier') >= 0) {
+      logInfo(`旁听：第 ${idx} 片正文已被浏览器回收（No resource，多为重载后旧请求），跳过不计失败，扫掠将重新逼取`);
       return;
     }
     s.bodyFail++;
@@ -1911,11 +2136,12 @@ export class CdpPassiveSniffer {
       s.playlistReqs.delete(requestId);
       return;
     }
-    const idx: number | undefined = s.requestIndex.get(requestId);
-    if (idx === undefined) {
+    const reg: RequestReg | undefined = s.requestIndex.get(requestId);
+    if (reg === undefined) {
       return;
     }
     s.requestIndex.delete(requestId);
+    const idx: number = reg.idx;
     if (!s.anomalyLogged.has(idx)) {
       s.anomalyLogged.add(idx);
       const errText: string = CdpPassiveSniffer.extractString(data, 'errorText');
@@ -2660,6 +2886,22 @@ export class CdpPassiveSniffer {
     if (s.diagProbesStarted) {
       return;
     }
+    // 探针降频：同任务已有新鲜结论（5 分钟内）时新会话不再重跑
+    // P0-P7 电池——补片逐片重建会话时每轮重跑是纯开销且结论恒同
+    // （2026-12-14 09:46-09:48 七轮同结论）。结论过期后照常重跑，
+    // 接管判死后的复活判读（r552，须新结论晚于判死）只是最多延后
+    // 到结论满 5 分钟，不被永久堵死。画像捕获本身照常（会话内用）。
+    const verdictAt: number = CdpPassiveSniffer.verdictTimes.get(s.taskId) ?? 0;
+    const verdictAgeMs: number = Date.now() - verdictAt;
+    if (verdictAt > 0 && verdictAgeMs < 5 * 60 * 1000 &&
+      CdpPassiveSniffer.verdicts.has(s.taskId)) {
+      s.diagProbesStarted = true;
+      const v: DiagTakeoverVerdict | undefined =
+        CdpPassiveSniffer.verdicts.get(s.taskId);
+      logInfo(`诊断：探针电池跳过——任务已有 ${Math.round(verdictAgeMs / 1000)} 秒前的结论` +
+        `（P1=${v ? v.p1Status : '?'} P7=${v ? v.p7Status : '?'}），5 分钟内不重跑`);
+      return;
+    }
     const captured: DiagHeaderPair[] | null = s.diagPlayerHeaders;
     if (captured === null || captured.length === 0 || targetUrl.length === 0) {
       return;
@@ -3270,7 +3512,8 @@ export class CdpPassiveSniffer {
       CdpPassiveSniffer.WAIT_READY_MS;
     const limitSec: number = Math.round(limitMs / 1000);
     const startedAt: number = Date.now();
-    const halfAt: number = startedAt + Math.floor(limitMs / 2);
+    const halfAt: number = startedAt + (s.halfLoaded ?
+      CdpPassiveSniffer.WAIT_RELOAD_AT_HALF_MS : CdpPassiveSniffer.WAIT_RELOAD_AT_MS);
     let reloadUsed: boolean = false;
     logWarn(`旁听：等待播放器就绪（全部候选未就绪：dur 均为 0 且无匹配流量；上限 ${limitSec} 秒${s.halfLoaded ? '，半载入放宽' : ''}，等待期内不计跳播无收获、不判抓错）`);
     while (CdpPassiveSniffer.alive(s) && Date.now() - startedAt < limitMs) {
@@ -3329,6 +3572,21 @@ export class CdpPassiveSniffer {
           }
         }
       }
+      // r600：跨域 iframe 候选尽早唤醒——除最优外再唤醒次优至多 2 个，
+      // 不长期被动观察 dur=0（真播放器可能排在广告候选之后）
+      if (ready === null && list.length > 1) {
+        for (let wi: number = 1; wi < Math.min(3, list.length); wi++) {
+          try {
+            await CdpPassiveSniffer.evaluateIn(list[wi].ctxId,
+              CdpPassiveSniffer.wakeExpr(list[wi].videoIndex));
+          } catch (e) {
+            // 唤醒失败静默，下一轮复评再试
+          }
+          if (!CdpPassiveSniffer.alive(s)) {
+            return;
+          }
+        }
+      }
       if (ready !== null) {
         const elapsed: number = Math.round((Date.now() - startedAt) / 1000);
         const hostReq: boolean = ready.frameId.length > 0 &&
@@ -3358,8 +3616,8 @@ export class CdpPassiveSniffer {
       // 宿主页一次再继续等（清理全部前置到重载之前，同解死结口径）
       if (!reloadUsed && Date.now() >= halfAt && s.playlistHostFrames.size === 0) {
         reloadUsed = true;
-        logWarn('旁听：等待过半仍无任何清单主机请求，重载宿主页一次唤醒播放器（等待期重载）');
-        s.requestIndex.clear();
+        logWarn('旁听：等待期仍无任何清单主机请求，重载宿主页一次唤醒播放器（等待期重载）');
+        CdpPassiveSniffer.bumpNavGen(s);
         s.contexts.clear();
         s.playerCtxId = -1;
         s.controlReady = false;
@@ -3562,9 +3820,9 @@ export class CdpPassiveSniffer {
       s.candidates = [];
     }
     await CdpPassiveSniffer.discoverPlayer(s);
-    for (let retry: number = 0; retry < 3 && CdpPassiveSniffer.alive(s) &&
+    for (let retry: number = 0; retry < CdpPassiveSniffer.PREPARE_RETRY_MAX && CdpPassiveSniffer.alive(s) &&
       !s.controlReady && s.runtimeOk && (afterReload || s.captured === 0); retry++) {
-      await CdpPassiveSniffer.sleepMs(3000);
+      await CdpPassiveSniffer.sleepMs(CdpPassiveSniffer.PREPARE_RETRY_MS);
       if (!CdpPassiveSniffer.alive(s)) {
         return;
       }
@@ -3634,7 +3892,7 @@ export class CdpPassiveSniffer {
     // 不会被误清。抄取计时重新起算，别让心跳/无控制权收尾口径按重载前
     // 的空窗误判。若重载失败、旧页上下文已被清，discoverPlayer 的
     // Runtime 重播兜底会把在存上下文重新登记回来，不至恒 0。
-    s.requestIndex.clear();
+    CdpPassiveSniffer.bumpNavGen(s);
     s.contexts.clear();
     s.playerCtxId = -1;
     s.controlReady = false;

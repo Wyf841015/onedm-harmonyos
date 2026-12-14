@@ -54,6 +54,12 @@ export struct Settings {
   @State incognitoDefault: boolean = false;
   @State savePasswords: boolean = true;
   @State sniffEnabled: boolean = true;
+  // r583：411 四条嗅探增强开关补 UI（此前只有字段、用户拨不了）
+  @State sniffEarlyInject: boolean = true;
+  @State sniffBodyMine: boolean = true;
+  @State sniffProbeOnEnqueue: boolean = true;
+  @State sniffAdSourceBlock: boolean = false;
+  @State sniffMseHint: boolean = true;
   @State cloudflareFix: boolean = false;
   @State browserRealUa: boolean = false;
   /** 安全 DNS（DoH）：绕开域名被拦/DNS 污染导致的 ERR_CONNECTION_REFUSED */
@@ -63,6 +69,8 @@ export struct Settings {
   // 下载
   @State maxThreads: number = 4;
   @State maxParallelTasks: number = 3;
+  /** r588：门禁接管并发（2/4/8/12，默认 8） */
+  @State takeoverConcurrency: number = 8;
   /** r253：四个下拉菜单改真 CustomDialog（见 openSettingsMenu），bindPopup 的 show*Menu 状态已删。 */
   private menuController: CustomDialogController | null = null;
   /** r254：清空任务数据 / 清空使用记录的确认弹窗控制器 */
@@ -222,12 +230,18 @@ export struct Settings {
     this.incognitoDefault = s.incognitoDefault;
     this.savePasswords = s.savePasswords;
     this.sniffEnabled = s.sniffEnabled;
+    this.sniffEarlyInject = s.sniffEarlyInject;
+    this.sniffBodyMine = s.sniffBodyMine;
+    this.sniffProbeOnEnqueue = s.sniffProbeOnEnqueue;
+    this.sniffAdSourceBlock = s.sniffAdSourceBlock;
+    this.sniffMseHint = s.sniffMseHint;
     this.cloudflareFix = s.cloudflareFix;
     this.browserRealUa = s.browserRealUa;
     this.secureDns = s.secureDns;
     this.browserReturnChain = s.browserReturnChain;
     this.maxThreads = s.maxThreads;
     this.maxParallelTasks = s.maxParallelTasks;
+    this.takeoverConcurrency = s.takeoverConcurrency;
     this.wifiOnly = s.wifiOnly;
     this.speedLimitKBps = s.speedLimitKBps;
     this.speedLimitText = `${s.speedLimitKBps}`;
@@ -456,6 +470,24 @@ export struct Settings {
                 })
             }.layoutWeight(1).alignItems(HorizontalAlign.Start)
           }
+          Row({ space: 16 }) {
+            Column() {
+              Text('门禁接管并发（路）').fontSize(15).fontColor(Theme.text())
+              Button(`${this.takeoverConcurrency} ▼`).height(40).padding({ left: 18, right: 18 }).borderRadius(20).fontSize(13)
+                .border({ width: 1, color: Theme.controlBorder() })
+                .fontSize(16).systemMaterial(Theme.material()).backgroundColor(Theme.glass()).fontColor(Theme.text()).backgroundBlurStyle(BlurStyle.Thin).onClick(() => {
+                  this.openSettingsMenu('takeover', ['2', '4', '8', '12'], `${this.takeoverConcurrency}`, (item: string) => {
+                    this.takeoverConcurrency = parseInt(item, 10);
+                    this.autoSave();
+                  });
+                })
+                .onAreaChange((oldArea: Area, newArea: Area) => {
+                  this.trackMenuAnchor('takeover', newArea);
+                })
+            }.layoutWeight(1).alignItems(HorizontalAlign.Start)
+          }
+          Text('门禁接管并发是被 TLS 指纹门拦的站点走直拉接管时的分片并发（起步与上限，默认 8）；慢速会自动降并发，遇 429/503 降至 4 路退避重试，恢复后逐步升回。普通站点下载不受影响。')
+            .fontSize(12).fontColor(Theme.muted())
           Text('超出“同时下载任务数”的任务会排队，前面的下完自动开始。线程数与任务数越大速度越快，手机也越热；想省电就调到 2 和 1。')
             .fontSize(12).fontColor(Theme.muted())
           this.toggleRow('仅 Wi-Fi 下载', this.wifiOnly, (v: boolean) => {
@@ -881,6 +913,21 @@ export struct Settings {
           })
           this.toggleRow('视频嗅探', this.sniffEnabled, (v: boolean) => {
             this.sniffEnabled = v;
+          })
+          this.toggleRow('嗅探提前注入（页面开始就装钩子，少漏抢跑的流）', this.sniffEarlyInject, (v: boolean) => {
+            this.sniffEarlyInject = v;
+          })
+          this.toggleRow('接口正文挖流（从 JSON/HTML 响应里提前挖视频地址）', this.sniffBodyMine, (v: boolean) => {
+            this.sniffBodyMine = v;
+          })
+          this.toggleRow('入队前探测候选（验证真实类型/大小）', this.sniffProbeOnEnqueue, (v: boolean) => {
+            this.sniffProbeOnEnqueue = v;
+          })
+          this.toggleRow('广告源头拦截（拦高置信广告域名，默认关）', this.sniffAdSourceBlock, (v: boolean) => {
+            this.sniffAdSourceBlock = v;
+          })
+          this.toggleRow('MSE 加密流提示（没嗅到明文清单时提示会话旁听）', this.sniffMseHint, (v: boolean) => {
+            this.sniffMseHint = v;
           })
           this.toggleRow('浏览器使用系统 UA（默认关；Cloudflare 验证页会自动开）', this.browserRealUa, (v: boolean) => {
             this.browserRealUa = v;
@@ -1389,12 +1436,18 @@ export struct Settings {
     s.incognitoDefault = this.incognitoDefault;
     s.savePasswords = this.savePasswords;
     s.sniffEnabled = this.sniffEnabled;
+    s.sniffEarlyInject = this.sniffEarlyInject;
+    s.sniffBodyMine = this.sniffBodyMine;
+    s.sniffProbeOnEnqueue = this.sniffProbeOnEnqueue;
+    s.sniffAdSourceBlock = this.sniffAdSourceBlock;
+    s.sniffMseHint = this.sniffMseHint;
     s.cloudflareFix = this.cloudflareFix;
     s.browserRealUa = this.browserRealUa;
     s.secureDns = this.secureDns;
     s.browserReturnChain = this.browserReturnChain;
     s.maxThreads = this.maxThreads;
     s.maxParallelTasks = this.maxParallelTasks;
+    s.takeoverConcurrency = this.takeoverConcurrency;
     s.wifiOnly = this.wifiOnly;
     s.speedLimitKBps = this.speedLimitKBps;
     const siteMap: Record<string, number> = {};

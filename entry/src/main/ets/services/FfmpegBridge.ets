@@ -5,8 +5,11 @@
  */
 import ffmpeg from 'libentry.so';
 
-export async function remux(input: string, output: string): Promise<void> {
-  await ffmpeg.remux(input, output);
+/** offset>0：从输入该字节偏移起读（裁头直读，免整文件复制）；
+ * maxBytes>0：至多读这么多输入字节（小样本探测）；faststart=false：moov 留尾。 */
+export async function remux(input: string, output: string, offset: number = 0,
+  maxBytes: number = 0, faststart: boolean = true): Promise<void> {
+  await ffmpeg.remux(input, output, offset, maxBytes, faststart);
 }
 
 export async function merge(video: string, audio: string, output: string): Promise<void> {

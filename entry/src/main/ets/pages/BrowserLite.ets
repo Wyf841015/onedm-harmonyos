@@ -128,10 +128,19 @@ const SNIFF_SCRIPT: string = `(function () {
   // .ts/.m4s 作为分片不在 JS 层逐片上报（分片地址由原生层按清单展开处理，避免刷屏）。
   function isMediaUrl(url) {
     if (typeof url !== 'string') return false;
-    if (!/\\.(m3u8|mp4|webm|mov|m4v|flv|mkv|3gp|3g2|mpg|mpeg|avi|wmv|ts|m4s|mp3|m4a|aac|flac|ogg|wav|vtt|srt|ass)(\\?|#|$)/i.test(url)) return false;
-    // 分片上报层排除：HLS 分片（.ts/.m4s 且带纯数字/序号段）不逐片报，防止候选刷屏
+    if (!/\\.(m3u8|mpd|mp4|webm|mov|m4v|flv|mkv|3gp|3g2|mpg|mpeg|avi|wmv|ts|m4s|mp3|m4a|aac|flac|ogg|wav|vtt|srt|ass)(\\?|#|$)/i.test(url)) return false;
+    // 分片上报层排除（r583 收紧）：.ts/.m4s 只在带明确分片特征时才挡——
+    // 文件名含 seg/segment/chunk/frag/part+数字、纯数字主名、主名以 -数字/_数字 结尾、
+    // 或路径含 segments/chunks 目录。整文件 .ts（如 movie.ts、video2024.ts）照常上报，
+    // 拿不准的保留（宁可候选多一条，不误杀整片）。
     if (/\\.(ts|m4s)(\\?|#|$)/i.test(url)) {
-      if (/\\d{3,}(\\?|#|$)/.test(url) || /seg|segment|chunk|part/i.test(url)) return false;
+      var _path = url.split('?')[0].split('#')[0].toLowerCase();
+      var _base = _path.substring(_path.lastIndexOf('/') + 1);
+      var _stem = _base.replace(/\\.(ts|m4s)$/, '');
+      if (/(seg|segment|chunk|frag|part)[-_]\\d+/.test(_stem) ||
+          /^\\d+$/.test(_stem) ||
+          /[-_]\\d{1,6}$/.test(_stem) ||
+          _path.indexOf('/segments/') >= 0 || _path.indexOf('/chunks/') >= 0) return false;
     }
     return true;
   }
@@ -157,6 +166,7 @@ const SNIFF_SCRIPT: string = `(function () {
     }
     try {
       var type = (url.indexOf('.m3u8') >= 0 || (typeof playlistText === 'string' && playlistText.trim().indexOf('#EXTM3U') === 0)) ? 'm3u8' : 'video';
+      if (type === 'm3u8' || url.split('?')[0].toLowerCase().indexOf('.mpd') >= 0) { window.__onedmSawManifest = true; }
       JSInterface.onMediaFound(url, type, headersJson, playlistText);
     } catch (e) {}
   }
@@ -182,19 +192,28 @@ const SNIFF_SCRIPT: string = `(function () {
   // 只挖 http(s) 直链且后缀是媒体格式（含无后缀 .m3u8 内容另走 isPlaylist 判定），
   // 去重后逐条走 report()，天然继承 report 的后缀/清单检查与原生侧去重节流。
   var minedSeen = {};
-  function mineBodyUrls(text) {
+  function mineBodyUrls(text, headersJson) {
     if (!__BODY_MINE__ || typeof text !== 'string' || text.length < 8) return;
     try {
+      // 上限 512KB：接口 JSON 远小于此，超大正文只挖前段，防页面卡顿
+      var body = text.length > 524288 ? text.substring(0, 524288) : text;
+      // 二进制响应跳过（含大量 NUL 字节的不是文本接口）
+      var nul = 0;
+      for (var i = 0; i < body.length && i < 4096; i++) { if (body.charCodeAt(i) === 0) nul++; }
+      if (nul > 8) return;
+      // JSON 转义反转义：https:\/\/ 与 & 先还原再匹配，否则转义地址挖不到
+      body = body.replace(/\\\//g, '/').replace(/\\u0026/gi, '&').replace(/&amp;/g, '&');
       // 匹配 JSON 里 "url":"..." 和文本里的裸地址；只要 http(s) 开头、后缀是媒体格式
-      var re = /https?:\\/\\/[^\\s"'<>\\\\]+?\\.(m3u8|mp4|m4v|webm|mov|mkv|flv|3gp)(?:\\?[^\\s"'<>\\\\]*)?/gi;
+      var re = /https?:\\/\\/[^\\s"'<>\\\\]+?\\.(m3u8|mpd|mp4|m4v|webm|mov|mkv|flv|3gp|3g2|mpg|mpeg|avi|wmv)(?:\\?[^\\s"'<>\\\\]*)?/gi;
       var m;
       var count = 0;
-      while ((m = re.exec(text)) !== null && count < 8) {
-        var u = m[0].replace(/&amp;/g, '&').replace(/\\\//g, '/');
+      while ((m = re.exec(body)) !== null && count < 8) {
+        var u = m[0];
         if (minedSeen[u]) continue;
         minedSeen[u] = 1;
         count++;
-        report(u, '', '');
+        // 带原请求头上报：签名站挖出的地址没头容易 403
+        report(u, headersJson || '', '');
       }
     } catch (e) {}
   }
@@ -217,7 +236,34 @@ const SNIFF_SCRIPT: string = `(function () {
     if (!url || !isMediaContentType(contentType)) return;
     try {
       var t = String(contentType).toLowerCase().indexOf('mpegurl') >= 0 || url.indexOf('.m3u8') >= 0 ? 'm3u8' : 'video';
+      if (t === 'm3u8' || String(contentType).toLowerCase().indexOf('dash') >= 0 ||
+          url.split('?')[0].toLowerCase().indexOf('.mpd') >= 0) { window.__onedmSawManifest = true; }
       JSInterface.onMediaFound(url, t, headersJson || '', '', contentType);
+    } catch (e) {}
+  }
+  // r587：无后缀直链——Content-Disposition attachment，或 >1MB 的二进制/媒体
+  // MIME（排除 html/json/js/css/图片），提取文件名上报候选。响应头只能从
+  // XHR/fetch 钩子拿（onInterceptRequest 只有请求），故只走这两路。
+  var attachSeen = {};
+  function reportAttachment(url, cd, ct, len, headersJson) {
+    try {
+      if (!url || attachSeen[url]) return;
+      var c = String(ct || '').split(';')[0].trim().toLowerCase();
+      var isAttach = /attachment/i.test(cd || '');
+      var binaryMime = c.indexOf('video/') === 0 || c.indexOf('audio/') === 0 ||
+        c === 'application/octet-stream' || c === 'application/zip' ||
+        c === 'application/x-zip-compressed' || c === 'application/pdf' ||
+        c === 'application/x-rar-compressed' || c === 'application/x-7z-compressed' ||
+        c === 'application/x-tar' || c === 'application/gzip';
+      if (!isAttach && !(binaryMime && len > 1048576)) return;
+      if (!isAttach && (c.indexOf('text/') === 0 || c.indexOf('image/') === 0)) return;
+      var fileName = '';
+      var mStar = /filename\*\s*=\s*[^']*'[^']*'([^;]+)/i.exec(cd || '');
+      var mPlain = /filename\s*=\s*"?([^";]+)"?/i.exec(cd || '');
+      if (mStar) { try { fileName = decodeURIComponent(mStar[1].trim()); } catch (e) { fileName = mStar[1].trim(); } }
+      else if (mPlain) { fileName = mPlain[1].trim(); }
+      attachSeen[url] = 1;
+      JSInterface.onAttachmentFound(url, fileName, headersJson || '', c, len || 0);
     } catch (e) {}
   }
   function scanVideos() {
@@ -248,10 +294,17 @@ const SNIFF_SCRIPT: string = `(function () {
           try {
             var h = self.headers ? JSON.stringify(self.headers) : '';
             var text = '';
+            var bodyText = '';
             try {
-              var rt = self.responseText;
-              if (typeof rt === 'string' && rt.trim().indexOf('#EXTM3U') === 0) {
-                text = rt;
+              // responseType 为 ''/'text' 时 responseText 才是文本；arraybuffer/blob 时读它会抛错
+              if (!self.responseType || self.responseType === 'text') {
+                var rt = self.responseText;
+                if (typeof rt === 'string') {
+                  bodyText = rt;
+                  if (rt.trim().indexOf('#EXTM3U') === 0) {
+                    text = rt;
+                  }
+                }
               }
             } catch (e2) {}
             // responseText 拿不到（播放器用 arraybuffer 读清单）：从 response 的头里认 #EXTM3U 再解码
@@ -269,13 +322,18 @@ const SNIFF_SCRIPT: string = `(function () {
               } catch (e3) {}
             }
             report(u0, h, text);
-            // r716②：正文过筛——从 XHR 响应正文里挖嵌着的流直链（JSON/HTML 接口）
-            mineBodyUrls(text);
+            // r716②+r583：正文过筛——传全量 responseText（JSON/HTML 接口），
+            // 此前只传清单正文、JSON 响应传的是空串，等于没挖。清单正文已 report 过，不重复挖。
+            if (bodyText && bodyText !== text) mineBodyUrls(bodyText, h);
             // r86：响应一到就按 Content-Type 报（不等正文），无后缀清单靠它认
             try {
               var ct0 = '';
               try { ct0 = self.getResponseHeader('content-type') || ''; } catch (e4) {}
               if (ct0) reportMedia(u0, ct0, h);
+              var cd0 = ''; var cl0 = 0;
+              try { cd0 = self.getResponseHeader('content-disposition') || ''; } catch (e6) {}
+              try { cl0 = parseInt(self.getResponseHeader('content-length') || '0', 10) || 0; } catch (e7) {}
+              reportAttachment(u0, cd0, ct0, cl0, h);
             } catch (e5) {}
           } catch (e) {}
         });
@@ -298,6 +356,8 @@ const SNIFF_SCRIPT: string = `(function () {
         if (response && response.headers && response.headers.get) {
           var ctf = response.headers.get('content-type') || '';
           if (ctf) reportMedia(u, ctf, h);
+          reportAttachment(u, response.headers.get('content-disposition') || '', ctf,
+            parseInt(response.headers.get('content-length') || '0', 10) || 0, h);
         }
       } catch (e3) {}
       try {
@@ -310,9 +370,17 @@ const SNIFF_SCRIPT: string = `(function () {
                 report(u, h, textData);
               }
               // r716②：正文过筛——从 fetch 响应正文挖嵌着的流直链
-              mineBodyUrls(textData);
+              mineBodyUrls(textData, h);
             } catch (e2) {}
             return textData;
+          };
+          // r583：页面用 json() 消费接口时 text() 不触发，补包 json()。
+          // 不额外消费 body：调用原 json() 拿到对象后序列化再挖，原样返回对象。
+          var origJson = response.json.bind(response);
+          response.json = async function () {
+            var data = await origJson();
+            try { mineBodyUrls(JSON.stringify(data), h); } catch (e2) {}
+            return data;
           };
           // 播放器用 arrayBuffer() 读清单时 text() 不会被调，正文就拿不到：也包上 arrayBuffer()
           var origArrayBuffer = response.arrayBuffer.bind(response);
@@ -325,9 +393,17 @@ const SNIFF_SCRIPT: string = `(function () {
                 for (var i = 0; i < 7; i++) { head += String.fromCharCode(headBytes[i]); }
                 if (head === '#EXTM3U') {
                   report(u, h, new TextDecoder().decode(buf));
-                } else if (buf.byteLength <= 2000000) {
-                  // r716②：播放器用 arrayBuffer 读 JSON 接口时 text() 不触发，这里补一次正文过筛
-                  mineBodyUrls(new TextDecoder().decode(buf));
+                } else if (buf.byteLength <= 524288) {
+                  // r716②+r583：arrayBuffer 读 JSON 接口时补正文过筛；只解码文本类
+                  // Content-Type（或无 CT 时靠 mineBodyUrls 的 NUL 检测兜底），
+                  // 图片/音视频等二进制不全量解码，防卡顿。
+                  var ctab = '';
+                  try { ctab = (response.headers && response.headers.get('content-type')) || ''; } catch (e5) {}
+                  var ctl = String(ctab).toLowerCase();
+                  if (!ctl || ctl.indexOf('json') >= 0 || ctl.indexOf('text/') === 0 ||
+                      ctl.indexOf('javascript') >= 0 || ctl.indexOf('xml') >= 0) {
+                    mineBodyUrls(new TextDecoder().decode(buf), h);
+                  }
                 }
               }
             } catch (e2) {}
@@ -338,6 +414,140 @@ const SNIFF_SCRIPT: string = `(function () {
       } catch (e2) {}
       return response;
     };
+    // r587：MSE 检测——hook addSourceBuffer 记录 mime；6 秒后仍没嗅到明文
+    // m3u8/mpd 清单才发信号（加密 MSE 流常见形态），原生侧提示会话旁听。
+    // 只提示不碰解密/密钥。同页只发一次。
+    try {
+      if (__MSE_HINT__ && window.MediaSource && MediaSource.prototype.addSourceBuffer &&
+          !MediaSource.prototype.__onedmHooked) {
+        var origAddSourceBuffer = MediaSource.prototype.addSourceBuffer;
+        MediaSource.prototype.addSourceBuffer = function (mimeType) {
+          try {
+            if (!window.__onedmMseSeen) {
+              window.__onedmMseSeen = true;
+              var mime = String(mimeType || '');
+              setTimeout(function () {
+                try {
+                  if (!window.__onedmSawManifest) {
+                    JSInterface.onMseDetected(mime);
+                  }
+                } catch (e) {}
+              }, 6000);
+            }
+          } catch (e) {}
+          return origAddSourceBuffer.apply(this, arguments);
+        };
+        MediaSource.prototype.__onedmHooked = true;
+      }
+    } catch (e) {}
+    // r598 Phase6：Web Worker 穿透——包装 window.Worker/SharedWorker，捕获脚本
+    // URL 与 postMessage/onmessage 里的流媒体线索。严格 CSP/只读属性覆写失败
+    // 全路径 try-catch 静默跳过，不抛错、不影响页面与 onInterceptRequest 兜底。
+    try {
+      if (__WORKER_HINT__ && !window.__onedmWorkerHooked) {
+        window.__onedmWorkerHooked = true;
+        var workerClueSeen = {};
+        var scanWorkerValue = function (val, depth, budget) {
+          try {
+            if (budget.n <= 0 || depth > 4 || val === null || val === undefined) return;
+            budget.n--;
+            if (typeof val === 'string') {
+              if (val.length > 4096) val = val.substring(0, 4096);
+              var wre = /https?:\\/\\/[^\\s"'<>\\\\]+?\\.(m3u8|mpd|mp4|m4v|webm|mov|mkv|flv)(?:\\?[^\\s"'<>\\\\]*)?/gi;
+              var wm;
+              var wcount = 0;
+              while ((wm = wre.exec(val)) !== null && wcount < 8) {
+                wcount++;
+                if (!workerClueSeen[wm[0]]) {
+                  workerClueSeen[wm[0]] = 1;
+                  try { JSInterface.onWorkerClue(wm[0], 'message'); } catch (e) {}
+                }
+              }
+              return;
+            }
+            if (typeof val === 'object') {
+              if (val instanceof ArrayBuffer || (typeof ArrayBuffer !== 'undefined' && ArrayBuffer.isView && ArrayBuffer.isView(val))) return;
+              if (Array.isArray(val)) {
+                for (var wi = 0; wi < val.length && wi < 32; wi++) scanWorkerValue(val[wi], depth + 1, budget);
+              } else {
+                var wkeys = Object.keys(val);
+                for (var wk = 0; wk < wkeys.length && wk < 32; wk++) scanWorkerValue(val[wkeys[wk]], depth + 1, budget);
+              }
+            }
+          } catch (e) {}
+        };
+        var scanWorkerMsg = function (data) { scanWorkerValue(data, 0, { n: 200 }); };
+        var reportWorkerScript = function (scriptUrl) {
+          try {
+            var su = typeof scriptUrl === 'string' ? scriptUrl : String(scriptUrl || '');
+            if (su.indexOf('blob:') === 0 || su.indexOf('data:') === 0) {
+              try { JSInterface.onWorkerClue('', su.indexOf('blob:') === 0 ? 'script-blob' : 'script-data'); } catch (e) {}
+              return;
+            }
+            var abs = su;
+            try { abs = new URL(su, location.href).href; } catch (e) {}
+            if (isMediaUrl(abs) && !workerClueSeen[abs]) {
+              workerClueSeen[abs] = 1;
+              try { JSInterface.onWorkerClue(abs, 'script'); } catch (e) {}
+            }
+          } catch (e) {}
+        };
+        var wrapWorkerInstance = function (inst) {
+          try {
+            var origPost = inst.postMessage;
+            inst.postMessage = function (msg) {
+              try { scanWorkerMsg(msg); } catch (e) {}
+              return origPost.apply(inst, arguments);
+            };
+          } catch (e) {}
+          try {
+            inst.addEventListener('message', function (ev) {
+              try { scanWorkerMsg(ev && ev.data); } catch (e) {}
+            });
+          } catch (e) {}
+          return inst;
+        };
+        try {
+          if (typeof window.Worker === 'function') {
+            var OrigWorker = window.Worker;
+            var OneDMWorker = function (scriptUrl, options) {
+              var inst = new OrigWorker(scriptUrl, options);
+              try { reportWorkerScript(scriptUrl); } catch (e) {}
+              return wrapWorkerInstance(inst);
+            };
+            try { OneDMWorker.prototype = OrigWorker.prototype; } catch (e) {}
+            try { Object.setPrototypeOf(OneDMWorker, OrigWorker); } catch (e) {}
+            try { window.Worker = OneDMWorker; } catch (e) {}
+            // 覆写没生效（只读/CSP 受限）静默放弃，页面照常
+            if (window.Worker !== OneDMWorker) { /* 降级：无 Worker 穿透 */ }
+          }
+        } catch (e) {}
+        try {
+          if (typeof window.SharedWorker === 'function') {
+            var OrigSharedWorker = window.SharedWorker;
+            var OneDMSharedWorker = function (scriptUrl, options) {
+              var inst = new OrigSharedWorker(scriptUrl, options);
+              try { reportWorkerScript(scriptUrl); } catch (e) {}
+              try {
+                if (inst.port) {
+                  var origPortPost = inst.port.postMessage;
+                  inst.port.postMessage = function (msg) {
+                    try { scanWorkerMsg(msg); } catch (e) {}
+                    return origPortPost.apply(inst.port, arguments);
+                  };
+                  inst.port.addEventListener('message', function (ev) {
+                    try { scanWorkerMsg(ev && ev.data); } catch (e) {}
+                  });
+                }
+              } catch (e) {}
+              return inst;
+            };
+            try { OneDMSharedWorker.prototype = OrigSharedWorker.prototype; } catch (e) {}
+            try { window.SharedWorker = OneDMSharedWorker; } catch (e) {}
+          }
+        } catch (e) {}
+      }
+    } catch (e) {}
     scanVideos();
     // 播放器可能在注入之后才设置 video.src，定时复查；播放开始时也立即查一次。
     // 5 秒（原来是 2 秒）并且页面不可见时跳过：视频页上这个定时器会一直陪着耗电，
@@ -600,6 +810,9 @@ class GrabItem {
     // r713：时长对所有站点生效——HLS 用清单时长，MP4 直链用页面正片时长（pageDurationSec）
     const durSec: number = this.link.durationSec > 0 ? this.link.durationSec : this.link.pageDurationSec;
     const dur: string = durSec > 0 ? ` · ${formatDurationLabel(durSec)}` : '';
+    if (this.link.isMpd) {
+      return `${star}${ad}DASH 视频${dur}`;
+    }
     if (this.link.isM3u8) {
       const q: string = this.qualityLabel;
       // r712：显示估算文件大小（HLS 用码率×时长估，清单带 BANDWIDTH 时更准）
@@ -643,6 +856,9 @@ class JsBridge {
   webFetchChunkHandler: ((id: number, b64: string, isLast: boolean) => void) | null = null;
   webFetchErrorHandler: ((id: number, msg: string) => void) | null = null;
   widthReportHandler: ((json: string) => void) | null = null;
+  mseHandler: ((mime: string) => void) | null = null;
+  attachmentHandler: ((url: string, fileName: string, headersJson: string, contentType: string, size: number) => void) | null = null;
+  workerClueHandler: ((url: string, kind: string) => void) | null = null;
 
   onMediaFound(url: string, type: string, headersJson?: string, playlistText?: string, contentType?: string): void {
     if (this.handler) {
@@ -689,6 +905,24 @@ class JsBridge {
   onWidthReport(json: string): void {
     if (this.widthReportHandler) {
       this.widthReportHandler(json);
+    }
+  }
+
+  onMseDetected(mime: string): void {
+    if (this.mseHandler) {
+      this.mseHandler(mime);
+    }
+  }
+
+  onAttachmentFound(url: string, fileName: string, headersJson?: string, contentType?: string, size?: number): void {
+    if (this.attachmentHandler) {
+      this.attachmentHandler(url, fileName, headersJson ?? '', contentType ?? '', size ?? 0);
+    }
+  }
+
+  onWorkerClue(url: string, kind?: string): void {
+    if (this.workerClueHandler) {
+      this.workerClueHandler(url, kind ?? '');
     }
   }
 }
@@ -801,9 +1035,22 @@ function isListPageUrl(url: string): boolean {
   return false;
 }
 
+/** .ts/.m4s 是否带明确 HLS 分片特征（与 JS 层 isMediaUrl 同口径，r583）：
+ *  seg/segment/chunk/frag/part+数字、纯数字主名、主名以 -数字/_数字 结尾、
+ *  路径含 segments/chunks 目录。整文件 .ts（movie.ts）不命中。 */
+function isSegmentLikeTs(url: string): boolean {
+  const path: string = url.split('?')[0].split('#')[0].toLowerCase();
+  const base: string = path.substring(path.lastIndexOf('/') + 1);
+  const stem: string = base.replace(/\.(ts|m4s)$/, '');
+  return /(seg|segment|chunk|frag|part)[-_]\d+/.test(stem) ||
+    /^\d+$/.test(stem) ||
+    /[-_]\d{1,6}$/.test(stem) ||
+    path.includes('/segments/') || path.includes('/chunks/');
+}
+
 /** 是否为视频链接（m3u8 或视频扩展名） */
 function isVideoLink(link: GrabbedLink): boolean {
-  if (link.isM3u8) {
+  if (link.isM3u8 || link.isMpd) {
     return true;
   }
   // r86：响应 Content-Type 是 video/audio/m3u8/DASH 也算视频（原版 1DM 的做法），
@@ -811,7 +1058,12 @@ function isVideoLink(link: GrabbedLink): boolean {
   if (isMediaContentType(link.contentType)) {
     return true;
   }
-  return /\.(mp4|webm|mov|mkv|avi|m4v)(\?|#|$)/i.test(link.url);
+  // r583：与 JS 层扩展名表对齐（flv/3gp/wmv/mpg 等此前上报了也进不了候选/★判定）；
+  // .ts/.m4s 只认整文件，分片特征的排除防灌候选池。
+  if (/\.(ts|m4s)(\?|#|$)/i.test(link.url)) {
+    return !isSegmentLikeTs(link.url);
+  }
+  return /\.(mp4|webm|mov|mkv|avi|m4v|flv|3gp|3g2|mpg|mpeg|wmv)(\?|#|$)/i.test(link.url);
 }
 
 /** r192 M-53：是否为字幕文件（.vtt/.srt/.ass） */
@@ -920,7 +1172,7 @@ function grabVideoScore(link: GrabbedLink): number {
   if (m) {
     score += parseInt(m[1], 10);
   }
-  if (link.isM3u8) {
+  if (link.isM3u8 || link.isMpd) {
     score += 500;
   }
   // 时长当主因子：r60 要的是“时间最长的那个”，以前只看 URL 猜，30 秒预览只要
@@ -1127,6 +1379,9 @@ function typeLabelOf(url: string, contentType: string): string {
   const lower: string = url.split('?')[0].toLowerCase();
   if (lower.endsWith('.m3u8')) {
     return 'HLS 视频';
+  }
+  if (lower.endsWith('.mpd')) {
+    return 'DASH 视频';
   }
   if (lower.endsWith('.mp4')) {
     return 'MP4 视频';
@@ -2863,6 +3118,16 @@ export struct BrowserLite {
     this.jsBridge.widthReportHandler = (json: string) => {
       logInfo(`页面宽度诊断: ${json}`);
     };
+    this.jsBridge.mseHandler = (mime: string) => {
+      this.onMseDetected(mime);
+    };
+    this.jsBridge.attachmentHandler = (url: string, fileName: string, headersJson: string,
+      contentType: string, size: number) => {
+      this.onAttachmentFound(url, fileName, headersJson, contentType, size);
+    };
+    this.jsBridge.workerClueHandler = (url: string, kind: string) => {
+      this.onWorkerClue(url, kind);
+    };
     MountTrace.append('aboutToAppear 完成');
     // r192 M-70：文字大小初值（设置页改完回来由 onPageShow 同步）
     this.appliedTextSize = SettingsStore.getInstance().textSizePercent;
@@ -3164,7 +3429,7 @@ export struct BrowserLite {
           .javaScriptProxy({
             object: this.jsBridge,
             name: 'JSInterface',
-            methodList: ['onMediaFound', 'onLoginForm', 'onPageThemeDetected', 'onLinkClick', 'onUserAgent', 'onWebFetchChunk', 'onWebFetchError', 'onWidthReport'],
+            methodList: ['onMediaFound', 'onLoginForm', 'onPageThemeDetected', 'onLinkClick', 'onUserAgent', 'onWebFetchChunk', 'onWebFetchError', 'onWidthReport', 'onMseDetected', 'onAttachmentFound', 'onWorkerClue'],
             controller: this.webController
           })
           .onControllerAttached(() => {
@@ -4587,7 +4852,9 @@ export struct BrowserLite {
     }
     try {
       // r716②：把正文过筛开关注入脚本常量（脚本本身有 __onedmHooked 幂等守卫，重复注入安全）
-      const script: string = SNIFF_SCRIPT.replace('__BODY_MINE__', settings.sniffBodyMine ? 'true' : 'false');
+      const script: string = SNIFF_SCRIPT.replace('__BODY_MINE__', settings.sniffBodyMine ? 'true' : 'false')
+        .replace('__MSE_HINT__', settings.sniffMseHint ? 'true' : 'false')
+        .replace('__WORKER_HINT__', settings.sniffMseHint ? 'true' : 'false');
       this.webController.runJavaScript(script).catch((e: Error) => {
         logWarn(`注入嗅探脚本失败: ${e.message}`);
       });
@@ -4694,6 +4961,83 @@ export struct BrowserLite {
    * 这里只记数据，用 setTimeout 推迟到主线程再执行。
    * headersJson 是页面请求该地址时用的原请求头，playlistText 是浏览器拉到的 m3u8 清单正文，
    * 下载时都带上（1DM 的做法）。 */
+  /** r587：MSE 信号——页面用 MediaSource 播放且 JS 侧 6 秒内没嗅到明文清单。
+   * 原生侧再核一遍候选池（有 m3u8/mpd 就不打扰），同页只提示一次；
+   * 用户确认才打开抓取列表走会话嗅探/旁听链，不自动启动、不碰解密。 */
+  private mseHintGen: number = -1;
+
+  private onMseDetected(mime: string): void {
+    if (this.mseHintGen === this.sniffGeneration) {
+      return;
+    }
+    const hasManifest: boolean = this.foundMediaLinks.some(
+      (l: GrabbedLink) => l.isM3u8 || l.isMpd);
+    if (hasManifest || !this.effectiveCaptureEnabled()) {
+      return;
+    }
+    this.mseHintGen = this.sniffGeneration;
+    logInfo(`MSE 加密流检测: mime=${mime}，未嗅到明文清单，提示会话旁听`);
+    promptAction.showDialog({
+      title: '检测到加密播放流',
+      message: '本页用 MSE 加密流播放，没嗅到明文 m3u8/mpd 清单。保持播放，点“会话旁听下载”打开抓取列表，借浏览器会话旁听分片下载。',
+      buttons: [
+        { text: '知道了', color: '#666666' },
+        { text: '会话旁听下载', color: '#0A59F7' }
+      ]
+    }).then((result: promptAction.ShowDialogSuccessResponse) => {
+      if (result.index === 1) {
+        this.startGrab();
+      }
+    }).catch(() => {
+      // 弹窗失败不影响浏览
+    });
+  }
+
+  /** r587：无后缀直链候选（Content-Disposition / 大体积二进制 MIME）。
+   * 去重与广告过滤沿用候选池口径；文件名优先响应头提取值。 */
+  private onAttachmentFound(url: string, fileName: string, headersJson: string,
+    contentType: string, size: number): void {
+    if (url.length === 0 || !this.effectiveCaptureEnabled()) {
+      return;
+    }
+    if (this.foundMediaLinks.some((l: GrabbedLink) => l.url === url)) {
+      return;
+    }
+    const link: GrabbedLink = new GrabbedLink(url, headersJson, '', this.grabPageTitle(), contentType);
+    if (fileName.length > 0) {
+      link.fileName = fileName;
+    }
+    if (isKnownAdHost(link.url) || isAdMediaPath(link.url)) {
+      return;
+    }
+    logInfo(`无后缀直链候选: ${link.fileName} ${contentType} ${size}B ${url.substring(0, 100)}`);
+    this.foundMediaLinks = [...this.foundMediaLinks, link];
+    if (!this.incognito) {
+      CapturedLinksStore.getInstance().add(url, this.currentUrl, 'video', headersJson, '')
+        .catch(() => {});
+    }
+    if (this.showGrabDialog) {
+      this.addFoundMediaToGrabList(url, headersJson, '', contentType, false);
+    }
+  }
+
+  /** r598 Phase6：Worker 线索——脚本 blob/data 只记日志；媒体 URL 走既有
+   * onMediaFound 候选池（过滤/去重/广告拦截全复用），来源日志标注 worker，
+   * 不打全 URL 签名。开关复用 sniffMseHint（注入侧 __WORKER_HINT__）。 */
+  private onWorkerClue(url: string, kind: string): void {
+    if (!this.effectiveCaptureEnabled()) {
+      return;
+    }
+    if (url.length === 0) {
+      logInfo(`Worker 线索: 脚本 ${kind}（无直链，靠消息线索）`);
+      return;
+    }
+    const path: string = url.split('?')[0].toLowerCase();
+    const isManifest: boolean = path.indexOf('.m3u8') >= 0 || path.indexOf('.mpd') >= 0;
+    logInfo(`Worker 线索: ${hostOf(url)} ${isManifest ? '清单' : '直链'} (${kind})`);
+    this.onMediaFound(url, path.indexOf('.m3u8') >= 0 ? 'm3u8' : 'video', '', '');
+  }
+
   private onMediaFound(url: string, type: string, headersJson: string = '', playlistText: string = '', contentType: string = '', fromDom: boolean = false): void {
     // r537：注入脚本的 reportVideoSrc 用 type='domvideo' 报 <video> 元素源：
     // 对外仍按 video 记（捕获库/日志口径不变），只把 domVideo 来源标上——

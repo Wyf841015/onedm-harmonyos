@@ -16,7 +16,7 @@ import media from '@ohos.multimedia.media';
 import { logInfo, logWarn } from '../utils/Logger';
 import { taskpool } from '@kit.ArkTS';
 import {
-  CopyResult, TsRepairResult, copyFromOffsetTask, findTsSyncCandidatesTask, repairTextRoundTripTask
+  TsRepairResult, findTsSyncCandidatesTask, repairTextRoundTripTask
 } from './TsRepairWorker';
 
 /** 转码进度回调：已写出字节数、源文件字节数、已用毫秒（用输出文件大小轮询估算） */
@@ -24,7 +24,8 @@ type TranscodeProgress = (dstSize: number, srcSize: number, elapsedMs: number) =
 
 /** FFmpeg 桥接的函数形状（与 services/FfmpegBridge.ets 对应）。 */
 interface FfmpegBridge {
-  remux: (input: string, output: string) => Promise<void>;
+  remux: (input: string, output: string, offset: number, maxBytes: number,
+    faststart: boolean) => Promise<void>;
   merge: (video: string, audio: string, output: string) => Promise<void>;
   downloadHls: (url: string, output: string, headers: string) => Promise<void>;
   setTracePath: (path: string) => void;
@@ -306,6 +307,10 @@ export class MediaConverter {
 
   private static async convertToMp4Inner(srcPath: string, dstPath: string,
     onProgress?: TranscodeProgress): Promise<string> {
+    if (srcPath === dstPath) {
+      // 同路径会截断原文件（系统转码打开 dst 即 TRUNC），直接拒绝保原文件
+      throw new Error('转 MP4 目标与源文件相同，已保留原文件');
+    }
     logInfo(`转 MP4 开始: ${srcPath}`);
     const head: Uint8Array = MediaConverter.readHead(srcPath, 64);
     const srcSize: number = MediaConverter.fileSize(srcPath);
@@ -322,6 +327,23 @@ export class MediaConverter {
           fs.unlinkSync(dstPath);
         } catch (err) {
           // 忽略
+        }
+        // 写尾（faststart 二次搬移）失败才降级无 faststart 全量重试一次；
+        // 头部写包 -22 与 faststart 无关，不白跑一遍全量，直接落修复/裁头。
+        if ((e as Error).message.indexOf('写输出尾失败') >= 0) {
+          try {
+            logInfo('FFmpeg 写尾失败，降级无 faststart 重试一次');
+            await MediaConverter.remuxWithProgress(bridge, srcPath, dstPath, onProgress, 0, 0, false);
+            logInfo(`FFmpeg 无 faststart 重封装完成: ${srcPath} -> ${dstPath}`);
+            return dstPath;
+          } catch (err) {
+            logWarn(`FFmpeg 无 faststart 重试仍失败: ${(err as Error).message}`);
+            try {
+              fs.unlinkSync(dstPath);
+            } catch (err2) {
+              // 忽略
+            }
+          }
         }
         // r569：文本往返损坏检测+逆变换修复（旁听/CDP 文本支 cp1252 串被
         // UTF-8 编码写盘，见 SniffBodyCodec.cp1252ByteForCodePoint 注）。
@@ -360,7 +382,19 @@ export class MediaConverter {
     } else if (bridge) {
       logWarn('FFmpeg 重封装已临时禁用（r156 诊断），走系统转码');
     }
-    return await MediaConverter.transcode(srcPath, dstPath, false, onProgress);
+    try {
+      return await MediaConverter.transcode(srcPath, dstPath, false, onProgress);
+    } catch (e) {
+      // 系统转码也失败：删半成品 dst（防冒充成品），源 TS 原文件不动，
+      // 调用方（自动转码）据异常保留原文件并标记失败。
+      logWarn(`系统转码失败，已保留原文件: ${srcPath}`);
+      try {
+        fs.unlinkSync(dstPath);
+      } catch (err) {
+        // 忽略
+      }
+      throw new Error((e as Error).message);
+    }
   }
 
   /** 读文件头 n 字节（读不到返回空）。 */
@@ -600,7 +634,14 @@ export class MediaConverter {
     }
   }
 
-  /** r568：逐个同步候选点裁头重试重封装，任一成功返回 true。 */
+  /** r568 裁头重试（试错成本优化版）：候选升序逐个先小样本探测再全量。
+   * 旧口径逐候选整文件复制 2GB + 全量 remux 试错（真机每次 16-28s，
+   * 大半是复制）；新口径 bridge 子文件直读偏移（免复制），每候选先取
+   * 裁头后前 8MB 试 remux（无 faststart，写小文件），探测不过换下一
+   * 候选（秒级），探测通过才跑全量——保住最小裁头量（少丢片头）。
+   * 全量失败按错误里的 written= 判定：已写 >32MB 说明坏点在中后段、
+   * 裁头救不了，立即放弃剩余候选落系统转码，不再逐个全量试错；
+   * written 小（头部仍坏）才继续下一候选。 */
   private static async remuxTrimmedRetry(bridge: FfmpegBridge, srcPath: string, dstPath: string,
     onProgress?: TranscodeProgress): Promise<boolean> {
     logInfo('TS 同步扫描开始（后台）');
@@ -612,39 +653,86 @@ export class MediaConverter {
       return false;
     }
     logInfo(`TS 同步扫描候选点: ${candidates.join(', ')}`);
-    const tmpPath: string = `${dstPath}.trim.ts`;
+    const srcSize: number = MediaConverter.fileSize(srcPath);
+    const probeBytes: number = 8 * 1024 * 1024;
+    const probePath: string = `${dstPath}.probe.mp4`;
     try {
       for (const offset of candidates) {
-        logInfo(`裁掉文件头 ${offset} B 后重试重封装`);
-        const copyRes: object = await taskpool.execute(
-          new taskpool.Task(copyFromOffsetTask, srcPath, offset, tmpPath));
-        if (!(copyRes as CopyResult).ok) {
-          logWarn(`裁头复制失败（offset=${offset}）`);
+        if (offset >= srcSize) {
           continue;
         }
+        // 剩余长度不超过探测样本时探测即全量，直接跑全量不重复
+        if (srcSize - offset > probeBytes) {
+          const probeStart: number = Date.now();
+          try {
+            await bridge.remux(srcPath, probePath, offset, probeBytes, false);
+            logInfo(`裁头 ${offset} B 小样本探测通过（${probeBytes} B，用时 ` +
+              `${Date.now() - probeStart}ms），跑全量`);
+          } catch (e) {
+            logWarn(`裁头 ${offset} B 小样本探测失败（用时 ${Date.now() - probeStart}ms）: ` +
+              `${(e as Error).message}，换下一候选`);
+            continue;
+          } finally {
+            try {
+              fs.unlinkSync(probePath);
+            } catch (err) {
+              // 忽略
+            }
+          }
+        }
+        const fullStart: number = Date.now();
         try {
-          await MediaConverter.remuxWithProgress(bridge, tmpPath, dstPath, onProgress);
-          logInfo(`裁头 ${offset} B 重封装成功`);
+          logInfo(`裁掉文件头 ${offset} B 后全量重封装（直读偏移，免复制）`);
+          await MediaConverter.remuxWithProgress(bridge, srcPath, dstPath, onProgress,
+            offset, 0, true);
+          logInfo(`裁头 ${offset} B 重封装成功（用时 ` +
+            `${Math.floor((Date.now() - fullStart) / 1000)}s）`);
           return true;
         } catch (e) {
-          logWarn(`裁头 ${offset} B 重封装仍失败: ${(e as Error).message}`);
+          const msg: string = (e as Error).message;
+          const written: number = MediaConverter.parseWrittenBytes(msg);
+          logWarn(`裁头 ${offset} B 重封装仍失败（用时 ` +
+            `${Math.floor((Date.now() - fullStart) / 1000)}s）: ${msg}`);
           try {
             fs.unlinkSync(dstPath);
           } catch (err) {
             // 忽略
+          }
+          if (written > 32 * 1024 * 1024) {
+            logWarn(`裁头全量已写 ${written} B 才失败，坏点在中后段非头部，` +
+              '放弃剩余裁头候选，退回系统转码');
+            return false;
           }
         }
       }
       return false;
     } finally {
       try {
-        fs.unlinkSync(tmpPath);
+        fs.unlinkSync(probePath);
       } catch (e) {
         // 忽略
       }
     }
   }
 
+  /** 从 native 错误文本解析 written=<字节>（无则 -1）。 */
+  private static parseWrittenBytes(msg: string): number {
+    const marker: string = 'written=';
+    const idx: number = msg.indexOf(marker);
+    if (idx < 0) {
+      return -1;
+    }
+    let value: number = -1;
+    for (let i: number = idx + marker.length; i < msg.length; i++) {
+      const c: string = msg.charAt(i);
+      if (c >= '0' && c <= '9') {
+        value = (value < 0 ? 0 : value) * 10 + (c.charCodeAt(0) - 48);
+      } else {
+        break;
+      }
+    }
+    return value;
+  }
 
   /** 从视频里只提取音频，转成 M4A，返回输出路径（系统转码，不变） */
   static async extractAudio(srcPath: string, dstPath: string, onProgress?: TranscodeProgress): Promise<string> {
@@ -686,10 +774,15 @@ export class MediaConverter {
     return outputPath;
   }
 
-  /** FFmpeg 重封装（带输出文件大小轮询进度）。 */
+  /** FFmpeg 重封装（带输出文件大小轮询进度）。offset/maxBytes/faststart
+   * 透传 bridge 子文件直读（裁头/探测/降级用），进度分母按实际读长算。 */
   private static async remuxWithProgress(bridge: FfmpegBridge, srcPath: string, dstPath: string,
-    onProgress?: TranscodeProgress): Promise<void> {
-    const srcSize: number = MediaConverter.fileSize(srcPath);
+    onProgress?: TranscodeProgress, offset: number = 0, maxBytes: number = 0,
+    faststart: boolean = true): Promise<void> {
+    let srcSize: number = MediaConverter.fileSize(srcPath) - offset;
+    if (maxBytes > 0 && srcSize > maxBytes) {
+      srcSize = maxBytes;
+    }
     const startMs: number = Date.now();
     let timerId = -1;
     try {
@@ -703,7 +796,7 @@ export class MediaConverter {
           }
         }, 500);
       }
-      await bridge.remux(srcPath, dstPath);
+      await bridge.remux(srcPath, dstPath, offset, maxBytes, faststart);
     } finally {
       if (timerId >= 0) {
         clearInterval(timerId);

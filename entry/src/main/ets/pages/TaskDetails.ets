@@ -15,7 +15,7 @@ import { SettingsStore } from '../services/SettingsStore';
 import { MediaHelper, PublicExportResult } from '../services/MediaHelper';
 import { MediaConverter } from '../services/MediaConverter';
 import { Theme } from '../services/Theme';
-import { DownloadTaskInfo, ProgressEvent, TaskStatus } from '../models/DownloadTask';
+import { DownloadTaskInfo, ProgressEvent, TaskStatus, audioStageText, stageHlsPercent } from '../models/DownloadTask';
 import { formatSize, maskUrlPassword } from '../utils/UrlUtils';
 import { logInfo, logWarn } from '../utils/Logger';
 import { RegrabHost, RegrabResult, RegrabFn } from '../components/RegrabHost';
@@ -155,6 +155,10 @@ export struct TaskDetails {
         updated.status = live.status;
         updated.hlsDoneSegments = live.hlsDoneSegments;
         updated.hlsBytesDone = live.hlsBytesDone;
+        updated.audioStage = live.audioStage;
+        updated.audioDoneSegments = live.audioDoneSegments;
+        updated.audioTotalSegments = live.audioTotalSegments;
+        updated.audioUrl = live.audioUrl;
         this.task = updated;
         if (live.downloadedSize !== cur.downloadedSize) {
           this.pushSpeedSample(live.speed);
@@ -194,7 +198,7 @@ export struct TaskDetails {
         // r393：暂停态只按落盘分片比显示——downloadedSize 含在途批次字节，
         // 暂停后百分比还涨会像没停住；在途字节落盘前被杀会丢弃，不算已下载
         if (task.status === TaskStatus.PAUSED) {
-          return (prog.done / prog.total) * 100;
+          return stageHlsPercent(task, (prog.done / prog.total) * 100);
         }
         const live: DownloadTaskInfo | undefined = this.engine.getTask(task.id);
         const written: number = live ? live.hlsBytesDone : 0;
@@ -210,15 +214,15 @@ export struct TaskDetails {
             Math.max(0, task.downloadedSize - written) / avgSeg, prog.total - writtenSegs);
           const effective: number = Math.min(prog.total,
             Math.max(prog.done, writtenSegs + partial));
-          return (effective / prog.total) * 100;
+          return stageHlsPercent(task, (effective / prog.total) * 100);
         }
-        return (prog.done / prog.total) * 100;
+        return stageHlsPercent(task, (prog.done / prog.total) * 100);
       }
       // r392：内存分片表不存在时（重启后、还没点继续）用落库的已下/总数兜底，
       // 暂停态进度不再是 0；无落库总数（没解析过清单）才回落 0/100
       if (task.hlsTotalSegments > 0) {
         const pct: number = (task.hlsDoneSegments / task.hlsTotalSegments) * 100;
-        return Math.min(100, Math.max(0, pct));
+        return stageHlsPercent(task, Math.min(100, Math.max(0, pct)));
       }
       return task.status === TaskStatus.COMPLETED ? 100 : 0;
     }
@@ -828,10 +832,10 @@ export struct TaskDetails {
         taskName: task.fileName,
         onConfirm: () => {
           this.closeDeleteConfirm();
-          this.engine.deleteTask(task.id).catch(() => {
+          // r618：先删相册副本，未删掉（弹窗取消等）保留任务不退出
+          this.deleteWithGallery(task).catch(() => {
             // 忽略
           });
-          NavStore.pop();
         },
         onDismiss: () => {
           this.showDeleteConfirm = false;
@@ -851,6 +855,27 @@ export struct TaskDetails {
   private closeDeleteConfirm(): void {
     this.showDeleteConfirm = false;
     this.deleteConfirmController?.close();
+  }
+
+  private async deleteWithGallery(task: DownloadTaskInfo): Promise<void> {
+    if (task.filePath.length > 0) {
+      let failed: string[] = [];
+      try {
+        const res = await MediaHelper.deleteGalleryCopies([task.filePath],
+          getContext(this) as common.UIAbilityContext);
+        failed = res.failedPaths;
+      } catch (e) {
+        failed = [task.filePath];
+      }
+      if (failed.length > 0) {
+        promptAction.showToast({ message: '相册副本未删除，已保留任务' });
+        return;
+      }
+    }
+    this.engine.deleteTask(task.id).catch(() => {
+      // 忽略
+    });
+    NavStore.pop();
   }
 
   // ---------------- r491：下载设置（限速/定时）与 MD5 校验 ----------------
@@ -1040,7 +1065,7 @@ export struct TaskDetails {
               Text('基本信息').fontSize(16).fontWeight(FontWeight.Bold).fontColor(Theme.text())
                 .margin({ bottom: 4 })
               this.infoRowWide('文件名', this.task!.fileName)
-              this.infoRow('状态', statusText(this.task!.status))
+              this.infoRow('状态', audioStageText(this.task!).length > 0 ? audioStageText(this.task!) : statusText(this.task!.status))
               this.infoRow('文件大小', this.task!.totalSize > 0 ? formatSize(this.task!.totalSize) : '未知')
               this.infoRow('已下载', `${formatSize(this.displayDownloadedBytes())}（${this.progressPercent()}%）`)
               this.infoRow('下载速度', this.task!.status === TaskStatus.DOWNLOADING && this.task!.speed > 0

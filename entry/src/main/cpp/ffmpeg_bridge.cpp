@@ -576,13 +576,203 @@ extern "C" void ffmpeg_set_trace_path(const char *path) {
   }
 }
 
+/** 输入子文件（裁头/小样本探测用）：把本地文件从 base 偏移起、至多 limit 字节
+ * 暴露成一个 AVIOContext，remux 直接 seek 输入偏移，不再整文件复制出临时 TS
+ * （2GB 裁头试错旧口径每次先全量复制，16-28s 大半耗在这里）。
+ * pos 为相对 base 的位置；seek 的 SEEK_END/AVSEEK_SIZE 按截断后大小算。 */
+struct SubfileInput {
+  FILE *file = nullptr;
+  int64_t base = 0;
+  int64_t file_size = 0;
+  int64_t limit = 0; // 0 = 不限
+  int64_t pos = 0;
+  int64_t effective_size() const {
+    int64_t avail = file_size > base ? file_size - base : 0;
+    return (limit > 0 && limit < avail) ? limit : avail;
+  }
+};
+
+int subfile_read(void *opaque, uint8_t *buf, int buf_size) {
+  SubfileInput *sub = static_cast<SubfileInput *>(opaque);
+  if (!sub || !sub->file || buf_size <= 0) {
+    return AVERROR(EINVAL);
+  }
+  int64_t remain = sub->effective_size() - sub->pos;
+  if (remain <= 0) {
+    return AVERROR_EOF;
+  }
+  int want = buf_size;
+  if (remain < want) {
+    want = static_cast<int>(remain);
+  }
+  size_t got = fread(buf, 1, static_cast<size_t>(want), sub->file);
+  if (got == 0) {
+    return AVERROR_EOF;
+  }
+  sub->pos += static_cast<int64_t>(got);
+  return static_cast<int>(got);
+}
+
+int64_t subfile_seek(void *opaque, int64_t offset, int whence) {
+  SubfileInput *sub = static_cast<SubfileInput *>(opaque);
+  if (!sub || !sub->file) {
+    return AVERROR(EINVAL);
+  }
+  if (whence == AVSEEK_SIZE) {
+    return sub->effective_size();
+  }
+  whence &= ~AVSEEK_FORCE;
+  int64_t target = 0;
+  if (whence == SEEK_SET) {
+    target = offset;
+  } else if (whence == SEEK_CUR) {
+    target = sub->pos + offset;
+  } else if (whence == SEEK_END) {
+    target = sub->effective_size() + offset;
+  } else {
+    return AVERROR(EINVAL);
+  }
+  if (target < 0 || fseeko(sub->file, static_cast<off_t>(sub->base + target), SEEK_SET) != 0) {
+    return AVERROR(EINVAL);
+  }
+  sub->pos = target;
+  return target;
+}
+
+/** 每条输出流的时间戳钳位状态（下标 = 输出流序号）。 */
+struct TsClampState {
+  int64_t last_dts = AV_NOPTS_VALUE;
+  int64_t shift = 0; // 起始偏移归零（-start_time 换算值）+ 大跳变重定基累积
+};
+
+/** 写包前时间戳整形（rescale 到输出 time_base 之后调用）。
+ * 背景：TS 首段/分片拼接处常见 DTS 重复、回退、PTS<DTS、负 DTS，mov 封装器
+ * 对非单调 DTS 直接回 AVERROR(EINVAL)=-22 且整单失败（SSIS-477 首试同秒
+ * -22，失败在头部包，与 faststart 写尾、>2GB 偏移无关）。口径：
+ * - NOPTS 互补；双 NOPTS 按上一包 +20ms 合成；
+ * - shift 先把 start_time 归零（裁头后时间戳从中段大值起，不归零 MP4
+ *   首样本 DTS 巨大、部分播放器报损坏）；
+ * - 小幅重复/回退（<=1s）钳到 last_dts+1 并等量移 PTS（保 ctts）；
+ * - 大幅回退（>1s，分片时间戳重启）整流重定基：shift 累积修正，后续包
+ *   跟着新基准走，避免逐包钳位把剩余时长压扁；音视频各流独立重定基，
+ *   同一拼接点两流回退量相同，同步基本保持；
+ * - PTS<DTS 拉平到 DTS；负 DTS 抬到 0 并等量移 PTS。
+ * clamps/rebases 计数回传，首几次打追踪行定位坏点。 */
+void sanitize_packet_ts(AVPacket *pkt, AVStream *out_stream, TsClampState *state,
+                        int pkt_count, int *clamps, int *rebases) {
+  int64_t step = av_rescale_q(20000, AV_TIME_BASE_Q, out_stream->time_base);
+  if (step < 1) {
+    step = 1;
+  }
+  if (pkt->dts == AV_NOPTS_VALUE && pkt->pts == AV_NOPTS_VALUE) {
+    pkt->dts = (state->last_dts == AV_NOPTS_VALUE) ? 0 : state->last_dts + step;
+    pkt->pts = pkt->dts;
+    state->last_dts = pkt->dts;
+    if (pkt->duration < 0) {
+      pkt->duration = 0;
+    }
+    return;
+  }
+  if (pkt->dts == AV_NOPTS_VALUE) {
+    pkt->dts = pkt->pts;
+  }
+  if (pkt->pts == AV_NOPTS_VALUE) {
+    pkt->pts = pkt->dts;
+  }
+  pkt->dts += state->shift;
+  pkt->pts += state->shift;
+  // r603：首包 epoch 归零。TS 时间戳带广播 epoch（33 位 90kHz 时钟，
+  // 可达数小时），start_time 归零在首包 pts 回绕/异常时失效，首包 dts
+  // 仍是数千秒量级（SSIS-477 stream=1 dts=264554171@48k≈5511s、
+  // pts=4150280024≈24h 回绕值），mov 封装器对巨大 ctts/首样本偏移回
+  // AVERROR_PATCHWELCOME(-1163346256)。首包 |dts|>120s 判定 epoch 残留，
+  // 整流 shift 归零（音视频各自归零，相对起始偏移通常 <1s，代价远小于
+  // 裁头 1MB 丢内容）；正常小偏移（音视频起始差）不动，保同步。
+  if (state->last_dts == AV_NOPTS_VALUE) {
+    int64_t epoch_thresh =
+        av_rescale_q(120LL * AV_TIME_BASE, AV_TIME_BASE_Q, out_stream->time_base);
+    if (pkt->dts > epoch_thresh || pkt->dts < -epoch_thresh) {
+      int64_t delta = -pkt->dts;
+      state->shift += delta;
+      pkt->dts += delta;
+      pkt->pts += delta;
+      (*rebases)++;
+      trace_line("remux 首包 epoch 归零 流=%d 包=%d 原dts=%lld delta=%lld",
+                 pkt->stream_index, pkt_count, (long long)(pkt->dts - delta),
+                 (long long)delta);
+    }
+  }
+  if (state->last_dts != AV_NOPTS_VALUE && pkt->dts <= state->last_dts) {
+    int64_t one_sec = av_rescale_q(AV_TIME_BASE, AV_TIME_BASE_Q, out_stream->time_base);
+    int64_t delta = 0;
+    if (state->last_dts - pkt->dts > one_sec) {
+      delta = state->last_dts + step - pkt->dts;
+      state->shift += delta;
+      (*rebases)++;
+      if (*rebases <= 5) {
+        trace_line("remux 时间戳大回退重定基 流=%d 包=%d dts=%lld last=%lld delta=%lld",
+                   pkt->stream_index, pkt_count, (long long)pkt->dts,
+                   (long long)state->last_dts, (long long)delta);
+      }
+    } else {
+      delta = state->last_dts + 1 - pkt->dts;
+      (*clamps)++;
+      if (*clamps <= 5) {
+        trace_line("remux 时间戳钳位 流=%d 包=%d dts=%lld last=%lld delta=%lld",
+                   pkt->stream_index, pkt_count, (long long)pkt->dts,
+                   (long long)state->last_dts, (long long)delta);
+      }
+    }
+    pkt->dts += delta;
+    pkt->pts += delta;
+  }
+  if (pkt->dts < 0) {
+    pkt->pts -= pkt->dts;
+    pkt->dts = 0;
+    (*clamps)++;
+  }
+  if (pkt->pts < pkt->dts) {
+    pkt->pts = pkt->dts;
+    (*clamps)++;
+  }
+  // r603：pts-dts 异常大（回绕/损坏包，正常 B 帧重排 <1s、音频为 0）：
+  // ctts 溢出 32 位触发 movenc AVERROR_PATCHWELCOME。钳 pts=dts 只影响
+  // 该包呈现时刻（至多一帧错位），不丢包、不动后续基准，保守可接受；
+  // 不做丢包继续（可能产出损坏 MP4 并触发自动删原文件）。
+  {
+    int64_t max_reorder =
+        av_rescale_q(5LL * AV_TIME_BASE, AV_TIME_BASE_Q, out_stream->time_base);
+    if (pkt->pts - pkt->dts > max_reorder) {
+      if (*clamps <= 5) {
+        trace_line("remux pts-dts 异常钳位 流=%d 包=%d dts=%lld pts=%lld 差=%lld",
+                   pkt->stream_index, pkt_count, (long long)pkt->dts,
+                   (long long)pkt->pts, (long long)(pkt->pts - pkt->dts));
+      }
+      pkt->pts = pkt->dts;
+      (*clamps)++;
+    }
+  }
+  if (pkt->duration < 0) {
+    pkt->duration = 0;
+  }
+  state->last_dts = pkt->dts;
+}
+
 /** r228：重封装本体（带打开参数）。ffmpeg_remux 传 nullptr；ffmpeg_download_hls
- * 传带 user_agent/headers/timeout 的字典，让 FFmpeg 自己走 HTTPS 拉 HLS。 */
+ * 传带 user_agent/headers/timeout 的字典，让 FFmpeg 自己走 HTTPS 拉 HLS。
+ * input_offset/max_input_bytes>0 时走子文件 AVIO（仅本地文件）：从偏移处读、
+ * 至多读 max_input_bytes（裁头直读 / 小样本探测）；faststart=false 时 moov
+ * 留文件尾（写尾失败降级重试用，省二次搬移）。 */
 static int remux_impl(const char *input, const char *output, AVDictionary *opts,
-                      char *errbuf, size_t errbuf_size) {
+                      char *errbuf, size_t errbuf_size,
+                      int64_t input_offset = 0, int64_t max_input_bytes = 0,
+                      bool faststart = true) {
   AVFormatContext *in_ctx = nullptr;
   AVFormatContext *out_ctx = nullptr;
   AVPacket *pkt = nullptr;
+  AVIOContext *sub_avio = nullptr;    // 子文件 AVIO（裁头/探测时非空，手动释放）
+  SubfileInput *subfile = nullptr;
+  TsClampState *clamp_states = nullptr; // 按输出流序号索引，写头后建
   int ret = 0;
   int pkt_count = 0; // 声明放函数顶部：后面的 goto done 不能跳过带初始化的变量声明
   int *stream_map = nullptr; // 输入流序号 -> 输出流序号（-1 表示跳过，非音视频流不进输出）
@@ -592,10 +782,53 @@ static int remux_impl(const char *input, const char *output, AVDictionary *opts,
   int audio_conv_logged = 0; // 首个音频包的去 ADTS 头追踪只记一次
   int conv_old = 0;          // 样本格式转换前包字节数
   int conv_new = 0;          // 样本格式转换后包字节数
+  int ts_clamps = 0;         // 时间戳小幅钳位次数
+  int ts_rebases = 0;        // 时间戳大回退重定基次数
 
   trace_maybe_truncate();
-  trace_line("remux 开始 input=%s output=%s", input, output);
-  ret = avformat_open_input(&in_ctx, input, nullptr, &opts);
+  trace_line("remux 开始 input=%s output=%s offset=%lld max=%lld faststart=%d",
+             input, output, (long long)input_offset, (long long)max_input_bytes,
+             faststart ? 1 : 0);
+  if (input_offset > 0 || max_input_bytes > 0) {
+    // 子文件路线：只对本地文件（裁头/探测的输入都是本地 TS）。
+    subfile = new SubfileInput();
+    subfile->base = input_offset > 0 ? input_offset : 0;
+    subfile->limit = max_input_bytes > 0 ? max_input_bytes : 0;
+    subfile->file = fopen(input, "rb");
+    if (!subfile->file || fseeko(subfile->file, 0, SEEK_END) != 0 ||
+        (subfile->file_size = static_cast<int64_t>(ftello(subfile->file))) < 0 ||
+        fseeko(subfile->file, static_cast<off_t>(subfile->base), SEEK_SET) != 0) {
+      ret = AVERROR(EINVAL);
+      set_err(errbuf, errbuf_size, ret, "打开输入子文件失败");
+      trace_line("remux 打开输入子文件失败 offset=%lld", (long long)input_offset);
+      goto done;
+    }
+    unsigned char *avio_buf = static_cast<unsigned char *>(av_malloc(64 * 1024));
+    if (!avio_buf) {
+      ret = AVERROR(ENOMEM);
+      set_err(errbuf, errbuf_size, ret, "分配子文件缓冲失败");
+      goto done;
+    }
+    sub_avio = avio_alloc_context(avio_buf, 64 * 1024, 0, subfile,
+                                  subfile_read, nullptr, subfile_seek);
+    if (!sub_avio) {
+      av_free(avio_buf);
+      ret = AVERROR(ENOMEM);
+      set_err(errbuf, errbuf_size, ret, "分配子文件 AVIO 失败");
+      goto done;
+    }
+    in_ctx = avformat_alloc_context();
+    if (!in_ctx) {
+      ret = AVERROR(ENOMEM);
+      set_err(errbuf, errbuf_size, ret, "分配输入上下文失败");
+      goto done;
+    }
+    in_ctx->pb = sub_avio;
+    in_ctx->flags |= AVFMT_FLAG_CUSTOM_IO;
+    ret = avformat_open_input(&in_ctx, nullptr, nullptr, &opts);
+  } else {
+    ret = avformat_open_input(&in_ctx, input, nullptr, &opts);
+  }
   // 打开时没消费完的选项（识别不了的键）由调用方留着的字典收走，这里释放剩余项
   if (opts) {
     av_dict_free(&opts);
@@ -603,7 +836,7 @@ static int remux_impl(const char *input, const char *output, AVDictionary *opts,
   if (ret < 0) {
     set_err(errbuf, errbuf_size, ret, "打开输入失败");
     trace_line("remux 打开输入失败 ret=%d", ret);
-    return ret;
+    goto done;
   }
   trace_line("remux 打开输入成功");
   // r160：加大探测。find_stream_info 默认只读少量包就停，抽不出 SPS/PPS/ASC 时 extradata
@@ -748,13 +981,36 @@ static int remux_impl(const char *input, const char *output, AVDictionary *opts,
       goto done;
     }
   }
-  ret = avformat_write_header(out_ctx, nullptr);
+  // r586：faststart——moov 移到文件头，相册秒开、可拖动进度条。
+  // 封装器在写尾时把 moov 前移（需输出可 seek，本地文件满足）；代价是写尾
+  // 二次搬移整个 mdat（2GB 文件约占成功总耗时近半）。faststart=false 时
+  // 不设 movflags（探测小样本、写尾失败降级重试走这条）。
+  {
+    AVDictionary *mux_opts = nullptr;
+    if (faststart) {
+      av_dict_set(&mux_opts, "movflags", "faststart", 0);
+    }
+    ret = avformat_write_header(out_ctx, &mux_opts);
+    av_dict_free(&mux_opts);
+  }
   if (ret < 0) {
     set_err(errbuf, errbuf_size, ret, "写输出头失败");
     trace_line("remux 写输出头失败 ret=%d", ret);
     goto done;
   }
   trace_line("remux 写输出头成功");
+  // 时间戳钳位状态：写头后输出 time_base 已定版（mov 封装器可能改音频
+  // time_base 到采样率），此时按 start_time 算每流归零 shift 才准。
+  clamp_states = new TsClampState[out_ctx->nb_streams];
+  for (unsigned int i = 0; i < out_ctx->nb_streams; i++) {
+    if (in_ctx->start_time != AV_NOPTS_VALUE && in_ctx->start_time > 0) {
+      clamp_states[i].shift = -av_rescale_q(in_ctx->start_time, AV_TIME_BASE_Q,
+                                            out_ctx->streams[i]->time_base);
+    }
+  }
+  trace_line("remux start_time=%lld 钳位 shift[0]=%lld",
+             (long long)in_ctx->start_time,
+             out_ctx->nb_streams > 0 ? (long long)clamp_states[0].shift : 0LL);
   pkt = av_packet_alloc();
   if (!pkt) {
     ret = AVERROR(ENOMEM);
@@ -774,6 +1030,7 @@ static int remux_impl(const char *input, const char *output, AVDictionary *opts,
       av_packet_unref(pkt);
       continue;
     }
+    int in_index = pkt->stream_index;
     int out_index = stream_map[pkt->stream_index];
     if (out_index < 0) {
       av_packet_unref(pkt);
@@ -806,29 +1063,69 @@ static int remux_impl(const char *input, const char *output, AVDictionary *opts,
         }
       }
     }
+    int64_t pkt_pos = pkt->pos;
+    int64_t raw_pts = pkt->pts;
+    int64_t raw_dts = pkt->dts;
+    sanitize_packet_ts(pkt, out_stream, &clamp_states[out_index], pkt_count,
+                       &ts_clamps, &ts_rebases);
     pkt->pos = -1;
+    int64_t log_pts = pkt->pts;
+    int64_t log_dts = pkt->dts;
+    int64_t log_dur = pkt->duration;
+    int log_size = pkt->size;
     ret = av_interleaved_write_frame(out_ctx, pkt);
     av_packet_unref(pkt);
     if (ret < 0) {
+      // 错误带包定位：pkt/written 区分失败在头部还是中后段（ETS 据 written
+      // 判定裁头是否还有意义），stream/dts/pts 定位坏包。
+      int64_t written = out_ctx->pb ? avio_tell(out_ctx->pb) : -1;
       set_err(errbuf, errbuf_size, ret, "写分片失败");
-      trace_line("remux 写分片失败 ret=%d", ret);
+      if (errbuf && errbuf_size > 0) {
+        size_t used = strlen(errbuf);
+        const char *cn = avcodec_get_name(in_stream->codecpar->codec_id);
+        snprintf(errbuf + used, errbuf_size - used,
+                 " pkt=%d written=%lld stream=%d(in=%d %s/%s tb=%d/%d->%d/%d) "
+                 "dts=%lld pts=%lld raw_dts=%lld raw_pts=%lld",
+                 pkt_count, (long long)written, out_index,
+                 in_index,
+                 av_get_media_type_string(in_stream->codecpar->codec_type),
+                 cn ? cn : "?", in_stream->time_base.num, in_stream->time_base.den,
+                 out_stream->time_base.num, out_stream->time_base.den,
+                 (long long)log_dts, (long long)log_pts,
+                 (long long)raw_dts, (long long)raw_pts);
+      }
+      trace_line("remux 写分片失败 ret=%d 包=%d 流=%d dts=%lld pts=%lld dur=%lld "
+                 "size=%d pos=%lld written=%lld clamps=%d rebases=%d",
+                 ret, pkt_count, out_index, (long long)log_dts, (long long)log_pts,
+                 (long long)log_dur, log_size, (long long)pkt_pos,
+                 (long long)written, ts_clamps, ts_rebases);
       goto done;
     }
   }
   // av_read_frame 返回 <0 只是读完了（EOF），不是错误；只有真正的写失败才算失败
-  trace_line("remux 读完，共 %d 包", pkt_count);
+  trace_line("remux 读完，共 %d 包 clamps=%d rebases=%d written=%lld", pkt_count,
+             ts_clamps, ts_rebases,
+             (long long)(out_ctx->pb ? avio_tell(out_ctx->pb) : -1));
   ret = av_write_trailer(out_ctx);
   if (ret < 0) {
+    int64_t written = out_ctx->pb ? avio_tell(out_ctx->pb) : -1;
     set_err(errbuf, errbuf_size, ret, "写输出尾失败");
-    trace_line("remux 写输出尾失败 ret=%d", ret);
+    if (errbuf && errbuf_size > 0) {
+      size_t used = strlen(errbuf);
+      snprintf(errbuf + used, errbuf_size - used, " pkt=%d written=%lld faststart=%d",
+               pkt_count, (long long)written, faststart ? 1 : 0);
+    }
+    trace_line("remux 写输出尾失败 ret=%d 包=%d written=%lld faststart=%d",
+               ret, pkt_count, (long long)written, faststart ? 1 : 0);
     goto done;
   }
-  trace_line("remux 写输出尾成功");
+  trace_line("remux 写输出尾成功 written=%lld",
+             (long long)(out_ctx->pb ? avio_tell(out_ctx->pb) : -1));
   ret = 0;
 
 done:
   if (ret != 0) {
-    trace_line("remux 失败 ret=%d %s", ret, errbuf);
+    trace_line("remux 失败 ret=%d %s", ret, errbuf ? errbuf : "");
   } else {
     trace_line("remux 正常结束");
   }
@@ -836,6 +1133,7 @@ done:
     av_packet_free(&pkt);
   }
   delete[] stream_map;
+  delete[] clamp_states;
   if (out_ctx) {
     if (out_ctx->oformat && !(out_ctx->oformat->flags & AVFMT_NOFILE)) {
       avio_closep(&out_ctx->pb);
@@ -845,6 +1143,17 @@ done:
   if (in_ctx) {
     avformat_close_input(&in_ctx);
   }
+  // 子文件 AVIO 是 CUSTOM_IO，close_input 不释放，手动收（顺序：先关输入
+  // 上下文，再释放 AVIO 与 FILE）。
+  if (sub_avio) {
+    avio_context_free(&sub_avio);
+  }
+  if (subfile) {
+    if (subfile->file) {
+      fclose(subfile->file);
+    }
+    delete subfile;
+  }
   trace_line("remux 清理完成");
   return ret;
 }
@@ -852,6 +1161,13 @@ done:
 extern "C" int ffmpeg_remux(const char *input, const char *output,
                             char *errbuf, size_t errbuf_size) {
   return remux_impl(input, output, nullptr, errbuf, errbuf_size);
+}
+
+extern "C" int ffmpeg_remux_ex(const char *input, const char *output,
+                               int64_t input_offset, int64_t max_input_bytes,
+                               int faststart, char *errbuf, size_t errbuf_size) {
+  return remux_impl(input, output, nullptr, errbuf, errbuf_size,
+                    input_offset, max_input_bytes, faststart != 0);
 }
 
 /**
@@ -979,6 +1295,10 @@ extern "C" int ffmpeg_merge(const char *video, const char *audio, const char *ou
   MergeSource vsrc{};
   MergeSource asrc{};
   AVFormatContext *out_ctx = nullptr;
+  TsClampState *clamp_states = nullptr;
+  int ts_clamps = 0;
+  int ts_rebases = 0;
+  int pkt_count = 0;
   int ret = 0;
 
   trace_maybe_truncate();
@@ -1052,6 +1372,7 @@ extern "C" int ffmpeg_merge(const char *video, const char *audio, const char *ou
     set_err(errbuf, errbuf_size, ret, "写输出头失败");
     goto done;
   }
+  clamp_states = new TsClampState[out_ctx->nb_streams];
   // 两路按 DTS 交错写：每次写 DTS 更小的那包，再从那路读下一包
   ret = merge_read_next(&vsrc);
   if (ret < 0) {
@@ -1093,11 +1414,27 @@ extern "C" int ffmpeg_merge(const char *video, const char *audio, const char *ou
     AVStream *out_stream = out_ctx->streams[out_index];
     src->pkt->stream_index = out_index;
     av_packet_rescale_ts(src->pkt, in_stream->time_base, out_stream->time_base);
+    pkt_count++;
+    sanitize_packet_ts(src->pkt, out_stream, &clamp_states[out_index], pkt_count,
+                       &ts_clamps, &ts_rebases);
     src->pkt->pos = -1;
+    int64_t log_dts = src->pkt->dts;
+    int64_t log_pts = src->pkt->pts;
     ret = av_interleaved_write_frame(out_ctx, src->pkt);
     av_packet_unref(src->pkt);
     if (ret < 0) {
+      int64_t written = out_ctx->pb ? avio_tell(out_ctx->pb) : -1;
       set_err(errbuf, errbuf_size, ret, "写分片失败");
+      if (errbuf && errbuf_size > 0) {
+        size_t used = strlen(errbuf);
+        snprintf(errbuf + used, errbuf_size - used,
+                 " pkt=%d written=%lld stream=%d dts=%lld pts=%lld",
+                 pkt_count, (long long)written, out_index,
+                 (long long)log_dts, (long long)log_pts);
+      }
+      trace_line("merge 写分片失败 ret=%d 包=%d 流=%d dts=%lld pts=%lld written=%lld",
+                 ret, pkt_count, out_index, (long long)log_dts, (long long)log_pts,
+                 (long long)written);
       goto done;
     }
     ret = merge_read_next(src);
@@ -1115,7 +1452,7 @@ extern "C" int ffmpeg_merge(const char *video, const char *audio, const char *ou
 
 done:
   if (ret != 0) {
-    trace_line("merge 失败 ret=%d %s", ret, errbuf);
+    trace_line("merge 失败 ret=%d %s", ret, errbuf ? errbuf : "");
   } else {
     trace_line("merge 正常结束");
   }
@@ -1127,6 +1464,7 @@ done:
   }
   delete[] vsrc.stream_map;
   delete[] asrc.stream_map;
+  delete[] clamp_states;
   if (out_ctx) {
     if (out_ctx->oformat && !(out_ctx->oformat->flags & AVFMT_NOFILE)) {
       avio_closep(&out_ctx->pb);

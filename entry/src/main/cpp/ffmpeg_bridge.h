@@ -7,6 +7,7 @@
 #define FFMPEG_BRIDGE_H
 
 #include <stddef.h>
+#include <stdint.h>
 
 #ifdef __cplusplus
 extern "C" {
@@ -14,6 +15,13 @@ extern "C" {
 
 /** 流复制重封装：input -> output（容器按 output 后缀猜）。成功返回 0，失败返回 <0 并写 errbuf。 */
 int ffmpeg_remux(const char *input, const char *output, char *errbuf, size_t errbuf_size);
+
+/** 扩展重封装：input_offset>0 时从本地输入该字节偏移起读（裁头直读，免整文件
+ * 复制）；max_input_bytes>0 时至多读这么多输入字节（小样本探测）；
+ * faststart=0 时 moov 留文件尾（省写尾二次搬移）。其余同 ffmpeg_remux。 */
+int ffmpeg_remux_ex(const char *input, const char *output,
+                    int64_t input_offset, int64_t max_input_bytes, int faststart,
+                    char *errbuf, size_t errbuf_size);
 
 /** 音视频合并（流复制）：video + audio -> output。成功返回 0，失败返回 <0 并写 errbuf。 */
 int ffmpeg_merge(const char *video, const char *audio, const char *output,

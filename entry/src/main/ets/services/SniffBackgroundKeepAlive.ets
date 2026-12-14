@@ -56,6 +56,13 @@ export class SniffBackgroundKeepAlive {
   private static held: boolean = false;
   /** acquire/release 串行队列：会话极速失败时 release 紧跟 acquire，两者不许交错 */
   private static tail: Promise<void> = Promise.resolve();
+  /** 释放合并（grace）：会话结束后延后 20 秒才真释放 AVSession/合并
+   * 长时任务；窗口内新会话 acquire 直接复用，不再创建→释放→创建
+   * 与升级→降级→升级抖动（补片逐片重建会话时尤甚，2026-12-14
+   * 09:46-09:48 实证）。代次防旧定时器误杀新持有。 */
+  private static releaseTimer: number = -1;
+  private static holdGen: number = 0;
+  private static readonly RELEASE_GRACE_MS: number = 20000;
 
   static bindContext(context: common.Context): void {
     SniffBackgroundKeepAlive.context = context;
@@ -63,16 +70,35 @@ export class SniffBackgroundKeepAlive {
 
   /** 旁听会话建立成功后调（fire-and-forget，内部不抛错）。 */
   static acquire(): void {
+    // 取消待执行的延后释放：保活仍在持时 acquireLocked 直接复用，
+    // AVSession 与合并长时任务原地不动（合并窗口内零抖动）。
+    SniffBackgroundKeepAlive.holdGen++;
+    if (SniffBackgroundKeepAlive.releaseTimer >= 0) {
+      clearTimeout(SniffBackgroundKeepAlive.releaseTimer);
+      SniffBackgroundKeepAlive.releaseTimer = -1;
+      logInfo('后台保活：新会话在释放合并窗口内接上，复用在持 AVSession/合并长时任务');
+    }
     SniffBackgroundKeepAlive.enqueue(async (): Promise<void> => {
       await SniffBackgroundKeepAlive.acquireLocked();
     });
   }
 
-  /** 旁听会话结束时调（endSession 统一出口，fire-and-forget，内部不抛错）。 */
+  /** 旁听会话结束时调（endSession 统一出口，fire-and-forget，内部不抛错）。
+   * 延后 RELEASE_GRACE_MS 真释放，窗口内新会话复用（见 releaseTimer 注）。 */
   static release(): void {
-    SniffBackgroundKeepAlive.enqueue(async (): Promise<void> => {
-      await SniffBackgroundKeepAlive.releaseLocked();
-    });
+    const gen: number = ++SniffBackgroundKeepAlive.holdGen;
+    if (SniffBackgroundKeepAlive.releaseTimer >= 0) {
+      clearTimeout(SniffBackgroundKeepAlive.releaseTimer);
+    }
+    SniffBackgroundKeepAlive.releaseTimer = setTimeout((): void => {
+      SniffBackgroundKeepAlive.releaseTimer = -1;
+      if (gen !== SniffBackgroundKeepAlive.holdGen) {
+        return;
+      }
+      SniffBackgroundKeepAlive.enqueue(async (): Promise<void> => {
+        await SniffBackgroundKeepAlive.releaseLocked();
+      });
+    }, SniffBackgroundKeepAlive.RELEASE_GRACE_MS);
   }
 
   private static enqueue(fn: () => Promise<void>): void {
@@ -167,6 +193,18 @@ export class SniffBackgroundKeepAlive {
     SniffBackgroundKeepAlive.held = true;
   }
 
+  /** r603：释放前查系统实情。查询失败返回 true（照旧走降级/停止，
+   * 不因查询抖动误判无任务）；查到为空才返回 false。 */
+  private static async systemTaskExists(ctx: common.Context): Promise<boolean> {
+    try {
+      const infos: backgroundTaskManager.ContinuousTaskInfo[] =
+        await backgroundTaskManager.getAllContinuousTasks(ctx);
+      return infos.length > 0;
+    } catch (e) {
+      return true;
+    }
+  }
+
   private static async releaseLocked(): Promise<void> {
     const ctx: common.Context | null = SniffBackgroundKeepAlive.context;
     const s: avSession.AVSession | null = SniffBackgroundKeepAlive.session;
@@ -190,32 +228,63 @@ export class SniffBackgroundKeepAlive {
     // 不硬停：合并模式暂留，待 BackgroundRunner 将来 stop 时随无 id 形式
     // 一并停掉，自行收口。
     const taskId: number = SniffBackgroundKeepAlive.taskId;
-    const taskUpgraded: boolean = SniffBackgroundKeepAlive.taskUpgraded;
     SniffBackgroundKeepAlive.taskId = -1;
     SniffBackgroundKeepAlive.taskUpgraded = false;
     if (SniffBackgroundKeepAlive.taskHeld) {
       if (!ctx) {
         logWarn('后台保活：应用上下文未绑定，跳过合并长时任务释放');
-      } else if (taskUpgraded || BackgroundRunner.isRunning()) {
+      } else if (!(await SniffBackgroundKeepAlive.systemTaskExists(ctx))) {
+        // r603：本地 taskHeld=true 但系统已无在持任务（被系统回收/他处已停，
+        // 2026-12-14 10:24:12 降级撞 9800005「未申请」实证）：不再调
+        // update/stop 撞错，同步本地状态；仍有下载需要保活则由
+        // BackgroundRunner 重新申请 dataTransfer（其 running 标志可能仍为
+        // true 假在持，markStopped 先清再 start 才真申请）。
+        const wantKeep: boolean = BackgroundRunner.isDesired();
+        logInfo('后台保活：系统已无在持长时任务（已被回收或已停），同步本地状态，不再降级/停止');
+        await BackgroundRunner.markStopped();
+        if (wantKeep) {
+          await BackgroundRunner.start(ctx);
+        }
+      } else if (BackgroundRunner.isDesired()) {
+        // 仍有活动下载需要保活：降级交还（升级来的/自建的同口径）
         try {
           const notif: backgroundTaskManager.ContinuousTaskNotification =
             await backgroundTaskManager.updateBackgroundRunning(ctx, ['dataTransfer']);
           BackgroundRunner.setNotificationId(notif.notificationId);
           logInfo(`后台保活：合并长时任务已降级回 dataTransfer（交还 BackgroundRunner，系统通知 id=${notif.notificationId}）`);
         } catch (e) {
-          logWarn(`后台保活：合并长时任务降级失败（暂留合并模式，待 BackgroundRunner 释放时一并停）: ${(e as Error).message}`);
-        }
-      } else if (taskId >= 0) {
-        try {
-          await backgroundTaskManager.stopBackgroundRunning(ctx, taskId);
-          logInfo('后台保活：合并长时任务已释放');
-        } catch (e) {
-          logWarn(`后台保活：合并长时任务释放失败: ${(e as Error).message}`);
+          const msg: string = (e as Error).message;
+          if (msg.includes('9800005')) {
+            // r603：降级瞬间任务已被系统回收/停掉，幂等收口：同步本地
+            // 状态并按需重申请，不刷警告、不留假在持标志。
+            logInfo('后台保活：降级时系统已无在持长时任务（9800005），同步本地状态并按需重申请');
+            await BackgroundRunner.markStopped();
+            await BackgroundRunner.start(ctx);
+          } else {
+            logWarn(`后台保活：合并长时任务降级失败（暂留合并模式，待 BackgroundRunner 释放时一并停）: ${msg}`);
+          }
         }
       } else {
-        // 新建成功但系统没给任务 id（理论上不应发生）：无从按 id 精准释放，
-        // 又不许用无 id 形式误杀其他任务，只能留痕——真机若出现此行需另议。
-        logWarn('后台保活：合并长时任务已申请但无任务 id 记录，跳过释放');
+        // 无活动下载再需要保活（延后释放窗口内下载已收尾、Background-
+        // Runner.stop 因合并任务在持暂缓过）：整条停掉并同步其标志，
+        // 不把 dataTransfer 僵尸任务留给通知中心。按 id 停优先，
+        // 无 id 时无 id 形式停本应用全部（同应用只许一条，即这条）。
+        try {
+          if (taskId >= 0) {
+            await backgroundTaskManager.stopBackgroundRunning(ctx, taskId);
+          } else {
+            await backgroundTaskManager.stopBackgroundRunning(ctx);
+          }
+          logInfo('后台保活：合并长时任务已释放（无活动下载需要保活）');
+        } catch (e) {
+          const msg: string = (e as Error).message;
+          if (msg.includes('9800005')) {
+            logInfo('后台保活：释放时系统已无在持长时任务（9800005），视为已释放');
+          } else {
+            logWarn(`后台保活：合并长时任务释放失败: ${msg}`);
+          }
+        }
+        await BackgroundRunner.markStopped();
       }
     }
     SniffBackgroundKeepAlive.taskHeld = false;

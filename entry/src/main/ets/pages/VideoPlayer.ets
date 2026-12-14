@@ -75,6 +75,8 @@ import { MediaHelper } from '../services/MediaHelper';
 import { NavStore } from '../services/NavStore';
 import { PlayerQueue, PlayerQueueItem } from '../services/PlayerQueue';
 import { Theme } from '../services/Theme';
+import { PlaybackProgressStore, PlaybackProgressEntry } from '../services/PlaybackProgressStore';
+import { logInfo } from '../utils/Logger';
 
 /** 倍速档位（点按循环）：currentProgressRate 数值形式，1.5 自 API 22 起支持（本项目 API 26） */
 const RATE_VALUES: number[] = [1.0, 1.25, 1.5, 2.0, 0.75];
@@ -128,6 +130,10 @@ export struct VideoPlayer {
   private srcCandidates: string[] = [];
   private srcCandidateIndex: number = 0;
   private fellBack: boolean = false;
+  /** r619 断点续播：待恢复位置（秒，-1 无）；prepared 后 seek 并清 */
+  private pendingRestoreSec: number = -1;
+  private restoreApplied: boolean = false;
+  private lastSaveAt: number = 0;
 
   aboutToAppear(): void {
     this.filePath = this.filePathParam;
@@ -148,9 +154,70 @@ export struct VideoPlayer {
     }
     AppStorage.setOrCreate<boolean>('videoPlayerFullscreen', false);
     this.armHideTimer();
+    this.loadProgress();
+  }
+
+  /** r619：载入续播记录（异步，prepared 前到则恢复；迟到且已开播不久也可补 seek） */
+  private loadProgress(): void {
+    this.pendingRestoreSec = -1;
+    this.restoreApplied = false;
+    const path: string = this.filePath;
+    PlaybackProgressStore.getInstance().init(getContext(this)).then(() => {
+      if (this.filePath !== path || this.restoreApplied) {
+        return;
+      }
+      const e: PlaybackProgressEntry | null = PlaybackProgressStore.getInstance().lookup(path);
+      if (e && e.positionMs > 5000) {
+        this.pendingRestoreSec = e.positionMs / 1000;
+        this.maybeRestore();
+      }
+    }).catch(() => {
+      // 无记录/异常从头播
+    });
+  }
+
+  /** r619：prepared 后恢复。距尾 <5s 或 >97% 或时长 <30s 视为看完清记录不恢复 */
+  private maybeRestore(): void {
+    if (this.restoreApplied || this.pendingRestoreSec < 0 || this.duration <= 0) {
+      return;
+    }
+    const pos: number = this.pendingRestoreSec;
+    this.pendingRestoreSec = -1;
+    this.restoreApplied = true;
+    if (this.duration < 30 || pos < 5 || pos >= this.duration - 5 || pos / this.duration > 0.97) {
+      PlaybackProgressStore.getInstance().clear(this.filePath);
+      logInfo(`播放进度：记录已接近结尾/无效，不恢复（${Math.floor(pos)}s/${Math.floor(this.duration)}s）`);
+      return;
+    }
+    if (this.currentTime > 10) {
+      return;
+    }
+    this.currentTime = pos;
+    this.controller.setCurrentTime(pos, SeekMode.Accurate);
+    logInfo(`播放进度：已恢复到 ${this.fmt(pos)} / ${this.fmt(this.duration)}`);
+    promptAction.showToast({ message: `已恢复到 ${this.fmt(pos)}` });
+  }
+
+  /** r619：保存进度（节流由调用方控制）。接近结尾/过短清记录 */
+  private saveProgress(force: boolean): void {
+    if (this.duration < 30 || this.currentTime < 5) {
+      return;
+    }
+    const now: number = Date.now();
+    if (!force && now - this.lastSaveAt < 4000) {
+      return;
+    }
+    this.lastSaveAt = now;
+    if (this.currentTime >= this.duration - 5 || this.currentTime / this.duration > 0.97) {
+      PlaybackProgressStore.getInstance().clear(this.filePath);
+      return;
+    }
+    PlaybackProgressStore.getInstance().save(this.filePath,
+      Math.floor(this.currentTime * 1000), Math.floor(this.duration * 1000));
   }
 
   aboutToDisappear(): void {
+    this.saveProgress(true);
     this.clearHideTimer();
     this.stopRewind();
     try {
@@ -242,6 +309,8 @@ export struct VideoPlayer {
     }
     this.currentTime = target;
     this.controller.setCurrentTime(target, SeekMode.Accurate);
+    // 长按快退每 300ms 一次 seek：走节流保存，松手 stopRewind 再 flush
+    this.saveProgress(false);
   }
 
   private seekBy(delta: number): void {
@@ -329,6 +398,7 @@ export struct VideoPlayer {
     if (index < 0 || index >= this.queue.length || index === this.queueIndex) {
       return;
     }
+    this.saveProgress(true);
     this.stopFastForward();
     this.stopRewind();
     this.queueIndex = index;
@@ -342,6 +412,7 @@ export struct VideoPlayer {
     this.fellBack = false;
     this.src = this.srcCandidates[0];
     this.pokeControls();
+    this.loadProgress();
   }
 
   /**
@@ -454,6 +525,7 @@ export struct VideoPlayer {
     if (!this.ffActive) {
       this.indicator = '';
     }
+    this.saveProgress(true);
   }
 
   /** 时间显示：不足 1 小时 m:ss，满 1 小时 h:mm:ss */
@@ -544,6 +616,7 @@ export struct VideoPlayer {
               this.currentTime = value;
               this.controller.setCurrentTime(value, SeekMode.Accurate);
               this.scrubbing = false;
+              this.saveProgress(true);
             }
             this.pokeControls();
           })
@@ -710,10 +783,14 @@ export struct VideoPlayer {
           .loop(false)
           .onPrepared((event: PreparedInfo) => {
             this.duration = event.duration;
+            this.maybeRestore();
           })
           .onUpdate((event: PlaybackInfo) => {
             if (!this.scrubbing) {
               this.currentTime = event.time;
+            }
+            if (this.playing && !this.scrubbing) {
+              this.saveProgress(false);
             }
           })
           .onStart(() => {
@@ -721,11 +798,13 @@ export struct VideoPlayer {
             this.armHideTimer();
           })
           .onPause(() => {
+            this.saveProgress(true);
             this.playing = false;
             this.controlsVisible = true;
             this.clearHideTimer();
           })
           .onFinish(() => {
+            PlaybackProgressStore.getInstance().clear(this.filePath);
             this.playing = false;
             this.controlsVisible = true;
             this.clearHideTimer();

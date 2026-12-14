@@ -61,6 +61,11 @@ export class SniffHost {
   private static bgAliveAt: number = 0;
   private static readonly BG_ALIVE_FRESH_MS: number = 90000;
   private static loadedUrl: string = '';
+  /** r613：提前放行（loadPageEarly）已确认文档上下文就绪的目标页——
+   * onPageEnd 前 loadedUrl 尚为空，靠它让同页的下一次提前载入走复用
+   * 短路（如主清单→变体清单连走两轮宿主链），不重复重载。blank/
+   * onPageEnd/控制器卸载时清。普通 loadPage 不认它（旁听要整页）。 */
+  private static earlyLoadedUrl: string = '';
   private static waiter: HostLoadWaiter | null = null;
   private static navTextWaiter: HostNavTextWaiter | null = null;
   /** r519：宿主导航串行锁——loadPage（旁听载入来源页）与 fetchTextViaNav
@@ -107,6 +112,7 @@ export class SniffHost {
       SniffHost.attached = SniffHost.controller !== null;
       // 同 setController 换人清理：被卸实例的页面状态对顶上者全是假的
       SniffHost.loadedUrl = '';
+      SniffHost.earlyLoadedUrl = '';
       SniffHost.failWaiter();
       SniffHost.failNavTextWaiter();
       if (SniffHost.controller) {
@@ -213,7 +219,23 @@ export class SniffHost {
    */
   static async loadPage(pageUrl: string): Promise<boolean> {
     return await SniffHost.runNavExclusive<boolean>(async (): Promise<boolean> => {
-      return await SniffHost.loadPageLocked(pageUrl, false);
+      return await SniffHost.loadPageLocked(pageUrl, false, false);
+    });
+  }
+
+  /**
+   * r613：提前版载入——只等文档上下文就绪（location 已切到目标页且
+   * readyState 非 loading，即 DOM 解析完、deferred 脚本已跑），不等整页
+   * 子资源（广告/图片/播放器）加载完的 onPageEnd。清单宿主链与挂起
+   * 补片的宿主 CDP/fetch 两级只需来源页上下文（origin/Referer/Cookie），
+   * 12:02 真机段载入等了约 2 秒才注入 fetch，其中大半是子资源等待。
+   * 旁听会话仍走 loadPage 整页等待（要播放器真跑起来），不走这里。
+   * URL 精确匹配（去片段）才提前放行：站点重定向到别的路径时轮询
+   * 永不命中、自动退回 onPageEnd 等待，不误放行旧页上下文。
+   */
+  static async loadPageEarly(pageUrl: string): Promise<boolean> {
+    return await SniffHost.runNavExclusive<boolean>(async (): Promise<boolean> => {
+      return await SniffHost.loadPageLocked(pageUrl, false, true);
     });
   }
 
@@ -234,11 +256,12 @@ export class SniffHost {
    */
   static async reloadPage(pageUrl: string): Promise<boolean> {
     return await SniffHost.runNavExclusive<boolean>(async (): Promise<boolean> => {
-      return await SniffHost.loadPageLocked(pageUrl, true);
+      return await SniffHost.loadPageLocked(pageUrl, true, false);
     });
   }
 
-  private static async loadPageLocked(pageUrl: string, force: boolean): Promise<boolean> {
+  private static async loadPageLocked(pageUrl: string, force: boolean,
+    early: boolean): Promise<boolean> {
     const c: webview.WebviewController | null = SniffHost.controller;
     if (!c) {
       return false;
@@ -248,6 +271,11 @@ export class SniffHost {
       logInfo('旁听：宿主已在目标页，复用当前页');
       return true;
     }
+    if (early && !force && SniffHost.earlyLoadedUrl === target) {
+      logInfo('旁听：宿主文档上下文已就绪（提前放行页），复用当前页');
+      return true;
+    }
+    const loadStart: number = Date.now();
     SniffHost.failWaiter();
     const p: Promise<boolean> = new Promise<boolean>((resolve: (ok: boolean) => void) => {
       const timer: number = setTimeout(() => {
@@ -268,7 +296,69 @@ export class SniffHost {
       logWarn(`旁听：宿主 loadUrl 失败: ${(e as Error).message}`);
       return false;
     }
-    return await p;
+    if (!early) {
+      return await p;
+    }
+    // r613：与 onPageEnd 等待者竞速——文档上下文先就绪就提前放行并
+    // 注销等待者（页面继续在后台加载，onPageEnd 到时只更新 loadedUrl）；
+    // 轮询不命中（重定向/慢文档）则由等待者按原口径兑现/超时。
+    let settled: boolean = false;
+    const earlyP: Promise<boolean> = SniffHost.pollContextReady(c, target,
+      () => settled).then((ok: boolean) => {
+      if (ok && !settled) {
+        settled = true;
+        const w: HostLoadWaiter | null = SniffHost.waiter;
+        if (w && w.url === target) {
+          SniffHost.waiter = null;
+          clearTimeout(w.timer);
+        }
+        SniffHost.earlyLoadedUrl = target;
+        logInfo(`旁听：宿主文档上下文就绪，提前放行（载入后 ${Date.now() - loadStart}ms，不等整页子资源）`);
+        return true;
+      }
+      return false;
+    });
+    const pageP: Promise<boolean> = p.then((ok: boolean) => {
+      settled = true;
+      return ok;
+    });
+    return await Promise.race([earlyP, pageP]);
+  }
+
+  /** r613：轮询宿主文档上下文是否已切到目标页且 DOM 解析完。 */
+  private static async pollContextReady(c: webview.WebviewController,
+    target: string, isSettled: () => boolean): Promise<boolean> {
+    const want: string = SniffHost.stripFrag(target);
+    const deadline: number = Date.now() + 25000;
+    while (!isSettled() && Date.now() < deadline) {
+      await new Promise<void>((res: () => void) => {
+        setTimeout(res, 150);
+      });
+      if (isSettled()) {
+        return false;
+      }
+      let out: string = '';
+      try {
+        out = await Promise.race([
+          c.runJavaScript('(location.href + \'|\' + document.readyState)'),
+          new Promise<string>((res: (v: string) => void) => {
+            setTimeout(() => res(''), 400);
+          })
+        ]);
+      } catch (e) {
+        continue;
+      }
+      const bar: number = out.lastIndexOf('|');
+      if (bar <= 0) {
+        continue;
+      }
+      const href: string = out.substring(0, bar).replace(/^"|"$/g, '');
+      const state: string = out.substring(bar + 1).replace(/"$/, '');
+      if (SniffHost.stripFrag(href) === want && state !== 'loading') {
+        return true;
+      }
+    }
+    return false;
   }
 
   /**
@@ -411,8 +501,10 @@ export class SniffHost {
     SniffHost.failWaiter();
     SniffHost.failNavTextWaiter();
     const c: webview.WebviewController | null = SniffHost.controller;
-    const hadPage: boolean = SniffHost.loadedUrl.length > 0;
+    const hadPage: boolean = SniffHost.loadedUrl.length > 0 ||
+      SniffHost.earlyLoadedUrl.length > 0;
     SniffHost.loadedUrl = '';
+    SniffHost.earlyLoadedUrl = '';
     if (c && hadPage) {
       try {
         c.loadUrl('about:blank' + SniffHost.URL_MARK);
@@ -452,6 +544,7 @@ export class SniffHost {
     if (url.length > 0) {
       SniffHost.loadedUrl = url;
     }
+    SniffHost.earlyLoadedUrl = '';
     // r519：导航取正文的等待者优先（它在等这一页的正文）；没有它时才是
     // loadPage 的加载等待者。两者由导航锁串行，同一时刻只会有一个在等。
     if (SniffHost.navTextWaiter) {
