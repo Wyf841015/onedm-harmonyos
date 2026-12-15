@@ -243,6 +243,10 @@ export class TwWebData {
   perfVideos: string[] = [];
   /** 页面 <script> 文本里扫到的 video.twimg.com 视频地址（推文数据内嵌在页面的 JSON 里，变体 MP4 主要靠它） */
   stateVideoUrls: string[] = [];
+  /** r642：内联状态里 video_info/animated_gif 等视频结构提示数（>0 说明推文带视频，单图多半是封面/占位） */
+  videoHint: number = 0;
+  /** r642：内联状态里扫到的 pbs 媒体图数（隐藏多图深探，地址已并入 images） */
+  stateImageCount: number = 0;
   /** 敏感内容拦截层在场、且有可点的「显示 / 查看」钮（ArkTS 侧据此发一次点击脚本） */
   revealGate: boolean = false;
   /** r507：探到的敏感确认钮文案（探不到为空）——reveal 探针每轮落日志定性用 */
@@ -309,6 +313,12 @@ export class DouyinWebData {
   music: string = '';
   /** r623：路由 detail.video 的非音频播放地址（slides/note 与图集并存时归 video 候选） */
   routerVideo: string = '';
+  /** r641：实况特征提示——detail/images 带 live_photo 等实况字段（地址可能还没抠到） */
+  liveHint: boolean = false;
+  /** r641：页面首个非音频 <video> 时长秒（实况动图通常 ≤8s，BGM 明显更长），读不到 -1 */
+  videoDurSec: number = -1;
+  /** r641：路由 detail.video 时长毫秒，读不到 -1 */
+  routerVideoDurMs: number = -1;
 }
 
 /** r498：隐藏 Web 轮询脚本读回的一张图（地址 + natural 尺寸，没真加载时尺寸为 0） */
@@ -835,6 +845,11 @@ export class ShareParser {
     d.awemeType = typeof at === 'number' ? at as number : -1;
     d.music = strOf(obj['dmusic']);
     d.routerVideo = strOf(obj['rvideo']);
+    d.liveHint = numOf(obj['liveHint']) > 0;
+    const vd: Object | undefined = obj['vdur'];
+    d.videoDurSec = typeof vd === 'number' ? vd as number : -1;
+    const rvd: Object | undefined = obj['rvdur'];
+    d.routerVideoDurMs = typeof rvd === 'number' ? rvd as number : -1;
     return d;
   }
 
@@ -3377,6 +3392,19 @@ export class ShareParser {
         }
       }
     }
+    const simgs: Object[] | null = arrOf(obj['simgs']);
+    if (simgs) {
+      for (const n of simgs) {
+        const u: string = strOf(n);
+        if (u.length > 0 && !d.images.some((im: TwWebImage): boolean => im.url.split('?')[0] === u.split('?')[0])) {
+          const item: TwWebImage = new TwWebImage();
+          item.url = u;
+          d.images.push(item);
+          d.stateImageCount++;
+        }
+      }
+    }
+    d.videoHint = numOf(obj['vhint']);
     d.revealGate = numOf(obj['reveal']) > 0;
     d.revealBtn = strOf(obj['btn']);
     d.gate = strOf(obj['gate']);
@@ -3687,9 +3715,12 @@ export class ShareParser {
     }
     // r625：gate 在场时 desc 可能是敏感警告文案本身（r506 假成功标题），不拿它当标题/文件名
     const tLow: string = t.toLowerCase();
-    const warnLike: boolean = data.gate.length > 0 &&
-      (tLow.indexOf('sensitive content') >= 0 || tLow.indexOf('may contain sensitive') >= 0 ||
-        t.indexOf('敏感内容') >= 0);
+    const warnLike: boolean =
+      tLow.indexOf('sensitive content') >= 0 || tLow.indexOf('may contain sensitive') >= 0 ||
+      tLow.indexOf('age-restricted') >= 0 || tLow.indexOf('adult content') >= 0 ||
+      tLow.indexOf('log in to view') >= 0 || tLow.indexOf('sign in to view') >= 0 ||
+      t.indexOf('敏感内容') >= 0 || t.indexOf('年龄限制') >= 0 || t.indexOf('成人内容') >= 0 ||
+      t.indexOf('登录后查看') >= 0 || t.indexOf('需要登录') >= 0;
     if (t.length > 0 && !warnLike) {
       return t;
     }
@@ -3708,7 +3739,11 @@ export class ShareParser {
     if (raw.length > 100) {
       raw = raw.substring(0, 100);
     }
-    return raw.length > 0 ? raw : '推特推文';
+    const rawLow: string = raw.toLowerCase();
+    const rawWarn: boolean = rawLow.indexOf('sensitive content') >= 0 ||
+      rawLow.indexOf('age-restricted') >= 0 || rawLow.indexOf('adult content') >= 0 ||
+      raw.indexOf('敏感内容') >= 0 || raw.indexOf('年龄限制') >= 0 || raw.indexOf('成人内容') >= 0;
+    return raw.length > 0 && !rawWarn ? raw : '推特推文';
   }
 
   // ---------------- 共享工具 ----------------

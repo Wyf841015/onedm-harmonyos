@@ -106,9 +106,26 @@ export async function download(url: string, outPath: string,
   headers: Record<string, string>, range?: string,
   onProgress?: Aria2ProgressCallback, cancelKey?: string,
   onSessionWait?: Aria2SessionWaitCallback, perTaskLimitKBps?: number,
-  parallelSmallStream?: boolean, fastTimeout?: boolean): Promise<void> {
+  parallelSmallStream?: boolean, fastTimeout?: boolean,
+  resumePartial?: boolean): Promise<void> {
   await downloadOrThrow(url, outPath, headers, range, onProgress, cancelKey, onSessionWait,
-    perTaskLimitKBps, parallelSmallStream, fastTimeout);
+    perTaskLimitKBps, parallelSmallStream, fastTimeout, resumePartial);
+}
+
+/** r639：直链断点续传选项。native 会话默认 allow-overwrite=true：暂停时
+ * removeDownload(force) 强摘后 .aria2 控制文件常缺失，恢复时 aria2 见
+ * 已有文件无控制文件即按 allow-overwrite 从头覆写（88MB→0 重下真因）。
+ * resumePartial 时强制 continue=true + allow-overwrite=false（无控制文件
+ * 也按已有字节 Range 续），并 auto-save-interval=5 周期落控制文件，
+ * 暂停强摘前大概率已有 direct.tmp.aria2。仅直链传 true，HLS 分片不传。 */
+function optionsWithResumePartial(base: string): string {
+  const lines: string[] = base.split('\n').filter((l: string): boolean =>
+    !l.startsWith('continue=') && !l.startsWith('allow-overwrite=') &&
+    !l.startsWith('auto-save-interval='));
+  lines.push('continue=true');
+  lines.push('allow-overwrite=false');
+  lines.push('auto-save-interval=5');
+  return lines.join('\n');
 }
 
 /** r603：主动把某次下载留下的 aria2.log 尾部记进运行日志（超时/取消等
@@ -301,7 +318,8 @@ async function downloadOrThrow(url: string, outPath: string,
   headers: Record<string, string>, range?: string,
   onProgress?: Aria2ProgressCallback, cancelKey?: string,
   onSessionWait?: Aria2SessionWaitCallback, perTaskLimitKBps?: number,
-  parallelSmallStream?: boolean, fastTimeout?: boolean): Promise<void> {
+  parallelSmallStream?: boolean, fastTimeout?: boolean,
+  resumePartial?: boolean): Promise<void> {
   // r473：占用记账——本调用在途期间计数在册（fetchArrayBuffer/fetchBytes
   // 也经此路，一并计入占用，但它们不带等待回调、不报等待）。
   const track: Aria2SessionTrack = aria2SessionEnter(onSessionWait);
@@ -340,6 +358,9 @@ async function downloadOrThrow(url: string, outPath: string,
       ? optionsWithPerTaskLimit(baseOptions, perTaskLimitKBps) : baseOptions;
     if (fastTimeout) {
       options = optionsWithFastTimeout(options);
+    }
+    if (resumePartial) {
+      options = optionsWithResumePartial(options);
     }
     if (forceIPv4) {
       logInfo('Aria2 对该任务强制 IPv4（googlevideo 出口 IPv6 被封，r599）');

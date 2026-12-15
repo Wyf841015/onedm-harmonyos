@@ -302,6 +302,16 @@ export class DownloadEngine {
         TempDirs.cleanupTaskTemp(task, '启动清扫');
       }
     }
+    // r640：僵尸临时目录清扫（强杀/删除遗留的无主 download-temp 子目录）。
+    // 延后后台跑不阻塞启动；执行时刻现取任务表+在跑集合，期间新建/
+    // 已拉起下载的任务目录绝不误伤。
+    setTimeout(() => {
+      const known: Set<string> = new Set<string>(this.tasks.keys());
+      for (const id of this.running) {
+        known.add(id);
+      }
+      TempDirs.sweepOrphanTempDirs(known);
+    }, 3000);
     logInfo(`DownloadEngine 初始化完成，载入 ${tasks.length} 个任务`);
     // r491：定时开始——启动先补跑一轮已到期的（应用没运行时错过的），再挂
     // 30 秒轮询；检查方法内部先清标记再启动，每个任务只会被补跑一次
@@ -1612,8 +1622,34 @@ export class DownloadEngine {
     } catch (e) {
       // 迁不进来就让 aria2 在临时路径新下，不阻塞
     }
-    let aria2Ok: boolean = false;
-    for (const cand of candidates) {
+    // r639：恢复基线——已有半成品字节数（文件大小，分片乱序写时为最高
+    // 偏移近似）。进度回调不得低于基线回退（aria2 续传确认前可能先报 0，
+    // 曾触发「进度单位 94289920→0 重下重置」）；半成品已达总大小直接走
+    // 成功收尾（allow-overwrite=false 下 aria2 会报文件已存在）；超过总
+    // 大小说明内容已变，删掉重下。
+    let resumeBaseline: number = 0;
+    try {
+      if (fs.accessSync(ariaTmp)) {
+        resumeBaseline = fs.statSync(ariaTmp).size;
+      }
+    } catch (e) {
+      resumeBaseline = 0;
+    }
+    if (resumeBaseline > 0) {
+      const hasControl: boolean = fs.accessSync(`${ariaTmp}.aria2`);
+      logInfo(`Aria2 直链续传: 已有半成品 ${resumeBaseline} B，控制文件${hasControl ? '在' : '缺失（按已有字节 Range 续）'}: ${task.fileName}`);
+      if (task.totalSize > 0 && resumeBaseline > task.totalSize) {
+        logWarn(`Aria2 半成品大于总大小（${resumeBaseline}>${task.totalSize}），内容已变，删掉重下: ${task.fileName}`);
+        try { fs.unlinkSync(ariaTmp); } catch (e) { /* 忽略 */ }
+        try { fs.unlinkSync(`${ariaTmp}.aria2`); } catch (e) { /* 忽略 */ }
+        resumeBaseline = 0;
+      }
+    }
+    let aria2Ok: boolean = task.totalSize > 0 && resumeBaseline === task.totalSize;
+    if (aria2Ok) {
+      logInfo(`Aria2 半成品已达总大小，跳过下载直接收尾: ${task.fileName}`);
+    }
+    for (const cand of aria2Ok ? [] : candidates) {
       // r340：日志脱敏——FTP 地址里嵌着密码，先过 maskUrlPassword 再截断打印
       logInfo(`Aria2 下载开始: ${maskUrlPassword(cand).substring(0, 100)} -> ${ariaTmp}`);
       try {
@@ -1622,7 +1658,8 @@ export class DownloadEngine {
         // 500ms 节流发给列表；下载完成仍以收尾的 stat 大小为准。
         await bridge.download(cand, ariaTmp, headers, undefined,
           (completed: number, total: number): void => {
-            task.downloadedSize = completed;
+            // r639：续传确认前 aria2 可能先报 0/低值，不回退已落盘进度
+            task.downloadedSize = Math.max(completed, resumeBaseline);
             if (total > 0 && task.totalSize <= 0) {
               task.totalSize = total;
             }
@@ -1634,7 +1671,7 @@ export class DownloadEngine {
           },
           // r491 单任务限速 + Phase 4 优先级配额（见 effectiveAria2LimitKBps）：
           // 在途会话改不了速，配额在每次 aria2 启动时按当时活跃集计算下发。
-          this.effectiveAria2LimitKBps(task));
+          this.effectiveAria2LimitKBps(task), undefined, undefined, true);
         aria2Ok = true;
         break;
       } catch (e) {
@@ -1643,19 +1680,46 @@ export class DownloadEngine {
         // 由 startTask 的尾巴按暂停/取消的既有对账收尾（暂停走 onTaskPaused、
         // 取消保持 CANCELED、删除不复活）。
         if (bridge.isAria2Cancelled(e as Error)) {
-          logInfo(`Aria2 直链下载已被取消，交引擎尾巴对账: ${task.fileName}`);
+          // r639：暂停强摘后核对半成品与控制文件在否（native 无 pause/
+          // saveSession API，等价落盘靠 auto-save-interval=5 周期保存 +
+          // 恢复时 allow-overwrite=false 按字节续，见 Aria2Bridge）。
+          let keptBytes: number = 0;
+          try {
+            if (fs.accessSync(ariaTmp)) {
+              keptBytes = fs.statSync(ariaTmp).size;
+            }
+          } catch (err) {
+            keptBytes = 0;
+          }
+          logInfo(`Aria2 直链下载已被取消，交引擎尾巴对账: ${task.fileName}，半成品保留 ${keptBytes} B，控制文件${fs.accessSync(`${ariaTmp}.aria2`) ? '在' : '缺失（恢复按字节续）'}`);
           return true;
         }
         logWarn(`Aria2 下载失败: ${(e as Error).message}`);
+        // r639：候选失败绝不删已有半成品——flbk 候选在恢复轮失败曾把
+        // 88MB 半成品连控制文件一起删掉，下一候选从 0 重下。保留半成品
+        // 给下一候选/下一轮 continue 续；只有空文件才清。
+        let partialBytes: number = 0;
         try {
-          fs.unlinkSync(ariaTmp);
+          if (fs.accessSync(ariaTmp)) {
+            partialBytes = fs.statSync(ariaTmp).size;
+          }
         } catch (err) {
-          // 残留文件删不掉也不阻塞（单次下载会 TRUNC 覆盖）
+          partialBytes = 0;
         }
-        try {
-          fs.unlinkSync(`${ariaTmp}.aria2`);
-        } catch (err) {
-          // 伴随控制文件没有就算了
+        if (partialBytes > 0) {
+          resumeBaseline = Math.max(resumeBaseline, partialBytes);
+          logInfo(`Aria2 候选失败保留半成品 ${partialBytes} B 供续传: ${task.fileName}`);
+        } else {
+          try {
+            fs.unlinkSync(ariaTmp);
+          } catch (err) {
+            // 残留文件删不掉也不阻塞
+          }
+          try {
+            fs.unlinkSync(`${ariaTmp}.aria2`);
+          } catch (err) {
+            // 伴随控制文件没有就算了
+          }
         }
       }
     }
@@ -1664,6 +1728,12 @@ export class DownloadEngine {
     // 兜底的 ArkTS 分段/单次是真并行，不能带着「等待中」继续跑。
     this.setSessionWaiting(task, false);
     if (!aria2Ok) {
+      if (resumeBaseline > 0) {
+        // r639：已有半成品时不落回分段/单次流程（那条路不认 direct.tmp，
+        // 会从 0 覆盖重下）；抛错走自动重试，下一轮 Aria2 continue 续。
+        // 半成品可能有分片空洞，也不能转交单次 Range 追加。
+        throw new Error(`Aria2 直链失败但保留半成品 ${resumeBaseline} B 待续传重试`);
+      }
       logWarn(`Aria2 下载失败，落回原有流程`);
       return false;
     }
@@ -2270,6 +2340,12 @@ export class DownloadEngine {
   async deleteTask(taskId: string): Promise<void> {
     const task: DownloadTaskInfo | undefined = this.tasks.get(taskId);
     if (!task) {
+      // r640：内存无此任务（已删/仅 DB 残留）也不能只返回——删 DB 记录
+      // 并按 id 物理清临时子目录，防几百 MB 半成品成僵尸占沙箱。
+      if (this.store) {
+        await this.store.deleteTask(taskId);
+      }
+      TempDirs.cleanupTaskTempById(taskId, '删除任务（无内存对象）');
       return;
     }
     // r392：删除作废“收尾后继续”意图，已删任务绝不能被 finally 重新拉起
@@ -2283,6 +2359,11 @@ export class DownloadEngine {
     if (wasRunning) {
       this.cancelFlags.add(taskId);
       this.pauseFlags.add(taskId);
+      task.isCanceled = true; // r640：同 cancelTask 口径，流式回调下一块即停
+      task.isPaused = true;
+      // r640：单次流式在途请求一并秒断（此前删除只掐 HLS/DASH/Aria2，
+      // singleShot 直链还会对着已删临时目录继续写）
+      this.killActiveStreamRequest(taskId, '删除');
       HlsDownloader.getInstance().cancel(taskId);
     DashDownloader.cancel(taskId);
       // r465：直链任务同步掐断在途的 Aria2 下载，别让它对着已删文件白下

@@ -164,6 +164,78 @@ export class TempDirs {
   }
 
   /**
+   * r640：按 taskId 清临时（任务对象已不在内存/DB 只剩孤儿目录时用）：
+   * 四种类型子目录整棵删 + 历史 cacheDir/single_<taskId>.tmp(+.aria2)。
+   */
+  static cleanupTaskTempById(taskId: string, reason: string): number {
+    let removed: number = 0;
+    if (taskId.length === 0) {
+      return 0;
+    }
+    if (TempDirs.rootDir.length > 0) {
+      for (const kind of ['video', 'image', 'audio', 'file']) {
+        removed += TempDirs.removeTree(`${TempDirs.rootDir}/${kind}/${taskId}`, '');
+      }
+    }
+    if (TempDirs.cacheDir.length > 0) {
+      for (const suffix of ['.tmp', '.tmp.aria2']) {
+        try {
+          fs.unlinkSync(`${TempDirs.cacheDir}/single_${taskId}${suffix}`);
+          removed++;
+        } catch (e) {
+          // 不存在是常态
+        }
+      }
+    }
+    if (removed > 0) {
+      logInfo(`临时文件清理（${reason}）: taskId=${taskId} 清掉 ${removed} 个`);
+    }
+    return removed;
+  }
+
+  /**
+   * r640：冷启动僵尸目录清扫——扫 download-temp/<kind>/ 下全部子目录，
+   * 名字不在已知任务 id 集合里的视为强杀/删除遗留，整棵递归删除。
+   * knownIds 由引擎在执行时刻现取（任务表+在跑集合），新任务不会误伤；
+   * 逐项 try/catch，单目录失败不阻断其余。返回清掉的文件数。
+   */
+  static sweepOrphanTempDirs(knownIds: Set<string>): number {
+    let removed: number = 0;
+    let orphanDirs: number = 0;
+    if (TempDirs.rootDir.length === 0) {
+      return 0;
+    }
+    for (const kind of ['video', 'image', 'audio', 'file']) {
+      const kindDir: string = `${TempDirs.rootDir}/${kind}`;
+      let names: string[] = [];
+      try {
+        names = fs.listFileSync(kindDir);
+      } catch (e) {
+        continue; // 类型目录不存在是常态
+      }
+      for (const name of names) {
+        if (name.length === 0 || name === '.' || name === '..' || knownIds.has(name)) {
+          continue;
+        }
+        const path: string = `${kindDir}/${name}`;
+        try {
+          if (!fs.statSync(path).isDirectory()) {
+            continue; // 只清子目录，散文件不动（非本机制产物）
+          }
+        } catch (e) {
+          continue;
+        }
+        orphanDirs++;
+        removed += TempDirs.removeTree(path, '');
+      }
+    }
+    if (orphanDirs > 0) {
+      logInfo(`僵尸临时目录清扫：删 ${orphanDirs} 个无主目录，清掉 ${removed} 个文件`);
+    }
+    return removed;
+  }
+
+  /**
    * 临时产物落位到成品路径：先 rename（同卷零拷贝），跨卷/公共目录
    * FUSE 拒绝时回落 copy+删源。失败抛错由调用方按原口径处理。
    */

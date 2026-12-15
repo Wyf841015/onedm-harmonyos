@@ -233,7 +233,7 @@ const XHS_WEB_FAIL_MESSAGE: string = '小红书解析失败：页面未给出可
  */
 const TW_WEB_FAIL_MESSAGE: string = '推特解析失败：该推文在网页端也取不到（可能已删除、账号受保护或需要登录后查看）';
 /** r507：12 秒上限时敏感拦截层还盖着的专用失败文案（gate 在场不交付占位图，按拦截层定性收尾） */
-const TW_WEB_GATE_SENSITIVE_MESSAGE: string = '推特解析失败：该推文被敏感内容拦截层挡住，网页端未能展开';
+const TW_WEB_GATE_SENSITIVE_MESSAGE: string = '推特解析失败：该推文为敏感/年龄限制内容，未能提取到有效媒体——请先在浏览页签登录 X 再重试（已登录请确认账号已开启敏感内容显示）';
 /** r507：12 秒上限时登录墙还挡着的专用失败文案 */
 const TW_WEB_GATE_LOGIN_MESSAGE: string = '推特解析失败：该推文需要登录 X 后查看，网页端被登录墙挡住';
 /**
@@ -521,7 +521,7 @@ const DOUYIN_DESKTOP_UA: string =
  * 非空且至少一个赢家命中才启用过滤——最坏情况与 r327 行为完全一致，
  * 不会把正片误删。集合大小与丢弃数收尾落一行 scriptids 日志。
  */
-const DOUYIN_POLL_SCRIPT: string = `(function(){var v='';var hv=0;var dmusic='';` +
+const DOUYIN_POLL_SCRIPT: string = `(function(){var v='';var hv=0;var dmusic='';var vdur=-1;` +
   `var isAud=function(u){if(!u){return false;}var low=u.split('?')[0].toLowerCase();` +
   `return u.toLowerCase().indexOf('ies-music')>=0||/\\.(mp3|m4a|aac|ogg|opus|flac|wav)$/.test(low)||` +
   `u.toLowerCase().indexOf('video_id=http')>=0&&u.toLowerCase().indexOf('ies-music')>=0;};` +
@@ -531,7 +531,8 @@ const DOUYIN_POLL_SCRIPT: string = `(function(){var v='';var hv=0;var dmusic='';
   `try{s=ss[j].src||ss[j].getAttribute('src')||'';}catch(e){}if(s)break;}}` +
   `if(s&&isAud(s)){if(!dmusic){dmusic=s.indexOf('video_id=http')>=0?` +
   `decodeURIComponent(s.substring(s.indexOf('video_id=')+9).split('&')[0]):s;}continue;}` +
-  `hv=1;if(s){v=s;break;}}` +
+  `hv=1;try{if(isFinite(vs[i].duration)&&vs[i].duration>0){vdur=vs[i].duration;}}catch(e){}` +
+  `if(s){v=s;break;}}` +
   `var title='';var og=document.querySelector('meta[property="og:title"]');` +
   `if(og){title=og.getAttribute('content')||'';}if(!title){title=document.title||'';}` +
   `var desc='';var dm=document.querySelector('meta[name="description"]');` +
@@ -626,7 +627,7 @@ const DOUYIN_POLL_SCRIPT: string = `(function(){var v='';var hv=0;var dmusic='';
   `var htmlLen=-1;try{htmlLen=document.documentElement.outerHTML.length;}catch(e){}` +
   `var bodyHint='';try{if(document.body&&document.body.innerText){bodyHint=document.body.innerText.substring(0,60);}}catch(e){}` +
   `var text='';try{if(document.body&&document.body.innerText){text=document.body.innerText.substring(0,200);}}catch(e){}` +
-  `var rimgs=[];var rlive=[];var rvideo='';var rmusic='';var rmusicTitle='';var atype=-1;` +
+  `var rimgs=[];var rlive=[];var rvideo='';var rmusic='';var rmusicTitle='';var atype=-1;var liveHint=0;var rvdur=-1;` +
   `try{var roots=[];try{if(window._ROUTER_DATA){roots.push(window._ROUTER_DATA);}}catch(e){}` +
   `try{var rd=document.getElementById('RENDER_DATA');if(rd&&rd.textContent){roots.push(JSON.parse(decodeURIComponent(rd.textContent)));}}catch(e){}` +
   `var pickUrl=function(list){var best='';var bestW=-1;if(!list||!list.length){return '';}` +
@@ -636,10 +637,24 @@ const DOUYIN_POLL_SCRIPT: string = `(function(){var v='';var hv=0;var dmusic='';
   `if(low.indexOf('dy-water')>=0||low.indexOf('tplv-dy-water')>=0){w=w-100000;}` +
   `if(w>bestW){bestW=w;best=u;}}return best;};` +
   `var playOf=function(rec){if(!rec||typeof rec!=='object'){return '';}` +
-  `var pa=rec.play_addr;if(pa&&pa.url_list){var clean=[];` +
+  `var pas=[rec.play_addr,rec.play_addr_h264,rec.play_addr_bytevc1,rec.download_addr,rec];` +
+  `for(var pai=0;pai<pas.length;pai++){var pa=pas[pai];` +
+  `if(pa&&Array.isArray(pa.url_list)){var clean=[];` +
   `for(var pi2=0;pi2<pa.url_list.length;pi2++){var pu=pa.url_list[pi2];` +
-  `if(typeof pu==='string'&&!isAud(pu)){clean.push(pu);}}` +
-  `var u=pickUrl(clean);if(u){return u;}}return '';};` +
+  `if(typeof pu==='string'&&pu.indexOf('http')===0&&!isAud(pu)){clean.push(pu);}}` +
+  `var u=pickUrl(clean);if(u){return u;}}` +
+  `if(pa&&typeof pa.uri==='string'&&pa.uri.indexOf('http')===0&&!isAud(pa.uri)){return pa.uri;}}` +
+  `return '';};` +
+  `var liveOf=function(imo){var boxes=[imo.video,imo.live_photo,imo.live_video,imo.motion_video,imo.dynamic_video,imo.live_photo_info,imo.livePhoto,imo.motion,imo.dynamic,imo.live];` +
+  `for(var bi2=0;bi2<boxes.length;bi2++){var bx=boxes[bi2];` +
+  `if(typeof bx==='string'&&bx.indexOf('http')===0&&!isAud(bx)){return bx;}` +
+  `if(!bx||typeof bx!=='object'){continue;}var lu=playOf(bx);if(lu){return lu;}` +
+  `if(Array.isArray(bx.bit_rate)){for(var bj=0;bj<bx.bit_rate.length;bj++){lu=playOf(bx.bit_rate[bj]);if(lu){return lu;}}}` +
+  `if(bx.video&&typeof bx.video==='object'){lu=playOf(bx.video);if(lu){return lu;}` +
+  `if(Array.isArray(bx.video.bit_rate)){for(var bk=0;bk<bx.video.bit_rate.length;bk++){lu=playOf(bx.video.bit_rate[bk]);if(lu){return lu;}}}}}` +
+  `var direct=[imo.live_url,imo.video_url,imo.motion_url,imo.live_photo_url,imo.live_video_url,imo.dynamic_url];` +
+  `for(var di=0;di<direct.length;di++){if(typeof direct[di]==='string'&&direct[di].indexOf('http')===0&&!isAud(direct[di])){return direct[di];}}` +
+  `return '';};` +
   `var detail=null;var detailScore=-1;var seen=[];var queue=[];` +
   `for(var ri=0;ri<roots.length;ri++){queue.push({o:roots[ri],d:0});}` +
   `var budget=6000;` +
@@ -655,21 +670,24 @@ const DOUYIN_POLL_SCRIPT: string = `(function(){var v='';var hv=0;var dmusic='';
   `for(var k in o){try{var child=o[k];if(child&&typeof child==='object'){queue.push({o:child,d:node.d+1});}}catch(e){}}}` +
   `if(detail){if(typeof detail.aweme_type==='number'){atype=detail.aweme_type;}` +
   `if(!title&&detail.desc){title=''+detail.desc;}if(!desc&&detail.desc){desc=''+detail.desc;}` +
+  `if(detail.live_photo||detail.is_live_photo||detail.live_photo_type||detail.is_live||detail.live_video_type){liveHint=1;}` +
   `if(Array.isArray(detail.images)){for(var ii=0;ii<detail.images.length;ii++){var imo=detail.images[ii];` +
-  `if(!imo||typeof imo!=='object'){continue;}var iu=pickUrl(imo.url_list);if(!iu){continue;}` +
-  `rimgs.push(iu);var lv='';if(imo.video){lv=playOf(imo.video);` +
-  `if(!lv&&Array.isArray(imo.video.bit_rate)&&imo.video.bit_rate.length>0){lv=playOf(imo.video.bit_rate[0]);}}` +
-  `rlive.push(lv);}}` +
+  `if(!imo||typeof imo!=='object'){continue;}var iu=pickUrl(imo.url_list);` +
+  `if(!iu&&typeof imo.url==='string'&&imo.url.indexOf('http')===0){iu=imo.url;}` +
+  `if(!iu){iu=pickUrl(imo.display_url_list)||pickUrl(imo.download_url_list);}` +
+  `if(imo.live_photo||imo.is_live_photo||imo.live_video||imo.motion_video||imo.live_photo_type||imo.is_live){liveHint=1;}` +
+  `var lv=liveOf(imo);if(lv){liveHint=1;}if(!iu&&!lv){continue;}rimgs.push(iu);rlive.push(lv);}}` +
   `if(detail.music&&typeof detail.music==='object'){rmusicTitle=''+(detail.music.title||'');` +
   `if(detail.music.play_url){rmusic=pickUrl(detail.music.play_url.url_list);` +
   `if(!rmusic&&typeof detail.music.play_url.uri==='string'&&detail.music.play_url.uri.indexOf('http')===0){rmusic=detail.music.play_url.uri;}}}` +
-  `if(detail.video){var bestBr=null;var bestScore=-1;` +
+  `if(detail.video){if(typeof detail.video.duration==='number'){rvdur=detail.video.duration;}` +
+  `var bestBr=null;var bestScore=-1;` +
   `if(Array.isArray(detail.video.bit_rate)){for(var bi=0;bi<detail.video.bit_rate.length;bi++){var br=detail.video.bit_rate[bi];` +
   `if(!br||typeof br!=='object'){continue;}var sc=(br.bit_rate||0)+((br.play_addr&&br.play_addr.width||0)*(br.play_addr&&br.play_addr.height||0))/1000;` +
   `if(sc>bestScore&&playOf(br)){bestScore=sc;bestBr=br;}}}` +
   `var candV=bestBr?playOf(bestBr):playOf(detail.video);if(candV){candV=candV.replace('playwm','play');` +
   `if(!v&&atype!==68&&!(Array.isArray(detail.images)&&detail.images.length>0)){v=candV;hv=1;}else{rvideo=candV;}}}}}catch(e){}` +
-  `return JSON.stringify({v:v,hv:hv,title:title,desc:desc,imgs:imgs,imgsAll:imgsAll,perf:perf,htmlLen:htmlLen,bodyHint:bodyHint,owSkip:owSkip,fps:fps,structDrop:structDrop,scriptDrop:scriptDrop,scriptIds:scriptIds,text:text,rimgs:rimgs,rlive:rlive,rvideo:rvideo,rmusic:rmusic,rmusicTitle:rmusicTitle,atype:atype,dmusic:dmusic});})()`;
+  `return JSON.stringify({v:v,hv:hv,title:title,desc:desc,imgs:imgs,imgsAll:imgsAll,perf:perf,htmlLen:htmlLen,bodyHint:bodyHint,owSkip:owSkip,fps:fps,structDrop:structDrop,scriptDrop:scriptDrop,scriptIds:scriptIds,text:text,rimgs:rimgs,rlive:rlive,rvideo:rvideo,rmusic:rmusic,rmusicTitle:rmusicTitle,atype:atype,dmusic:dmusic,liveHint:liveHint,vdur:vdur,rvdur:rvdur});})()`;
 
 /**
  * r317：唤醒播放器的一次性模拟点击脚本（只在视频页、内容已加载、连续两轮无 video
@@ -884,15 +902,19 @@ var perf='';var perfs=[];try{var es=performance.getEntriesByType('resource');
 for(var q=0;q<es.length;q++){var nm=es[q].name||'';var host='';try{host=new URL(nm).hostname;}catch(e){}
 if(host.indexOf('video.twimg.com')>=0&&(nm.indexOf('.mp4')>=0||nm.indexOf('.m3u8')>=0)){perfs.push(nm);if(perfs.length>=40){break;}}}}catch(e){}
 if(perfs.length>0){perf=perfs[0];}
-var svids=[];try{var stext='';var scs=document.querySelectorAll('script');
+var svids=[];var simgs=[];var vhint=0;try{var stext='';var scs=document.querySelectorAll('script');
 for(var si2=0;si2<scs.length;si2++){var st=scs[si2].textContent||'';if(st){stext+=st+'\\n';if(stext.length>=3000000){break;}}}
 if(stext.length>3000000){stext=stext.substring(0,3000000);}
 if(stext){stext=stext.split('\\\\/').join('/');
 var ure=/https:\\/\\/video\\.twimg\\.com\\/[^\s"',<>\\\\\\)\\]}]+/g;var um=null;
 while((um=ure.exec(stext))!==null){var uu=um[0];if(uu.indexOf('.mp4')>=0||uu.indexOf('.m3u8')>=0){if(svids.indexOf(uu)<0){svids.push(uu);}if(svids.length>=40){break;}}}}
+var ire=/https:\\/\\/pbs\\.twimg\\.com\\/media\\/[^\s"',<>\\\\\\)\\]}]+/g;var im2=null;
+while((im2=ire.exec(stext))!==null){if(simgs.indexOf(im2[0])<0){simgs.push(im2[0]);}if(simgs.length>=20){break;}}
+var vmarks=['video_info','animated_gif','"type":"video"','"type": "video"','ext_tw_video'];
+for(var vi=0;vi<vmarks.length;vi++){var vp=0;while(true){vp=stext.indexOf(vmarks[vi],vp);if(vp<0){break;}vhint++;vp+=vmarks[vi].length;if(vhint>=20){break;}}}
 }catch(e){}
 var gate='';var reveal=0;var revealBtn='';
-var labels=['Show','View','显示','查看','Show content','View content','显示内容','查看内容','View media','显示媒体','查看媒体'];
+var labels=['Show','View','显示','查看','Show content','View content','显示内容','查看内容','View media','显示媒体','查看媒体','View post','Show post','查看帖子','显示帖子'];
 function findRevealBtn(){
 var pass1=document.querySelectorAll('button,[role="button"],a');
 for(var i=0;i<pass1.length;i++){var t1=(pass1[i].textContent||'').trim();if(labels.indexOf(t1)>=0){return t1;}}
@@ -904,7 +926,7 @@ if(labels.indexOf(t2)>=0){return t2;}}
 return '';}
 try{var btext='';if(document.body&&document.body.innerText){btext=document.body.innerText;}
 var blow=btext.toLowerCase();
-var sens=blow.indexOf('sensitive content')>=0||btext.indexOf('敏感')>=0||blow.indexOf('may contain sensitive')>=0;
+var sens=blow.indexOf('sensitive content')>=0||btext.indexOf('敏感')>=0||blow.indexOf('may contain sensitive')>=0||blow.indexOf('age-restricted')>=0||blow.indexOf('adult content')>=0||btext.indexOf('年龄限制')>=0||btext.indexOf('成人内容')>=0;
 if(sens){gate='sensitive';revealBtn=findRevealBtn();if(revealBtn){reveal=1;}}
 if(location.href.indexOf('/login')>=0||location.href.indexOf('/i/flow/login')>=0){gate='login';}
 else if(gate===''&&!document.querySelector('article')&&blow.indexOf('log in')>=0&&blow.indexOf('sign up')>=0){gate='login';}
@@ -916,7 +938,7 @@ else if(document.querySelector('a[href="/login"],a[href="/i/flow/login"],a[href^
 }catch(e){}
 var htmlLen=-1;try{htmlLen=document.documentElement.outerHTML.length;}catch(e){}
 var text='';try{if(document.body&&document.body.innerText){text=document.body.innerText.substring(0,200);}}catch(e){}
-return JSON.stringify({v:v,hv:hv,vids:vids,title:title,desc:desc,imgs:imgs,perf:perf,perfs:perfs,svids:svids,reveal:reveal,btn:revealBtn,gate:gate,auth:auth,scoped:scoped,htmlLen:htmlLen,text:text});
+return JSON.stringify({v:v,hv:hv,vids:vids,title:title,desc:desc,imgs:imgs,perf:perf,perfs:perfs,svids:svids,simgs:simgs,vhint:vhint,reveal:reveal,btn:revealBtn,gate:gate,auth:auth,scoped:scoped,htmlLen:htmlLen,text:text});
 })()`;
 
 /**
@@ -930,7 +952,7 @@ return JSON.stringify({v:v,hv:hv,vids:vids,title:title,desc:desc,imgs:imgs,perf:
  * 先就派发到叶子本身。没点到返回 'none'，点了返回 'clicked:<文案>'。
  */
 const TW_REVEAL_SCRIPT: string = `(function(){
-var labels=['Show','View','显示','查看','Show content','View content','显示内容','查看内容','View media','显示媒体','查看媒体'];
+var labels=['Show','View','显示','查看','Show content','View content','显示内容','查看内容','View media','显示媒体','查看媒体','View post','Show post','查看帖子','显示帖子'];
 function fire(el){try{var r=el.getBoundingClientRect();var x=r.left+r.width/2;var y=r.top+r.height/2;
 var opts={bubbles:true,cancelable:true,clientX:x,clientY:y};
 try{el.dispatchEvent(new PointerEvent('pointerdown',opts));}catch(e){}
@@ -1435,20 +1457,94 @@ function spCleanObjectId(url: string): string {
   return id;
 }
 
-/** r398：从 video / bit_rate 记录里取 play_addr.url_list 第一条 http 地址，没有给空串 */
+/** r398/r641：从 video / bit_rate 记录里取播放地址（play_addr 及 h264/bytevc1/download 变体、直挂 url_list/uri） */
 function spLivePlayUrl(rec: Record<string, Object>): string {
-  const pa: Record<string, Object> | null = spRecOf(rec['play_addr']);
-  if (pa === null) {
-    return '';
+  const keys: string[] = ['play_addr', 'play_addr_h264', 'play_addr_bytevc1', 'download_addr'];
+  for (const key of keys) {
+    const pa: Record<string, Object> | null = spRecOf(rec[key]);
+    if (pa === null) {
+      continue;
+    }
+    const list: Object[] | null = spArrOf(pa['url_list']);
+    if (list !== null) {
+      for (const entry of list) {
+        if (typeof entry === 'string' && (entry as string).startsWith('http')) {
+          const clean: string = ShareParser.sanitizeDouyinPlayUrl(entry as string);
+          if (clean.length > 0) {
+            return clean;
+          }
+        }
+      }
+    }
+    const uri: Object | undefined = pa['uri'];
+    if (typeof uri === 'string' && (uri as string).startsWith('http')) {
+      const cleanUri: string = ShareParser.sanitizeDouyinPlayUrl(uri as string);
+      if (cleanUri.length > 0) {
+        return cleanUri;
+      }
+    }
   }
-  const list: Object[] | null = spArrOf(pa['url_list']);
-  if (list === null) {
-    return '';
+  const directList: Object[] | null = spArrOf(rec['url_list']);
+  if (directList !== null) {
+    for (const entry of directList) {
+      if (typeof entry === 'string' && (entry as string).startsWith('http')) {
+        const clean: string = ShareParser.sanitizeDouyinPlayUrl(entry as string);
+        if (clean.length > 0) {
+          return clean;
+        }
+      }
+    }
   }
-  for (const entry of list) {
-    if (typeof entry === 'string' && (entry as string).startsWith('http')) {
-      // r622：音频/畸形 play 地址不算视频直链，跳过找下一条
-      const clean: string = ShareParser.sanitizeDouyinPlayUrl(entry as string);
+  return '';
+}
+
+/** r641：单张 detail 图的实况动图地址——video/live_photo/live_video/motion 等容器逐个探 */
+function spLiveFromImage(img: Record<string, Object>): string {
+  const boxes: string[] = ['video', 'live_photo', 'live_video', 'motion_video', 'dynamic_video',
+    'live_photo_info', 'livePhoto', 'motion', 'dynamic', 'live'];
+  for (const key of boxes) {
+    const raw: Object | undefined = img[key];
+    if (typeof raw === 'string' && (raw as string).startsWith('http')) {
+      const clean: string = ShareParser.sanitizeDouyinPlayUrl(raw as string);
+      if (clean.length > 0) {
+        return clean;
+      }
+      continue;
+    }
+    const box: Record<string, Object> | null = spRecOf(raw);
+    if (box === null) {
+      continue;
+    }
+    let live: string = spLivePlayUrl(box);
+    if (live.length > 0) {
+      return live;
+    }
+    const brs: Object[] | null = spArrOf(box['bit_rate']);
+    if (brs !== null) {
+      for (const brObj of brs) {
+        const br: Record<string, Object> | null = spRecOf(brObj);
+        if (br !== null) {
+          live = spLivePlayUrl(br);
+          if (live.length > 0) {
+            return live;
+          }
+        }
+      }
+    }
+    const nested: Record<string, Object> | null = spRecOf(box['video']);
+    if (nested !== null) {
+      live = spLivePlayUrl(nested);
+      if (live.length > 0) {
+        return live;
+      }
+    }
+  }
+  const directKeys: string[] = ['live_url', 'video_url', 'motion_url', 'live_photo_url',
+    'live_video_url', 'dynamic_url'];
+  for (const key of directKeys) {
+    const raw: Object | undefined = img[key];
+    if (typeof raw === 'string' && (raw as string).startsWith('http')) {
+      const clean: string = ShareParser.sanitizeDouyinPlayUrl(raw as string);
       if (clean.length > 0) {
         return clean;
       }
@@ -1581,22 +1677,53 @@ function spCleanApiApply(winners: string[], root: Object | null): CleanApiOutcom
     }
     candFirst.push(first);
     candIds.push(ids);
-    // r398：实况照片的视频地址——video.play_addr 首条 http，取不到再退 bit_rate[0].play_addr
-    let live: string = '';
-    const video: Record<string, Object> | null = img !== null ? spRecOf(img['video']) : null;
-    if (video !== null) {
-      live = spLivePlayUrl(video);
-      if (live.length === 0) {
-        const brs: Object[] | null = spArrOf(video['bit_rate']);
-        if (brs !== null && brs.length > 0) {
-          const br0: Record<string, Object> | null = spRecOf(brs[0]);
-          if (br0 !== null) {
-            live = spLivePlayUrl(br0);
+    // r398/r641：实况动图地址——video/live_photo 等容器逐个探（spLiveFromImage）
+    candLive.push(img !== null ? spLiveFromImage(img) : '');
+  }
+  // r641：单图实况补全——images[].video/live_photo 都没抠到、但 detail.video
+  // 是短时长（≤10s）且与背景音乐不同源时，它就是这张实况的动图流，平行挂到
+  // 唯一图片上展开交付，不再被 pureNote 口径当 BGM 吞掉。长时长/同源仍归 BGM。
+  if (images.length === 1 && candLive.length === 1 && candLive[0].length === 0) {
+    const detailVideoRec: Record<string, Object> | null = spRecOf(detail['video']);
+    const durRaw: Object | undefined = detailVideoRec !== null ? detailVideoRec['duration'] : undefined;
+    const durMs: number = typeof durRaw === 'number' ? durRaw as number : -1;
+    const hasLiveField: boolean = detail['live_photo'] !== undefined ||
+      detail['is_live_photo'] !== undefined || detail['live_photo_type'] !== undefined ||
+      detail['is_live'] !== undefined || detail['live_video_type'] !== undefined;
+    if (detailVideoRec !== null && (hasLiveField || (durMs > 0 && durMs <= 10000))) {
+      let dv: string = spLivePlayUrl(detailVideoRec);
+      if (dv.length === 0) {
+        const brs: Object[] | null = spArrOf(detailVideoRec['bit_rate']);
+        if (brs !== null) {
+          for (const brObj of brs) {
+            const br: Record<string, Object> | null = spRecOf(brObj);
+            if (br !== null) {
+              dv = spLivePlayUrl(br);
+              if (dv.length > 0) {
+                break;
+              }
+            }
           }
         }
       }
+      const musicRec: Record<string, Object> | null = spRecOf(detail['music']);
+      const playUrlRec: Record<string, Object> | null = musicRec !== null ?
+        spRecOf(musicRec['play_url']) : null;
+      let musicFirst: string = '';
+      const mList: Object[] | null = playUrlRec !== null ? spArrOf(playUrlRec['url_list']) : null;
+      if (mList !== null) {
+        for (const e of mList) {
+          if (typeof e === 'string' && (e as string).startsWith('http')) {
+            musicFirst = e as string;
+            break;
+          }
+        }
+      }
+      if (dv.startsWith('http') && !ShareParser.sameDouyinMediaUrl(dv, musicFirst)) {
+        candLive[0] = dv;
+        logInfo(`ShareParse live-photo detail.video assigned durMs=${durMs} url=${spTrunc(dv, 120)}`);
+      }
     }
-    candLive.push(live);
   }
   // r399：detail 图比 DOM 赢家多（分享页只渲染首图滑页、其余图没进 DOM 赢家时）——
   // 按 detail 顺序备一份全量候选（url_list 首条为图、实况地址平行），调用方据此
@@ -1797,6 +1924,37 @@ function spDedupeCandidates(candidates: ShareCandidate[]): ShareCandidate[] {
  * 的出现顺序计，与既有「图片 N」编号一致。展开后图片候选的 liveVideoUrl
  * 恒为空，HomeTab 的 r398 自动连带派发不会再被弹窗路径触发。
  */
+/**
+ * r641：DOM 图集结算前把路由实况地址平行挂到图片候选并展开——此前 DOM
+ * 路径只靠 cleanapi 补实况，cleanapi 被风控/失败时已知实况也丢、误判纯
+ * 图片。按序位对齐（routerImages 与 DOM 赢家同为作品图集顺序），已有
+ * liveVideoUrl 不覆盖；无路由实况时原样透传。
+ */
+function spAttachRouterLive(result: ShareParseResult, data: DouyinWebData): void {
+  let anyLive: boolean = false;
+  for (const lv of data.routerLive) {
+    if (lv.startsWith('http')) {
+      anyLive = true;
+      break;
+    }
+  }
+  if (!anyLive) {
+    return;
+  }
+  let imgIdx: number = 0;
+  for (const c of result.candidates) {
+    if (c.kind !== 'image') {
+      continue;
+    }
+    if (c.liveVideoUrl.length === 0 && imgIdx < data.routerLive.length &&
+      data.routerLive[imgIdx].startsWith('http')) {
+      c.liveVideoUrl = data.routerLive[imgIdx];
+    }
+    imgIdx++;
+  }
+  result.candidates = spDedupeCandidates(spExpandLiveCandidates(result.candidates));
+}
+
 function spExpandLiveCandidates(candidates: ShareCandidate[]): ShareCandidate[] {
   const out: ShareCandidate[] = [];
   let imageNo: number = 0;
@@ -2167,6 +2325,10 @@ export struct ShareParseDialog {
   private twRenderHitLogged: boolean = false;
   /** 敏感内容确认钮是否已成功点过（脚本回 clicked 后置位，之后不再发） */
   private twRevealClicked: boolean = false;
+  /** r642：上次 reveal 点击时刻（gate 仍盖着时隔 3 秒允许重试展开） */
+  private twRevealLastAt: number = 0;
+  /** r642：本轮是否处于 gate 单图疑似封面深探（硬截止据此拒绝单图快照） */
+  private twGateSuspect: boolean = false;
   /** r507：确认钮点击脚本是否已发出未回（在途时不重复发；回 none 清掉、下轮重试） */
   private twRevealInFlight: boolean = false;
   /** 上一帧的 gate 值（镜像当前帧，变化才落日志；硬截止收尾时按它定性） */
@@ -2908,12 +3070,44 @@ export struct ShareParseDialog {
       if (response.responseCode === 200 && outcome.ok && outcome.fullUrls.length > 0) {
         built = ShareParser.douyinNoteResultFromDetail(desc, outcome.fullUrls, outcome.fullLiveUrls);
         if (built !== null && detailVideo.startsWith('http')) {
-          if (pureNoteDetail) {
+          // r641：detail.video 已作为单图实况动图挂上时不再重复归 BGM
+          let detailIsLive: boolean = false;
+          for (const lv of outcome.fullLiveUrls) {
+            if (ShareParser.sameDouyinMediaUrl(detailVideo, lv)) {
+              detailIsLive = true;
+              break;
+            }
+          }
+          if (detailIsLive) {
+            codeText = 'live-photo';
+          } else if (pureNoteDetail) {
             rescueBgmUrl = detailVideo;
             codeText = 'note-bgm';
           } else {
             spAppendDouyinMixed(built, detailVideo, '', '');
             codeText = 'mixed';
+          }
+        }
+      }
+      // r643：note 实况救援残余——detail 无 images（outcome 不 ok）但
+      // detail.video 是短时长/带实况字段的动图流时按视频交付，不因
+      // pureNote 口径整段丢弃；长时长无实况证据仍归 BGM 不交付。
+      if (built === null && pureNoteDetail && response.responseCode === 200 &&
+        detailVideo.startsWith('http') && detail !== null) {
+        const dvRec: Record<string, Object> | null = spRecOf(detail['video']);
+        const dvDur: Object | undefined = dvRec !== null ? dvRec['duration'] : undefined;
+        const dvDurMs: number = typeof dvDur === 'number' ? dvDur as number : -1;
+        const dvLive: boolean = detail['live_photo'] !== undefined ||
+          detail['is_live_photo'] !== undefined || detail['live_photo_type'] !== undefined ||
+          detail['is_live'] !== undefined || (dvDurMs > 0 && dvDurMs <= 10000);
+        if (dvLive) {
+          const lvData: DouyinWebData = new DouyinWebData();
+          lvData.video = detailVideo;
+          lvData.title = desc;
+          built = ShareParser.douyinVideoResultFromWeb(lvData);
+          if (built !== null) {
+            codeText = 'live-photo-only';
+            logInfo(`ShareParse live-photo rescue video-only durMs=${dvDurMs}`);
           }
         }
       }
@@ -3366,6 +3560,8 @@ export struct ShareParseDialog {
       this.twSawRender = false;
       this.twRenderHitLogged = false;
       this.twRevealClicked = false;
+      this.twRevealLastAt = 0;
+      this.twGateSuspect = false;
       this.twRevealInFlight = false;
       this.twGateLogged = '';
       this.twErrorStreak = 0;
@@ -3393,7 +3589,11 @@ export struct ShareParseDialog {
       this.twDeadlineTimer = setTimeout(() => {
         if (!this.twSettled) {
           // r625：硬截止先交付已抓到的最佳快照（免登录线索优先），无快照才按 gate 定性
-          if (this.twBestResult !== null) {
+          // r642：gate 深探中攒下的单图快照疑似封面/占位，不交付、按受限失败收尾
+          const bestSuspect: boolean = this.twGateSuspect && this.twBestResult !== null &&
+            !this.twBestResult.candidates.some((c: ShareCandidate): boolean => c.kind === 'video') &&
+            this.twBestResult.candidates.length <= 1;
+          if (this.twBestResult !== null && !bestSuspect) {
             const best: ShareParseResult = this.twBestResult;
             const hasVideo: boolean = best.candidates.some((c: ShareCandidate): boolean => c.kind === 'video');
             const hasImage: boolean = best.candidates.some((c: ShareCandidate): boolean => c.kind === 'image');
@@ -4150,7 +4350,8 @@ export struct ShareParseDialog {
         const authShown: string = data.auth === 'in' ? 'logged-in' : (data.auth === 'out' ? 'logged-out' : '-');
         logInfo(`ShareParseWeb tw poll#${this.twPollCount} t=${elapsed} v=${data.video.length > 0 ? 1 : 0} ` +
           `hv=${data.hasVideo ? 1 : 0} perf=${data.perf.length > 0 ? 1 : 0} perfs=${data.perfVideos.length} ` +
-          `svids=${data.stateVideoUrls.length} imgs=${data.images.length} kept=${kept.length} ` +
+          `svids=${data.stateVideoUrls.length} vhint=${data.videoHint} simgs=${data.stateImageCount} ` +
+          `imgs=${data.images.length} kept=${kept.length} ` +
           `gate=${data.gate.length > 0 ? data.gate : '-'} auth=${authShown} htmlLen=${data.htmlLen}`);
         // r507：reveal 探针每轮一行——钮探没探到、点没点成，下份日志直接定性
         logInfo(`ShareParseWeb tw web reveal probe btn=${data.revealBtn.length > 0 ? data.revealBtn : '-'} ` +
@@ -4191,8 +4392,10 @@ export struct ShareParseDialog {
         const gated: boolean = data.gate.length > 0;
         // 敏感内容确认钮：探到钮就发点击脚本；脚本回 clicked 才置位，
         // 回 none（钮还没长出来 / 没匹配上）下一轮重试，不再一锤定音
-        if (data.revealGate && !this.twRevealClicked && !this.twRevealInFlight) {
+        if (data.revealGate && !this.twRevealInFlight &&
+          (!this.twRevealClicked || Date.now() - this.twRevealLastAt >= 3000)) {
           this.twRevealInFlight = true;
+          this.twRevealLastAt = Date.now();
           logInfo('ShareParseWeb tw web reveal clicked');
           try {
             this.webController.runJavaScript(TW_REVEAL_SCRIPT).then((r: string) => {
@@ -4229,7 +4432,23 @@ export struct ShareParseDialog {
           assembled.candidates.some((c: ShareCandidate): boolean => c.kind === 'video');
         const assembledImage: boolean = assembled !== null &&
           assembled.candidates.some((c: ShareCandidate): boolean => c.kind === 'image');
-        const gatedUsable: boolean = gated && assembled !== null &&
+        const assembledImgCount: number = assembled === null ? 0 :
+          assembled.candidates.filter((c: ShareCandidate): boolean => c.kind === 'image').length;
+        // r642/r643：gate 在场、video=0、image<=1 时单图多半是封面/模糊
+        // 占位或登录引导图——不按正常图片结算建任务，继续 reveal 重试+
+        // 内联深探；真视频/多图线索出现即走 gate-bypass，深探仍拿不到
+        // 有效媒体则按 blocked-gate 登录引导收尾。唯一放行：已登录且已
+        // 点开遮罩、无视频结构提示的真单图（登录态下正常解析兼容）。
+        const gateSingleTrusted: boolean = data.auth === 'in' && this.twRevealClicked &&
+          assembledImgCount === 1 && !data.hasVideo && data.videoHint === 0;
+        const gateSuspect: boolean = gated && !assembledVideo && assembledImgCount <= 1 &&
+          !gateSingleTrusted;
+        this.twGateSuspect = gateSuspect;
+        if (gateSuspect) {
+          logInfo(`ShareParseWeb tw web gate deep-probe gate=${data.gate} hv=${data.hasVideo ? 1 : 0} ` +
+            `vhint=${data.videoHint} imgs=${assembledImgCount} auth=${authShown} elapsed=${elapsed}`);
+        }
+        const gatedUsable: boolean = gated && assembled !== null && !gateSuspect &&
           (assembledVideo || (assembledImage && (!data.revealGate || this.twRevealClicked)));
         if (gatedUsable && assembled !== null) {
           logInfo(`ShareParseWeb tw web gate bypass gate=${data.gate} candidates=${assembled.candidates.length} ` +
@@ -4287,7 +4506,8 @@ export struct ShareParseDialog {
           const noMedia: boolean = result === null && kept.length === 0 &&
             data.video.length === 0 && data.perfVideos.length === 0 && data.stateVideoUrls.length === 0;
           // r625：有可用线索（gatedUsable / 已组装结果 / 最佳快照）不走登录墙，先走候选下载
-          if ((gated && !gatedUsable && this.twBestResult === null) || noMedia) {
+          if (((gated && !gatedUsable && (this.twBestResult === null || gateSuspect)) || noMedia) &&
+            !(gateSuspect && elapsed < 6000)) {
             logInfo(`ShareParseWeb tw web login wall streak=${this.twLoggedOutStreak} poll=${this.twPollCount} ` +
               `gate=${data.gate.length > 0 ? data.gate : '-'}`);
             this.logTwRenderHit('error', 0, 'login-wall');
@@ -4297,7 +4517,10 @@ export struct ShareParseDialog {
         }
         // 12 秒上限：gate 还在按 gate 定性失败；有最佳快照按快照交付，否则按 stage 失败
         if (elapsed >= 12000) {
-          if (this.twBestResult !== null) {
+          const capSuspect: boolean = gateSuspect && this.twBestResult !== null &&
+            !this.twBestResult.candidates.some((c: ShareCandidate): boolean => c.kind === 'video') &&
+            this.twBestResult.candidates.length <= 1;
+          if (this.twBestResult !== null && !capSuspect) {
             const best: ShareParseResult = this.twBestResult;
             const hasVideo: boolean = best.candidates.some((c: ShareCandidate): boolean => c.kind === 'video');
             const hasImage: boolean = best.candidates.some((c: ShareCandidate): boolean => c.kind === 'image');
@@ -4763,7 +4986,20 @@ export struct ShareParseDialog {
                       break;
                     }
                   }
-                  if (!isLiveDup && !musicUrl.startsWith('http')) {
+                  // r641：实况识别——流与已知 BGM 不同源（BGM 已另有地址时这条
+                  // 不可能是 BGM）、或带实况字段提示、或时长是动图量级
+                  // （video 元素 ≤8s / detail.video ≤10s）时，归实况视频候选
+                  // 与图片同时交付；无任何实况证据才按 r624 归 BGM。
+                  const knownBgmDistinct: boolean = musicUrl.startsWith('http') &&
+                    !ShareParser.sameDouyinMediaUrl(cleanSrc, musicUrl);
+                  const liveDur: boolean = (data.videoDurSec > 0 && data.videoDurSec <= 8) ||
+                    (data.routerVideoDurMs > 0 && data.routerVideoDurMs <= 10000);
+                  if (!isLiveDup && (knownBgmDistinct || data.liveHint || liveDur)) {
+                    mixedVideoUrl = cleanSrc;
+                    logInfo(`ShareParse live-photo stream classified video ` +
+                      `hint=${data.liveHint ? 1 : 0} vdur=${data.videoDurSec} ` +
+                      `rvdur=${data.routerVideoDurMs} bgmDistinct=${knownBgmDistinct ? 1 : 0}`);
+                  } else if (!isLiveDup && !musicUrl.startsWith('http')) {
                     musicUrl = cleanSrc;
                   }
                 } else {
@@ -4815,8 +5051,24 @@ export struct ShareParseDialog {
         // 图已是干净版，标记 cleanapi 已跑跳过换图（省一枪超时等待），实况
         // 先展开成独立行。视频页不走这里（封面图不冒充图文）。
         if (data.routerImages.length > 0 && this.webPageType !== 'video' && !holdGallery) {
-          const rResult: ShareParseResult | null = ShareParser.douyinNoteResultFromDetail(
+          let rResult: ShareParseResult | null = ShareParser.douyinNoteResultFromDetail(
             data.desc.length > 0 ? data.desc : data.title, data.routerImages, data.routerLive);
+          // r643：路由图全无静图地址、只有实况动图流时按视频交付，不单图收口/不丢弃
+          if (rResult === null) {
+            for (const lvUrl of data.routerLive) {
+              if (lvUrl.startsWith('http')) {
+                const lvData: DouyinWebData = new DouyinWebData();
+                lvData.video = lvUrl;
+                lvData.title = data.title;
+                lvData.desc = data.desc;
+                rResult = ShareParser.douyinVideoResultFromWeb(lvData);
+                if (rResult !== null) {
+                  logInfo('ShareParse live-photo router video-only delivered');
+                }
+                break;
+              }
+            }
+          }
           if (rResult !== null) {
             this.webCleanApiDone = true;
             spAppendDouyinMixed(rResult, mixedVideoUrl, musicUrl, data.routerMusicTitle);
@@ -4956,6 +5208,7 @@ export struct ShareParseDialog {
             logInfo(`ShareParseWeb struct drop n=${this.webStructDropMax} kept=${bResult.candidates.length}`);
             logInfo(`ShareParseWeb scriptids n=${this.webBestScriptIds} drop=${this.webBestScriptDrop}`);
             this.webSettleLoadedNote = ` loaded=${spLoadedCount(this.webBestFps)}/${this.webBestImgsAll.length}`;
+            spAttachRouterLive(bResult, data);
             spAppendDouyinMixed(bResult, mixedVideoUrl, musicUrl, data.routerMusicTitle);
             this.settleDouyinWeb(bResult, null, spDouyinSettleReason(bResult));
             return;
@@ -4991,6 +5244,7 @@ export struct ShareParseDialog {
                 logInfo(`ShareParseWeb struct drop n=${this.webStructDropMax} kept=${aResult.candidates.length}`);
                 logInfo(`ShareParseWeb scriptids n=${this.webScriptIdsLast} drop=${this.webScriptDropMax}`);
                 this.webSettleLoadedNote = ` loaded=${loadedNow}/${data.imagesAll.length}`;
+                spAttachRouterLive(aResult, data);
                 spAppendDouyinMixed(aResult, mixedVideoUrl, musicUrl, data.routerMusicTitle);
                 this.settleDouyinWeb(aResult, null, spDouyinSettleReason(aResult));
               }
@@ -4999,7 +5253,8 @@ export struct ShareParseDialog {
             const iResult: ShareParseResult | null = holdGallery ? null :
               ShareParser.douyinImageResultFromWeb(data);
             if (iResult !== null) {
-              spAppendDouyinMixed(iResult, mixedVideoUrl, musicUrl, data.routerMusicTitle);
+              spAttachRouterLive(iResult, data);
+            spAppendDouyinMixed(iResult, mixedVideoUrl, musicUrl, data.routerMusicTitle);
               logWarn(`抖音页面解析成功(图文): ${iResult.title}，共 ${iResult.candidates.length} 个资源`);
               this.settleDouyinWeb(iResult, null, spDouyinSettleReason(iResult));
             }
