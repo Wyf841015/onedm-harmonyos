@@ -117,6 +117,8 @@ export class ShareCandidate {
   referer: string = '';
   /** r607：下载时要带的 Cookie（YouTube 年龄门 Web 登录态轨抓到的直链绑定登录会话，必须带上） */
   cookies: string = '';
+  /** r621：下载时要带的额外请求头 JSON（抖音候选带桌面 UA 防 CDN 403，其余平台恒空） */
+  headers: string = '';
   /** r398：实况照片的视频地址（仅抖音图文 cleanapi 命中时填，其余平台/流程恒空） */
   liveVideoUrl: string = '';
   /** r598：YouTube 分离流的音频地址（videoOnly 时填；引擎下完视频后再拉音频合并，其余平台恒空） */
@@ -294,6 +296,19 @@ export class DouyinWebData {
   bodyHint: string = '';
   /** r496：页面可见文本（document.body.innerText）前 200 字，认页面自渲染的错误提示用 */
   pageText: string = '';
+  /** r621：桌面页 _ROUTER_DATA/RENDER_DATA 里抠出的图文全量图（无水印优先），移动页恒空 */
+  routerImages: string[] = [];
+  /** r621：与 routerImages 平行的实况视频地址（无实况为空串） */
+  routerLive: string[] = [];
+  /** r621：桌面路由数据里的背景音乐直链（图文作品 music.play_url，无则空） */
+  routerMusic: string = '';
+  routerMusicTitle: string = '';
+  /** r622：路由数据 aweme_type（68=图文），读不到 -1 */
+  awemeType: number = -1;
+  /** r622：DOM 背景音乐直链（图文页 <video> 播音乐时抠出，归 audio 不归 video） */
+  music: string = '';
+  /** r623：路由 detail.video 的非音频播放地址（slides/note 与图集并存时归 video 候选） */
+  routerVideo: string = '';
 }
 
 /** r498：隐藏 Web 轮询脚本读回的一张图（地址 + natural 尺寸，没真加载时尺寸为 0） */
@@ -690,7 +705,7 @@ export class ShareParser {
       if (ext === 'jpg' || ext === 'jpeg') {
         return 'jpg';
       }
-      if (ext === 'png' || ext === 'webp' || ext === 'gif') {
+      if (ext === 'png' || ext === 'webp' || ext === 'gif' || ext === 'avif' || ext === 'heic') {
         return ext;
       }
     }
@@ -798,12 +813,99 @@ export class ShareParser {
     d.bodyHint = strOf(obj['bodyHint']);
     // r496：页面可见文本（老脚本没带时为空串，不影响原有判定）
     d.pageText = strOf(obj['text']);
+    // r621：桌面页路由数据图集（老脚本没带时为空数组）
+    const rimgs: Object[] | null = arrOf(obj['rimgs']);
+    if (rimgs) {
+      for (const n of rimgs) {
+        const u: string = strOf(n);
+        if (u.startsWith('http')) {
+          d.routerImages.push(u);
+        }
+      }
+    }
+    const rlive: Object[] | null = arrOf(obj['rlive']);
+    if (rlive) {
+      for (const n of rlive) {
+        d.routerLive.push(strOf(n));
+      }
+    }
+    d.routerMusic = strOf(obj['rmusic']);
+    d.routerMusicTitle = strOf(obj['rmusicTitle']);
+    const at: Object | undefined = obj['atype'];
+    d.awemeType = typeof at === 'number' ? at as number : -1;
+    d.music = strOf(obj['dmusic']);
+    d.routerVideo = strOf(obj['rvideo']);
     return d;
+  }
+
+  /** r622/r624：音频直链判定（ies-music / 常见音频扩展名）——图文背景音乐归 audio，严禁当 video */
+  static isDouyinAudioUrl(url: string): boolean {
+    const low: string = url.split('?')[0].toLowerCase();
+    const full: string = url.toLowerCase();
+    return full.indexOf('ies-music') >= 0 ||
+      low.endsWith('.mp3') || low.endsWith('.m4a') || low.endsWith('.aac') ||
+      low.endsWith('.ogg') || low.endsWith('.opus') || low.endsWith('.flac') ||
+      low.endsWith('.wav') || full.indexOf('mime_type=audio') >= 0;
+  }
+
+  /** r624：背景音乐落盘扩展名按真实格式；无扩展名默认 mp3，纯音频 mp4 容器落 m4a */
+  static douyinAudioExt(url: string): string {
+    const low: string = url.split('?')[0].toLowerCase();
+    const exts: string[] = ['mp3', 'm4a', 'aac', 'ogg', 'opus', 'flac', 'wav'];
+    for (const ext of exts) {
+      if (low.endsWith(`.${ext}`)) {
+        return ext;
+      }
+    }
+    if (low.endsWith('.mp4') || low.endsWith('.m4v')) {
+      return 'm4a';
+    }
+    return 'mp3';
+  }
+
+  /** r624：两条抖音媒体地址是否同一资源（忽略签名 query/fragment） */
+  static sameDouyinMediaUrl(a: string, b: string): boolean {
+    if (a.length === 0 || b.length === 0) {
+      return false;
+    }
+    return a.split('?')[0].split('#')[0] === b.split('?')[0].split('#')[0];
+  }
+
+  /**
+   * r622：畸形 play URL 净化——video_id 参数里嵌了完整 http(s) 地址时严禁原样
+   * 交付：内层是音频返回空（调用方归 audio/继续等），内层是真视频直链则解包
+   * 取内层；正常 video_id=<id> 原样返回。
+   */
+  static sanitizeDouyinPlayUrl(url: string): string {
+    const marker: string = 'video_id=';
+    const at: number = url.indexOf(marker);
+    if (at < 0) {
+      return ShareParser.isDouyinAudioUrl(url) ? '' : url;
+    }
+    let inner: string = url.substring(at + marker.length);
+    const amp: number = inner.indexOf('&');
+    if (amp >= 0) {
+      inner = inner.substring(0, amp);
+    }
+    try {
+      inner = decodeURIComponent(inner);
+    } catch (e) {
+      // 解不开就按原文判
+    }
+    if (inner.startsWith('http://') || inner.startsWith('https://')) {
+      return ShareParser.isDouyinAudioUrl(inner) ? '' : inner;
+    }
+    return ShareParser.isDouyinAudioUrl(url) ? '' : url;
   }
 
   /** 视频版结果：video 地址是 http(s) 直链时组装单视频候选，否则返回 null（继续等） */
   static douyinVideoResultFromWeb(data: DouyinWebData): ShareParseResult | null {
-    if (!data.video.startsWith('http')) {
+    // r622：图文作品（aweme_type=68）禁止组装视频结果，背景音乐 <video> 不抢跑
+    if (data.awemeType === 68 || !data.video.startsWith('http')) {
+      return null;
+    }
+    const cleanVideo: string = ShareParser.sanitizeDouyinPlayUrl(data.video);
+    if (cleanVideo.length === 0) {
       return null;
     }
     const result: ShareParseResult = ShareParser.douyinWebBaseResult(data);
@@ -811,11 +913,12 @@ export class ShareParser {
     c.kind = 'video';
     // r318：提取到的常是带水印的 playwm 地址，换成 play 取无水印版（与 r312 老解析器
     // 对 play_addr 地址的处理一致）；perf 探针地址也经此组装，一并覆盖。
-    c.url = data.video.replace('aweme/v1/playwm/', 'aweme/v1/play/');
+    c.url = cleanVideo.replace('aweme/v1/playwm/', 'aweme/v1/play/');
     c.label = '视频';
     c.fileName = `${ShareParser.fileBase(result.title, '抖音作品')}.mp4`;
     c.platform = result.platform;
     c.referer = result.referer;
+    c.headers = ShareParser.DOUYIN_DL_HEADERS;
     result.candidates.push(c);
     return result;
   }
@@ -864,6 +967,7 @@ export class ShareParser {
       c.fileName = `${base}_${idx}.${ShareParser.imageExt(u)}`;
       c.platform = result.platform;
       c.referer = result.referer;
+    c.headers = ShareParser.DOUYIN_DL_HEADERS;
       result.candidates.push(c);
     }
     return result;
@@ -895,6 +999,7 @@ export class ShareParser {
       c.fileName = `${base}_${idx}.${ShareParser.imageExt(u)}`;
       c.platform = result.platform;
       c.referer = result.referer;
+    c.headers = ShareParser.DOUYIN_DL_HEADERS;
       c.liveVideoUrl = i < liveUrls.length ? liveUrls[i] : '';
       result.candidates.push(c);
     }
@@ -962,6 +1067,10 @@ export class ShareParser {
   }
 
   /** Web 提取结果的公共头：平台、Referer、清洗后的标题 */
+  /** r621：抖音媒体下载请求头——桌面 UA + 主站 Referer，防 CDN 按 UA/来源 403 */
+  static readonly DOUYIN_DL_HEADERS: string =
+    '{"User-Agent":"Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36","Referer":"https://www.douyin.com/"}';
+
   private static douyinWebBaseResult(data: DouyinWebData): ShareParseResult {
     const result: ShareParseResult = new ShareParseResult();
     result.platform = '抖音';
@@ -3576,7 +3685,12 @@ export class ShareParser {
     if (t.length > 100) {
       t = t.substring(0, 100);
     }
-    if (t.length > 0) {
+    // r625：gate 在场时 desc 可能是敏感警告文案本身（r506 假成功标题），不拿它当标题/文件名
+    const tLow: string = t.toLowerCase();
+    const warnLike: boolean = data.gate.length > 0 &&
+      (tLow.indexOf('sensitive content') >= 0 || tLow.indexOf('may contain sensitive') >= 0 ||
+        t.indexOf('敏感内容') >= 0);
+    if (t.length > 0 && !warnLike) {
       return t;
     }
     let raw: string = data.title.trim();

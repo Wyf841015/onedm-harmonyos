@@ -180,6 +180,12 @@
  * 三条件不齐备，不误伤。三、失败文案按轨区分：图文轨总截止与收
  * 尾默认兜底改报「页面未给出图片」（douyinFailMessage），不再套
  * 视频轨的「未给出视频地址」；视频轨判定与 12 秒分支逐字未动。
+ * r625：X 免登录直下优先——gate（login / sensitive）在场不再一刀切
+ * 吞掉已抓到的媒体线索：组装出 video.twimg.com 直链（元素 / perf /
+ * 脚本扫描）即放行候选流程；只有图片线索时先让 reveal probe 点确认
+ * 钮（探不到钮或已点过 gate 仍在才放行 pbs 原图，防 r506 模糊占位假
+ * 成功）；零可用线索才走 blocked-login-wall / blocked-gate 登录提示。
+ * 12 秒上限与 15 秒硬截止同口径：有最佳快照先交付、不按 gate 判死。
  */
 import promptAction from '@ohos.promptAction';
 import pasteboard from '@ohos.pasteboard';
@@ -515,11 +521,17 @@ const DOUYIN_DESKTOP_UA: string =
  * 非空且至少一个赢家命中才启用过滤——最坏情况与 r327 行为完全一致，
  * 不会把正片误删。集合大小与丢弃数收尾落一行 scriptids 日志。
  */
-const DOUYIN_POLL_SCRIPT: string = `(function(){var v='';var hv=0;var vs=document.querySelectorAll('video');` +
-  `for(var i=0;i<vs.length;i++){hv=1;var s='';try{s=vs[i].currentSrc||vs[i].src||'';}catch(e){}` +
+const DOUYIN_POLL_SCRIPT: string = `(function(){var v='';var hv=0;var dmusic='';` +
+  `var isAud=function(u){if(!u){return false;}var low=u.split('?')[0].toLowerCase();` +
+  `return u.toLowerCase().indexOf('ies-music')>=0||/\\.(mp3|m4a|aac|ogg|opus|flac|wav)$/.test(low)||` +
+  `u.toLowerCase().indexOf('video_id=http')>=0&&u.toLowerCase().indexOf('ies-music')>=0;};` +
+  `var vs=document.querySelectorAll('video');` +
+  `for(var i=0;i<vs.length;i++){var s='';try{s=vs[i].currentSrc||vs[i].src||'';}catch(e){}` +
   `if(!s){var ss=vs[i].querySelectorAll('source');for(var j=0;j<ss.length;j++){` +
   `try{s=ss[j].src||ss[j].getAttribute('src')||'';}catch(e){}if(s)break;}}` +
-  `if(s){v=s;break;}}` +
+  `if(s&&isAud(s)){if(!dmusic){dmusic=s.indexOf('video_id=http')>=0?` +
+  `decodeURIComponent(s.substring(s.indexOf('video_id=')+9).split('&')[0]):s;}continue;}` +
+  `hv=1;if(s){v=s;break;}}` +
   `var title='';var og=document.querySelector('meta[property="og:title"]');` +
   `if(og){title=og.getAttribute('content')||'';}if(!title){title=document.title||'';}` +
   `var desc='';var dm=document.querySelector('meta[name="description"]');` +
@@ -529,14 +541,14 @@ const DOUYIN_POLL_SCRIPT: string = `(function(){var v='';var hv=0;var vs=documen
   `var u=im.currentSrc||im.src||'';if(u){imgs.push(u);}}}catch(e){}}` +
   `var imgsAll=[];var cdns=['byteimg','snssdk','douyinpic','bytecdn'];` +
   `var pOrder=[];var pBest={};var pElem={};` +
-  `var curId='';try{var cm=location.href.match(/(?:share\\/)?(?:note|video)\\/(\\d{10,})/);if(cm){curId=cm[1];}}catch(e){}` +
+  `var curId='';try{var cm=location.href.match(/(?:share\\/)?(?:note|video|slides)\\/(\\d{10,})/);if(cm){curId=cm[1];}}catch(e){}` +
   `var owSkip=0;` +
   `for(var m=0;m<is.length;m++){var im2=is[m];` +
   `try{if(im2.naturalWidth>0&&im2.naturalWidth<500){continue;}}catch(e){}` +
   `if(curId){var owHit=false;var anc=im2.parentElement;var lv=0;` +
   `while(anc&&lv<8){lv++;` +
   `if(anc.tagName==='A'){var hr='';try{hr=anc.getAttribute('href')||'';}catch(e){}` +
-  `if(hr){var wid='';var mm=hr.match(/share\\/(?:note|video)\\/(\\d{10,})/);if(mm){wid=mm[1];}` +
+  `if(hr){var wid='';var mm=hr.match(/share\\/(?:note|video|slides)\\/(\\d{10,})/);if(mm){wid=mm[1];}` +
   `if(!wid){mm=hr.match(/\\/detail\\/(\\d{10,})/);if(mm){wid=mm[1];}}` +
   `if(!wid){mm=hr.match(/[?&]group_id=(\\d{10,})/);if(mm){wid=mm[1];}}` +
   `if(wid&&wid!==curId){owHit=true;}}` +
@@ -610,11 +622,54 @@ const DOUYIN_POLL_SCRIPT: string = `(function(){var v='';var hv=0;var vs=documen
   `var perf='';try{var es=performance.getEntriesByType('resource');` +
   `for(var q=0;q<es.length;q++){var nm=es[q].name||'';var host='';` +
   `try{host=new URL(nm).hostname;}catch(e){}` +
-  `if(host.indexOf('douyinvod')>=0||(nm.indexOf('.mp4')>=0&&(host.indexOf('snssdk')>=0||host.indexOf('douyin')>=0))){perf=nm;break;}}}catch(e){}` +
+  `if(!isAud(nm)&&(host.indexOf('douyinvod')>=0||(nm.indexOf('.mp4')>=0&&(host.indexOf('snssdk')>=0||host.indexOf('douyin')>=0||host.indexOf('365yg')>=0)))){perf=nm;break;}}}catch(e){}` +
   `var htmlLen=-1;try{htmlLen=document.documentElement.outerHTML.length;}catch(e){}` +
   `var bodyHint='';try{if(document.body&&document.body.innerText){bodyHint=document.body.innerText.substring(0,60);}}catch(e){}` +
   `var text='';try{if(document.body&&document.body.innerText){text=document.body.innerText.substring(0,200);}}catch(e){}` +
-  `return JSON.stringify({v:v,hv:hv,title:title,desc:desc,imgs:imgs,imgsAll:imgsAll,perf:perf,htmlLen:htmlLen,bodyHint:bodyHint,owSkip:owSkip,fps:fps,structDrop:structDrop,scriptDrop:scriptDrop,scriptIds:scriptIds,text:text});})()`;
+  `var rimgs=[];var rlive=[];var rvideo='';var rmusic='';var rmusicTitle='';var atype=-1;` +
+  `try{var roots=[];try{if(window._ROUTER_DATA){roots.push(window._ROUTER_DATA);}}catch(e){}` +
+  `try{var rd=document.getElementById('RENDER_DATA');if(rd&&rd.textContent){roots.push(JSON.parse(decodeURIComponent(rd.textContent)));}}catch(e){}` +
+  `var pickUrl=function(list){var best='';var bestW=-1;if(!list||!list.length){return '';}` +
+  `for(var i=0;i<list.length;i++){var u=list[i];if(typeof u!=='string'||u.indexOf('http')!==0){continue;}` +
+  `var low=u.toLowerCase();var w=0;var si=low.indexOf('dy-shrink:');` +
+  `if(si>=0){var wn='';var ci=si+10;while(ci<low.length&&low.charAt(ci)>='0'&&low.charAt(ci)<='9'){wn+=low.charAt(ci);ci++;}if(wn){w=parseInt(wn,10);}}` +
+  `if(low.indexOf('dy-water')>=0||low.indexOf('tplv-dy-water')>=0){w=w-100000;}` +
+  `if(w>bestW){bestW=w;best=u;}}return best;};` +
+  `var playOf=function(rec){if(!rec||typeof rec!=='object'){return '';}` +
+  `var pa=rec.play_addr;if(pa&&pa.url_list){var clean=[];` +
+  `for(var pi2=0;pi2<pa.url_list.length;pi2++){var pu=pa.url_list[pi2];` +
+  `if(typeof pu==='string'&&!isAud(pu)){clean.push(pu);}}` +
+  `var u=pickUrl(clean);if(u){return u;}}return '';};` +
+  `var detail=null;var detailScore=-1;var seen=[];var queue=[];` +
+  `for(var ri=0;ri<roots.length;ri++){queue.push({o:roots[ri],d:0});}` +
+  `var budget=6000;` +
+  `while(queue.length>0&&budget>0){budget--;var node=queue.shift();var o=node.o;` +
+  `if(!o||typeof o!=='object'||node.d>14){continue;}var dup=false;` +
+  `for(var si2=0;si2<seen.length;si2++){if(seen[si2]===o){dup=true;break;}}if(dup){continue;}seen.push(o);` +
+  `if(!Array.isArray(o)){var aid=''+(o.aweme_id||o.awemeId||'');` +
+  `var hasImgs=Array.isArray(o.images)&&o.images.length>0;` +
+  `var hasVid=!!(o.video&&typeof o.video==='object'&&(o.video.play_addr||o.video.bit_rate));` +
+  `if(hasImgs||hasVid){var score=0;if(curId&&aid===curId){score+=100;}if(hasImgs){score+=o.images.length;}` +
+  `if(hasVid){score+=10;}if(o.desc){score+=1;}` +
+  `if(score>detailScore){detailScore=score;detail=o;}}}` +
+  `for(var k in o){try{var child=o[k];if(child&&typeof child==='object'){queue.push({o:child,d:node.d+1});}}catch(e){}}}` +
+  `if(detail){if(typeof detail.aweme_type==='number'){atype=detail.aweme_type;}` +
+  `if(!title&&detail.desc){title=''+detail.desc;}if(!desc&&detail.desc){desc=''+detail.desc;}` +
+  `if(Array.isArray(detail.images)){for(var ii=0;ii<detail.images.length;ii++){var imo=detail.images[ii];` +
+  `if(!imo||typeof imo!=='object'){continue;}var iu=pickUrl(imo.url_list);if(!iu){continue;}` +
+  `rimgs.push(iu);var lv='';if(imo.video){lv=playOf(imo.video);` +
+  `if(!lv&&Array.isArray(imo.video.bit_rate)&&imo.video.bit_rate.length>0){lv=playOf(imo.video.bit_rate[0]);}}` +
+  `rlive.push(lv);}}` +
+  `if(detail.music&&typeof detail.music==='object'){rmusicTitle=''+(detail.music.title||'');` +
+  `if(detail.music.play_url){rmusic=pickUrl(detail.music.play_url.url_list);` +
+  `if(!rmusic&&typeof detail.music.play_url.uri==='string'&&detail.music.play_url.uri.indexOf('http')===0){rmusic=detail.music.play_url.uri;}}}` +
+  `if(detail.video){var bestBr=null;var bestScore=-1;` +
+  `if(Array.isArray(detail.video.bit_rate)){for(var bi=0;bi<detail.video.bit_rate.length;bi++){var br=detail.video.bit_rate[bi];` +
+  `if(!br||typeof br!=='object'){continue;}var sc=(br.bit_rate||0)+((br.play_addr&&br.play_addr.width||0)*(br.play_addr&&br.play_addr.height||0))/1000;` +
+  `if(sc>bestScore&&playOf(br)){bestScore=sc;bestBr=br;}}}` +
+  `var candV=bestBr?playOf(bestBr):playOf(detail.video);if(candV){candV=candV.replace('playwm','play');` +
+  `if(!v&&atype!==68&&!(Array.isArray(detail.images)&&detail.images.length>0)){v=candV;hv=1;}else{rvideo=candV;}}}}}catch(e){}` +
+  `return JSON.stringify({v:v,hv:hv,title:title,desc:desc,imgs:imgs,imgsAll:imgsAll,perf:perf,htmlLen:htmlLen,bodyHint:bodyHint,owSkip:owSkip,fps:fps,structDrop:structDrop,scriptDrop:scriptDrop,scriptIds:scriptIds,text:text,rimgs:rimgs,rlive:rlive,rvideo:rvideo,rmusic:rmusic,rmusicTitle:rmusicTitle,atype:atype,dmusic:dmusic});})()`;
 
 /**
  * r317：唤醒播放器的一次性模拟点击脚本（只在视频页、内容已加载、连续两轮无 video
@@ -973,7 +1028,7 @@ function spSameUrls(a: string[], b: string[]): boolean {
 
 /** r314 诊断日志：从最终分享地址里抠作品 id（抠不到给 '-'），只用于日志 */
 function spDouyinId(url: string): string {
-  const markers: string[] = ['/video/', '/note/'];
+  const markers: string[] = ['/share/slides/', '/slides/', '/video/', '/note/'];
   for (const m of markers) {
     const idx: number = url.indexOf(m);
     if (idx < 0) {
@@ -1242,7 +1297,7 @@ function spOneLine(s: string): string {
  * 抠不到给空串。r336 为 SDK 探针引入，r338 探针撤除后留给 cleanapi 换图用。
  */
 function spSharePageId(url: string): string {
-  const markers: string[] = ['/share/slides/', '/share/note/', '/share/video/'];
+  const markers: string[] = ['/share/slides/', '/share/note/', '/share/video/', '/slides/', '/note/', '/video/'];
   for (const m of markers) {
     const idx: number = url.indexOf(m);
     if (idx < 0) {
@@ -1392,7 +1447,11 @@ function spLivePlayUrl(rec: Record<string, Object>): string {
   }
   for (const entry of list) {
     if (typeof entry === 'string' && (entry as string).startsWith('http')) {
-      return entry as string;
+      // r622：音频/畸形 play 地址不算视频直链，跳过找下一条
+      const clean: string = ShareParser.sanitizeDouyinPlayUrl(entry as string);
+      if (clean.length > 0) {
+        return clean;
+      }
     }
   }
   return '';
@@ -1420,6 +1479,9 @@ function spDetailVideoUrl(root: Object | null): string {
   if (detail === null) {
     return '';
   }
+  // r622/r623：背景音乐地址常挂在 video 节点，靠 spLivePlayUrl 的音频/畸形
+  // 净化拒绝；非音频真视频即使与 images 并存（slides 实况合集）也保留，
+  // 由调用方与图集同时交付，不再整段丢弃。
   const video: Record<string, Object> | null = spRecOf(detail['video']);
   if (video === null) {
     return '';
@@ -1434,7 +1496,7 @@ function spDetailVideoUrl(root: Object | null): string {
       }
     }
   }
-  return url;
+  return ShareParser.sanitizeDouyinPlayUrl(url);
 }
 
 /** r338：cleanapi 换图结果（urls 是换好的全量地址，sub 是实际换掉的张数） */
@@ -1603,6 +1665,129 @@ function spFullListFileName(template: string, idx: number): string {
   return `${stem}_${idx}.${ext}`;
 }
 
+/** r621：背景音乐候选（kind=audio，文件名带音乐名/扩展名，带抖音下载请求头） */
+function spDouyinMusicCandidate(result: ShareParseResult, url: string, musicTitle: string): ShareCandidate {
+  const c: ShareCandidate = new ShareCandidate();
+  c.kind = 'audio';
+  c.url = url;
+  c.label = '背景音乐';
+  const ext: string = ShareParser.douyinAudioExt(url);
+  const stem: string = result.candidates.length > 0 ?
+    result.candidates[0].fileName.replace(/_[0-9]+\.[^.]+$/, '').replace(/\.[^.]+$/, '') : result.title;
+  c.fileName = `${stem}_背景音乐.${ext}`;
+  c.platform = result.platform;
+  c.referer = result.referer;
+  c.headers = ShareParser.DOUYIN_DL_HEADERS;
+  return c;
+}
+
+/** r623：抖音页面类型识别（仅抖音分支）——slides/is_slides 优先归图集实况类 */
+function spDouyinPageType(url: string): string {
+  if (url.indexOf('/share/slides/') >= 0 || url.indexOf('/slides/') >= 0 ||
+    url.indexOf('is_slides=1') >= 0) {
+    return 'slides';
+  }
+  if (url.indexOf('/share/video/') >= 0 || url.indexOf('douyin.com/video/') >= 0) {
+    return 'video';
+  }
+  if (url.indexOf('/share/note/') >= 0 || url.indexOf('douyin.com/note/') >= 0) {
+    return 'note';
+  }
+  return '';
+}
+
+/** r623：slides/note 并存的真视频候选（kind=video，与图片/音乐分开归类） */
+function spDouyinVideoCandidate(result: ShareParseResult, url: string): ShareCandidate {
+  const c: ShareCandidate = new ShareCandidate();
+  c.kind = 'video';
+  c.url = url;
+  c.label = '视频';
+  const stem: string = result.candidates.length > 0 ?
+    result.candidates[0].fileName.replace(/_[0-9]+\.[^.]+$/, '').replace(/\.[^.]+$/, '') : result.title;
+  c.fileName = `${stem}_视频.mp4`;
+  c.platform = result.platform;
+  c.referer = result.referer;
+  c.headers = ShareParser.DOUYIN_DL_HEADERS;
+  return c;
+}
+
+/**
+ * r623：图集结果补并存视频/背景音乐——视频先净化（音频/畸形 play 地址拒绝）、
+ * 与已有候选及实况地址去重；音乐同理去重。图片数组不混入，靠 kind 分开归类。
+ */
+function spAppendDouyinMixed(result: ShareParseResult, videoUrl: string,
+  musicUrl: string, musicTitle: string): void {
+  let cleanVideo: string = videoUrl.startsWith('http') ?
+    ShareParser.sanitizeDouyinPlayUrl(videoUrl).replace('aweme/v1/playwm/', 'aweme/v1/play/') : '';
+  // r624 防线：所谓并存视频实为背景音乐（音频直链，或与已识别 BGM 同一资源）
+  // 时绝不组装 _视频.mp4——无音乐候选则改归 audio，已有则丢弃重复流。
+  if (cleanVideo.startsWith('http') &&
+    (ShareParser.isDouyinAudioUrl(cleanVideo) ||
+      ShareParser.sameDouyinMediaUrl(cleanVideo, musicUrl))) {
+    logInfo(`ShareParse BGM reclassified kind=audio (was mixed video) url=${spTrunc(cleanVideo, 120)}`);
+    if (!musicUrl.startsWith('http')) {
+      musicUrl = cleanVideo;
+    }
+    cleanVideo = '';
+  }
+  if (cleanVideo.startsWith('http')) {
+    let dup: boolean = false;
+    for (const c of result.candidates) {
+      if (c.url === cleanVideo || c.liveVideoUrl === cleanVideo) {
+        dup = true;
+        break;
+      }
+    }
+    if (!dup) {
+      result.candidates.push(spDouyinVideoCandidate(result, cleanVideo));
+    }
+  }
+  if (musicUrl.startsWith('http')) {
+    let dupMusic: boolean = false;
+    for (const c of result.candidates) {
+      if (c.url === musicUrl) {
+        dupMusic = true;
+        break;
+      }
+    }
+    if (!dupMusic) {
+      result.candidates.push(spDouyinMusicCandidate(result, musicUrl, musicTitle));
+    }
+  }
+}
+
+/** r623：结算 reason 按实际候选归类（视频+图片=success-mixed） */
+function spDouyinSettleReason(result: ShareParseResult): string {
+  let hasVideo: boolean = false;
+  let hasImage: boolean = false;
+  for (const c of result.candidates) {
+    if (c.kind === 'video') {
+      hasVideo = true;
+    } else if (c.kind === 'image') {
+      hasImage = true;
+    }
+  }
+  if (hasVideo && hasImage) {
+    return 'success-mixed';
+  }
+  return hasVideo ? 'success-video' : 'success-images';
+}
+
+/** r623：候选按 kind+url 去重保序（实况展开后与并存视频可能同址） */
+function spDedupeCandidates(candidates: ShareCandidate[]): ShareCandidate[] {
+  const seen: Set<string> = new Set<string>();
+  const out: ShareCandidate[] = [];
+  for (const c of candidates) {
+    const key: string = `${c.kind}|${c.url}`;
+    if (seen.has(key)) {
+      continue;
+    }
+    seen.add(key);
+    out.push(c);
+  }
+  return out;
+}
+
 /**
  * r399pre2：实况展开——cleanapi 定稿后的候选里，带 liveVideoUrl 的图片候选
  * 拆成两行：静图行（清掉 liveVideoUrl、标 isLive，标签仍是「图片 N」）紧跟
@@ -1636,6 +1821,7 @@ function spExpandLiveCandidates(candidates: ShareCandidate[]): ShareCandidate[] 
     v.fileName = `${stem}.mp4`;
     v.platform = c.platform;
     v.referer = c.referer;
+    v.headers = c.headers;
     v.liveVideoUrl = '';
     v.isLive = true;
     out.push(v);
@@ -1895,6 +2081,26 @@ export struct ShareParseDialog {
   private webErrorStreak: number = 0;
   /** r637：本次提取是否已因墙页自动重载过一次（最多一次，防无限重载；总时限仍受 webStartAt 约束） */
   private webWallRetried: boolean = false;
+  /** r621：导航代次——重载/切桌面页时递增，在途轮询回包代次对不上即丢弃（旧 DOM 不误判） */
+  private webNavGen: number = 0;
+  /** r621：重载/切页后等新页面 onPageEnd 期间为 true，轮询暂停检测（8 秒兜底放行防挂死） */
+  private webAwaitPageEnd: boolean = false;
+  /** r621：本次重载/切页导航发出时刻（等 pageEnd 兜底计时） */
+  private webNavIssuedAt: number = 0;
+  /** r621：当前阶段（首载/重载/桌面页）起始时刻，图文稳定/视频上限等阶段门槛按它算 */
+  private webPhaseStartAt: number = 0;
+  /** r621：本次提取是否已切过桌面 UA 详情页兜底（至多一次，之后失败走 cleanapi） */
+  private webDesktopTried: boolean = false;
+  /** r621：当前是否在桌面详情页阶段 */
+  private webDesktopMode: boolean = false;
+  /** r621：阶梯管道重试计数（墙页重载/切桌面页各 +1，结构化日志用） */
+  private webRetryCount: number = 0;
+  /** r621：墙页延迟重载定时器（等 1000ms 再真重载，期间轮询被 await 挡住） */
+  private webNavTimer: number = -1;
+  /** r621：图文图集连续稳定轮数（满 2 才收尾，防半成品 DOM 误判） */
+  private webStableStreak: number = 0;
+  /** r623：slides/note 视频元素已挂载但直链未到时是否已多等一轮（仅图集类、至多一轮） */
+  private webGalleryPendingWaited: boolean = false;
   /** r496：最近一轮读到的页面可见文本（渲染超时失败时若带错误标记，报错带它） */
   private webPageTextLast: string = '';
   private webResolve: ((r: ShareParseResult) => void) | null = null;
@@ -2191,7 +2397,7 @@ export struct ShareParseDialog {
       this.webLoadIssued = false;
       this.webReloadIssued = false;
       this.webSchemeJumpLogged = false;
-      this.webPageType = 'unknown';
+      this.webPageType = spDouyinPageType(url).length > 0 ? spDouyinPageType(url) : 'unknown';
       this.webPageTypeLogged = false;
       this.webNoVideoStreak = 0;
       this.webTapIssued = false;
@@ -2211,11 +2417,24 @@ export struct ShareParseDialog {
       this.webOtherWorkSkip = 0;
       this.webLastPageEndUrl = '';
       this.webCleanApiDone = false;
-      this.webExpectVideo = url.indexOf('/video/') >= 0;
+      this.webExpectVideo = this.webPageType === 'video';
       this.webRenderHitLogged = false;
       this.webErrorStreak = 0;
       this.webPageTextLast = '';
       this.webWallRetried = false;
+      this.webNavGen++;
+      this.webAwaitPageEnd = false;
+      this.webNavIssuedAt = 0;
+      this.webPhaseStartAt = this.webStartAt;
+      this.webDesktopTried = false;
+      this.webDesktopMode = false;
+      this.webRetryCount = 0;
+      this.webStableStreak = 0;
+      this.webGalleryPendingWaited = false;
+      if (this.webNavTimer >= 0) {
+        clearTimeout(this.webNavTimer);
+        this.webNavTimer = -1;
+      }
       this.webActive = true;
       this.pollCount = 0;
       // r498：提取 Web 与小红书轨共用，UA 可能被小红书提取改成桌面口径——
@@ -2225,7 +2444,7 @@ export struct ShareParseDialog {
       } catch (e) {
         logWarn(`抖音解析 Web 设置 UA 失败: ${(e as Error).message}`);
       }
-      logInfo(`ShareParseWeb start url=${url} id=${spDouyinId(url)} ua=wechat`);
+      logInfo(`ShareParseWeb start stage=wechat_mobile retry=0 url=${url} id=${spDouyinId(url)} ua=wechat`);
       this.tryStartDouyinLoad();
       this.pollTimer = setInterval(() => {
         this.pollDouyinWeb();
@@ -2253,6 +2472,63 @@ export struct ShareParseDialog {
       this.webController.loadUrl(this.webTargetUrl);
     } catch (e) {
       logWarn(`抖音解析 Web 加载失败: ${(e as Error).message}`);
+    }
+  }
+
+  /**
+   * r621：重置一轮阶段判定状态（墙页重载/切桌面页共用）——错误 streak、冻结
+   * 基准、图集稳定/最佳快照、页面文本、点击/无视频 streak、轮询计数全清，
+   * 阶段计时从现在起算，避免旧 DOM 的判定残留串到新页面。
+   */
+  private resetDouyinPhase(): void {
+    this.webErrorStreak = 0;
+    this.webPrevHtmlLen = -999;
+    this.webPageTextLast = '';
+    this.webRenderHitLogged = false;
+    this.webNoVideoStreak = 0;
+    this.webTapIssued = false;
+    this.webPrevImgsAll = [];
+    this.webBestImgsAll = [];
+    this.webBestFps = [];
+    this.webSettleBest = false;
+    this.webSettleLoadedNote = '';
+    this.webStableStreak = 0;
+    this.webGalleryPendingWaited = false;
+    this.pollCount = 0;
+    this.webPhaseStartAt = Date.now();
+  }
+
+  /**
+   * r621：发出一次「换页」导航（墙页重载 / 切桌面详情页）——先递增导航代次
+   * 并置等待 pageEnd，再 reset 阶段状态、按需切 UA、最后 loadUrl。等待期间
+   * pollDouyinWeb 直接返回、在途旧回包按代次丢弃，新页面 onPageEnd 到达
+   * （或 8 秒兜底）才恢复检测，杜绝重载后约 50ms 读旧 DOM 误判 page-error。
+   * 桌面阶段另把总截止重置为 25 秒（首载+重载已耗的时间不吃桌面页预算）。
+   */
+  private beginDouyinNav(url: string, desktop: boolean): void {
+    this.webNavGen++;
+    this.webAwaitPageEnd = true;
+    this.webNavIssuedAt = Date.now();
+    this.resetDouyinPhase();
+    if (desktop) {
+      this.webDesktopMode = true;
+      if (this.deadlineTimer >= 0) {
+        clearTimeout(this.deadlineTimer);
+      }
+      this.deadlineTimer = setTimeout(() => {
+        this.settleDouyinWeb(null, new Error(this.douyinFailMessage()), 'timeout');
+      }, 25000);
+      try {
+        this.webController.setCustomUserAgent(DOUYIN_DESKTOP_UA);
+      } catch (e) {
+        logWarn(`抖音桌面页设置 UA 失败: ${(e as Error).message}`);
+      }
+    }
+    try {
+      this.webController.loadUrl(url);
+    } catch (e) {
+      logWarn(`抖音解析 Web 换页加载失败: ${(e as Error).message}`);
+      this.webAwaitPageEnd = false;
     }
   }
 
@@ -2295,6 +2571,25 @@ export struct ShareParseDialog {
   }
 
   /**
+   * r623：按地址更新抖音页面类型——slides 粘性（桌面兜底落 douyin.com/note
+   * 不降级回 note）、中间重定向页认不出类型时不擦掉已认出的类型；类型变化
+   * 落一行 pageType 日志（unknown 不落，免得先落 unknown 再认出 slides 时
+   * 验证日志缺席）。
+   */
+  private noteDouyinPageType(url: string): void {
+    const t: string = spDouyinPageType(url);
+    if (t.length === 0 || t === this.webPageType) {
+      return;
+    }
+    if (this.webPageType === 'slides' && t === 'note') {
+      return;
+    }
+    this.webPageType = t;
+    this.webPageTypeLogged = true;
+    logInfo(`ShareParseWeb pageType=${this.webPageType}`);
+  }
+
+  /**
    * 提取收尾（只生效一次）：停轮询与超时、停加载、提取状态复位（Web 常驻不卸），再兑现承诺。
    * r314：reason 标明收尾原因（success-video / success-images / timeout /
    * web-error / dialog-closed），连同耗时和轮询次数一起落一条诊断日志。
@@ -2304,8 +2599,28 @@ export struct ShareParseDialog {
       return;
     }
     this.webSettled = true;
+    if (this.webNavTimer >= 0) {
+      clearTimeout(this.webNavTimer);
+      this.webNavTimer = -1;
+    }
     const elapsed: number = this.webStartAt > 0 ? Date.now() - this.webStartAt : 0;
-    logInfo(`ShareParseWeb settle reason=${reason} elapsed=${elapsed}ms polls=${this.pollCount}` +
+    let nVideo: number = 0;
+    let nImage: number = 0;
+    let nAudio: number = 0;
+    if (result !== null) {
+      for (const c of result.candidates) {
+        if (c.kind === 'video') {
+          nVideo++;
+        } else if (c.kind === 'image') {
+          nImage++;
+        } else if (c.kind === 'audio') {
+          nAudio++;
+        }
+      }
+    }
+    logInfo(`ShareParseWeb settle stage=${this.webDesktopMode ? 'pc_web' : 'wechat_mobile'} ` +
+      `retry=${this.webRetryCount} reason=${reason} elapsed=${elapsed}ms polls=${this.pollCount} ` +
+      `resources video=${nVideo} image=${nImage} audio=${nAudio}` +
       `${this.webSettleBest ? ' best=1' : ''}${this.webSettleLoadedNote}`);
     // r325：本次提取有图被「其他作品链接」规则跳过时，在收尾处落一行最终计数
     // （每轮口径取最大后的全程数，只落一次；恒 0 不落——真机上多图仍出现而这行
@@ -2344,7 +2659,7 @@ export struct ShareParseDialog {
     // r338：图文收尾成功且抠得到作品 id 时，先走 cleanapi 换图再交付（只换结果
     // 里的图片地址，视频不经这里）；抠不到 id 落一行 skipped 立即交付；失败
     // 收尾（超时 / 出错 / 弹窗关闭）不进换图、照旧立即交付。
-    if (reason === 'success-images' && result !== null && !this.webCleanApiDone) {
+    if ((reason === 'success-images' || reason === 'success-mixed') && result !== null && !this.webCleanApiDone) {
       const workId: string = this.cleanApiWorkId();
       if (workId.length === 0) {
         logInfo('ShareParse cleanapi skipped reason=no-id');
@@ -2382,7 +2697,8 @@ export struct ShareParseDialog {
    * 没认出时看目标地址是否带 /note/。
    */
   private douyinFailMessage(): string {
-    if (this.webPageType === 'note' || this.webTargetUrl.indexOf('/note/') >= 0) {
+    if (this.webPageType === 'note' || this.webPageType === 'slides' ||
+      this.webTargetUrl.indexOf('/note/') >= 0 || this.webTargetUrl.indexOf('/slides/') >= 0) {
       return DOUYIN_WEB_FAIL_MESSAGE_NOTE;
     }
     return DOUYIN_WEB_FAIL_MESSAGE;
@@ -2409,8 +2725,19 @@ export struct ShareParseDialog {
    * cleanapi 日志，请求对象用完即销毁，交付至多等这一枪的超时。
    */
   private async runCleanApi(id: string, result: ShareParseResult, deliver: () => void): Promise<void> {
-    const winners: string[] = [];
+    // r623：换图只动图片候选——并存视频/背景音乐单独保留，全量重建时
+    // 拼回尾部，不被 detail 图集整体替换吞掉。
+    const imageCandidates: ShareCandidate[] = [];
+    const extraCandidates: ShareCandidate[] = [];
     for (const c of result.candidates) {
+      if (c.kind === 'image') {
+        imageCandidates.push(c);
+      } else {
+        extraCandidates.push(c);
+      }
+    }
+    const winners: string[] = [];
+    for (const c of imageCandidates) {
       winners.push(c.url);
     }
     let statusText: string = 'err';
@@ -2448,16 +2775,16 @@ export struct ShareParseDialog {
       let applied: number = 0;
       let liveCount: number = 0;
       if (response.responseCode === 200 && outcome.ok) {
-        if (outcome.fullUrls.length > 0 && result.candidates.length > 0) {
+        if (outcome.fullUrls.length > 0 && imageCandidates.length > 0) {
           // r399：detail 图数多于 DOM 赢家——候选整体换成 detail 全量（按 detail
           // 顺序）。与赢家重合的前段沿用赢家的标签/文件名（detail 首图即 DOM 首图，
           // 同一对象），超出部分以首个赢家为模板补齐；平台/Referer 亦沿用赢家口径。
           const rebuilt: ShareCandidate[] = [];
-          const tpl: ShareCandidate = result.candidates[0];
+          const tpl: ShareCandidate = imageCandidates[0];
           for (let j: number = 0; j < outcome.fullUrls.length; j++) {
             let c: ShareCandidate;
-            if (j < result.candidates.length) {
-              c = result.candidates[j];
+            if (j < imageCandidates.length) {
+              c = imageCandidates[j];
             } else {
               c = new ShareCandidate();
               c.kind = tpl.kind;
@@ -2473,14 +2800,17 @@ export struct ShareParseDialog {
             }
             rebuilt.push(c);
           }
+          for (const extra of extraCandidates) {
+            rebuilt.push(extra);
+          }
           result.candidates = rebuilt;
-          fullText = `${rebuilt.length}`;
+          fullText = `${outcome.fullUrls.length}`;
         } else {
-          for (let i: number = 0; i < result.candidates.length; i++) {
-            result.candidates[i].url = outcome.urls[i];
+          for (let i: number = 0; i < imageCandidates.length; i++) {
+            imageCandidates[i].url = outcome.urls[i];
             // r398：实况视频地址平行落到候选（无实况时为空串，不影响原有流程）
-            result.candidates[i].liveVideoUrl = outcome.liveUrls[i] ?? '';
-            if (result.candidates[i].liveVideoUrl.length > 0) {
+            imageCandidates[i].liveVideoUrl = outcome.liveUrls[i] ?? '';
+            if (imageCandidates[i].liveVideoUrl.length > 0) {
               liveCount++;
             }
           }
@@ -2498,10 +2828,23 @@ export struct ShareParseDialog {
     } finally {
       request.destroy();
     }
-    logInfo(`ShareParse cleanapi status=${statusText} code=${codeText} imgs=${imgsText} sub=${subText} live=${liveText} full=${fullText}`);
+    logInfo(`ShareParse stage=cleanapi status=${statusText} code=${codeText} imgs=${imgsText} sub=${subText} live=${liveText} full=${fullText}`);
     // r399pre2：定稿后统一展开实况（换图分支与全量分支都经此处），静图与
     // 视频拆成独立候选行供用户在弹窗里分开选；无实况时原样透传。
-    result.candidates = spExpandLiveCandidates(result.candidates);
+    result.candidates = spDedupeCandidates(spExpandLiveCandidates(result.candidates));
+    let fVideo: number = 0;
+    let fImage: number = 0;
+    let fAudio: number = 0;
+    for (const c of result.candidates) {
+      if (c.kind === 'video') {
+        fVideo++;
+      } else if (c.kind === 'image') {
+        fImage++;
+      } else if (c.kind === 'audio') {
+        fAudio++;
+      }
+    }
+    logInfo(`ShareParse cleanapi final resources video=${fVideo} image=${fImage} audio=${fAudio}`);
     deliver();
   }
 
@@ -2519,6 +2862,8 @@ export struct ShareParseDialog {
     let statusText: string = 'err';
     let codeText: string = '-';
     let built: ShareParseResult | null = null;
+    let detail: Record<string, Object> | null = null;
+    let rescueBgmUrl: string = '';
     const request: http.HttpRequest = http.createHttp();
     try {
       const options: http.HttpRequestOptions = {
@@ -2539,8 +2884,7 @@ export struct ShareParseDialog {
         root = null;
       }
       const rootRec: Record<string, Object> | null = root !== null ? spRecOf(root) : null;
-      const detail: Record<string, Object> | null =
-        rootRec !== null ? spRecOf(rootRec['aweme_detail']) : null;
+      detail = rootRec !== null ? spRecOf(rootRec['aweme_detail']) : null;
       let desc: string = '';
       if (detail !== null && typeof detail['desc'] === 'string') {
         desc = detail['desc'] as string;
@@ -2549,7 +2893,31 @@ export struct ShareParseDialog {
       // 旧版只走 spCleanApiApply（仅认 images），视频作品取不到图直接救不回。
       // 先抠 video.play_addr，能组装成视频就直接交付（playwm → play 无水印同口径）。
       const detailVideo: string = spDetailVideoUrl(root);
-      if (response.responseCode === 200 && detailVideo.startsWith('http')) {
+      // r623：图集与真视频并存（slides）时两者同时交付——先组全量图，
+      // 再把非音频 detail.video 作为 video 候选拼上；只有视频才单独交付。
+      // r624：纯图文（aweme_type=68 / note 页，非 slides）没有主视频，
+      // detail.video 实为背景音乐流——不拼 _视频.mp4，暂存待归 audio。
+      const detailType: Object | undefined = detail !== null ? detail['aweme_type'] : undefined;
+      const pureNoteDetail: boolean = this.webPageType !== 'slides' &&
+        ((typeof detailType === 'number' && (detailType as number) === 68) ||
+          this.webPageType === 'note');
+      const outcome: CleanApiOutcome = spCleanApiApply([], root);
+      if (outcome.code >= 0) {
+        codeText = `${outcome.code}`;
+      }
+      if (response.responseCode === 200 && outcome.ok && outcome.fullUrls.length > 0) {
+        built = ShareParser.douyinNoteResultFromDetail(desc, outcome.fullUrls, outcome.fullLiveUrls);
+        if (built !== null && detailVideo.startsWith('http')) {
+          if (pureNoteDetail) {
+            rescueBgmUrl = detailVideo;
+            codeText = 'note-bgm';
+          } else {
+            spAppendDouyinMixed(built, detailVideo, '', '');
+            codeText = 'mixed';
+          }
+        }
+      }
+      if (built === null && !pureNoteDetail && response.responseCode === 200 && detailVideo.startsWith('http')) {
         const vData: DouyinWebData = new DouyinWebData();
         vData.video = detailVideo;
         vData.title = desc;
@@ -2558,24 +2926,41 @@ export struct ShareParseDialog {
           codeText = 'video';
         }
       }
-      // 视频没拿到（图文作品 / 无 video 节点）再走原来的全量图兜底
-      if (built === null) {
-        const outcome: CleanApiOutcome = spCleanApiApply([], root);
-        if (outcome.code >= 0) {
-          codeText = `${outcome.code}`;
-        }
-        if (response.responseCode === 200 && outcome.ok && outcome.fullUrls.length > 0) {
-          built = ShareParser.douyinNoteResultFromDetail(desc, outcome.fullUrls, outcome.fullLiveUrls);
-        }
-      }
     } catch (e) {
       statusText = `err:${spTrunc(spOneLine((e as Error).message), 60)}`;
     } finally {
       request.destroy();
     }
     if (built !== null && res !== null) {
-      built.candidates = spExpandLiveCandidates(built.candidates);
-      logInfo(`ShareParse cleanapi rescue hit n=${built.candidates.length} status=${statusText} code=${codeText}`);
+      // r621：detail 背景音乐一并交付（图文作品 music.play_url）
+      if (detail !== null || rescueBgmUrl.startsWith('http')) {
+        const music: Record<string, Object> | null = detail !== null ? spRecOf(detail['music']) : null;
+        const playUrl: Record<string, Object> | null = music !== null ? spRecOf(music['play_url']) : null;
+        let musicUrl: string = '';
+        const mList: Object[] | null = playUrl !== null ? spArrOf(playUrl['url_list']) : null;
+        if (mList !== null) {
+          for (const e of mList) {
+            if (typeof e === 'string' && (e as string).startsWith('http')) {
+              musicUrl = e as string;
+              break;
+            }
+          }
+        }
+        if (musicUrl.length === 0 && playUrl !== null && typeof playUrl['uri'] === 'string' &&
+          (playUrl['uri'] as string).startsWith('http')) {
+          musicUrl = playUrl['uri'] as string;
+        }
+        if (!musicUrl.startsWith('http') && rescueBgmUrl.startsWith('http')) {
+          musicUrl = rescueBgmUrl;
+          logInfo(`ShareParse stage=cleanapi BGM reclassified kind=audio url=${spTrunc(musicUrl, 120)}`);
+        }
+        if (musicUrl.startsWith('http')) {
+          built.candidates.push(spDouyinMusicCandidate(built, musicUrl,
+            music !== null && typeof music['title'] === 'string' ? music['title'] as string : ''));
+        }
+      }
+      built.candidates = spDedupeCandidates(spExpandLiveCandidates(built.candidates));
+      logInfo(`ShareParse stage=cleanapi rescue hit n=${built.candidates.length} status=${statusText} code=${codeText}`);
       // r638：视频直取只有 1 个候选，文案按候选 kind 分清「个/张」，不再一律报「张」
       const unit: string = built.candidates.length > 0 && built.candidates[0].kind === 'video' ? '个' : '张';
       logWarn(`抖音页面解析成功(cleanapi兜底): ${built.title}，共 ${built.candidates.length} ${unit}`);
@@ -2588,7 +2973,7 @@ export struct ShareParseDialog {
       res(built);
       return;
     }
-    logInfo(`ShareParse cleanapi rescue miss status=${statusText} code=${codeText}`);
+    logInfo(`ShareParse stage=cleanapi rescue miss status=${statusText} code=${codeText}`);
     deliver();
   }
 
@@ -3007,8 +3392,17 @@ export struct ShareParseDialog {
       }, 500);
       this.twDeadlineTimer = setTimeout(() => {
         if (!this.twSettled) {
-          // r507：硬截止时 gate 还盖着（12 秒分支没赶上收尾）同样按 gate 定性，不给泛化文案
-          if (this.twGateLogged.length > 0) {
+          // r625：硬截止先交付已抓到的最佳快照（免登录线索优先），无快照才按 gate 定性
+          if (this.twBestResult !== null) {
+            const best: ShareParseResult = this.twBestResult;
+            const hasVideo: boolean = best.candidates.some((c: ShareCandidate): boolean => c.kind === 'video');
+            const hasImage: boolean = best.candidates.some((c: ShareCandidate): boolean => c.kind === 'image');
+            const kind: string = hasVideo && hasImage ? 'mixed' : (hasVideo ? 'video' : 'images');
+            this.logTwRenderHit(kind, best.candidates.length,
+              this.twGateLogged.length > 0 ? `gate-bypass-${this.twGateLogged}` : '');
+            this.twSettleBest = true;
+            this.settleTwWeb(best, null, 'success-best');
+          } else if (this.twGateLogged.length > 0) {
             this.logTwRenderHit('error', 0, `gate-${this.twGateLogged}`);
             this.settleTwWeb(null, new Error(this.twGateFailMessage(this.twGateLogged)),
               `blocked-gate-${this.twGateLogged}`);
@@ -3712,11 +4106,12 @@ export struct ShareParseDialog {
    * 后）→ 纯视频立即收尾、图文 / 混合等候选签名连续两轮一致且已过
    * 2.5 秒再收尾 → 页面自渲染错误文案连续两轮按页错收尾 → 12 秒上
    * 限（有最佳快照按快照交付，否则按 stage 失败）。
-   * r507：gate（sensitive / login）在场时上面所有成功 / 页错收尾全
-   * 部封死——gate 盖着时收集到的图是警告的模糊占位图（r506 真机假
-   * 成功定性），只继续发确认钮点击与轮询，也不更新最佳快照、候选签
-   * 名清零；12 秒上限 gate 还在 → 按 gate 类别给专用失败文案收尾
-   * （reason=blocked-gate-<gate>）。gate 解除后的帧按原口径走。登录
+   * r625：gate（sensitive / login）在场改免登录直下优先——已组装出
+   * twimg 直链 / 可用原图线索即放行成功收尾（reason 带 gate-bypass，
+   * 图片线索先让 reveal probe 点钮防 r506 模糊占位假成功）；零可用
+   * 线索才封死成功收尾、只继续点钮与轮询，12 秒上限按 gate 类别给
+   * 专用失败文案（reason=blocked-gate-<gate>），有最佳快照先交付。
+   * gate 解除后的帧按原口径走。登录
    * 墙在加载早期可能闪现（无 article 时误判），只在上限那一帧仍在
    * 场才算数、不会误杀正常渲染。
    * r509：auth=logged-out 连 3 轮且（gate 在场或本轮毫无媒体信号）
@@ -3822,10 +4217,25 @@ export struct ShareParseDialog {
             this.twRevealInFlight = false;
           }
         }
-        // 本轮组装（有结果就更新最佳快照与候选签名）。r507：gate 在场
-        // 强制不组装（result=null 连带签名清零、快照不更新）——gate 盖着
-        // 时页面里只有警告的模糊占位图，组装出来就是 r506 的假成功
-        const result: ShareParseResult | null = gated ? null : ShareParser.twitterWebResult(data);
+        // 本轮组装（有结果就更新最佳快照与候选签名）。r625 免登录直下
+        // 优先：gate 在场也先组装判线索——video.twimg.com 直链（元素 /
+        // perf / 脚本扫描组装出的 video 候选）是真直链、gate 盖不住，
+        // 有即放行；只有 pbs 图片时，若 reveal 钮还没点过先让 probe 点
+        // 钮揭开（防 r506 模糊占位假成功），探不到钮 / 已点过 gate 仍在
+        // 才放行原图候选。零可用线索 result=null，签名清零、快照不更
+        // 新，后面登录墙 / gate 定性收尾照旧。
+        const assembled: ShareParseResult | null = ShareParser.twitterWebResult(data);
+        const assembledVideo: boolean = assembled !== null &&
+          assembled.candidates.some((c: ShareCandidate): boolean => c.kind === 'video');
+        const assembledImage: boolean = assembled !== null &&
+          assembled.candidates.some((c: ShareCandidate): boolean => c.kind === 'image');
+        const gatedUsable: boolean = gated && assembled !== null &&
+          (assembledVideo || (assembledImage && (!data.revealGate || this.twRevealClicked)));
+        if (gatedUsable && assembled !== null) {
+          logInfo(`ShareParseWeb tw web gate bypass gate=${data.gate} candidates=${assembled.candidates.length} ` +
+            `video=${assembledVideo ? 1 : 0} image=${assembledImage ? 1 : 0} auth=${authShown}`);
+        }
+        const result: ShareParseResult | null = (gated && !gatedUsable) ? null : assembled;
         if (result !== null) {
           this.twBestResult = result;
           const sig: string = result.candidates.map((c: ShareCandidate): string => c.url).join('|');
@@ -3834,17 +4244,18 @@ export struct ShareParseDialog {
           const imgCount: number = result.candidates.length - videoCount;
           if (hasVideo && data.images.length === 0) {
             // 纯视频：媒体齐了（图片一张都没有），立即收尾
-            this.logTwRenderHit('video', result.candidates.length);
+            this.logTwRenderHit('video', result.candidates.length, gated ? `gate-bypass-${data.gate}` : '');
             logWarn(`推特页面解析成功: ${result.title}，${result.candidates.length} 个媒体`);
-            this.settleTwWeb(result, null, 'success-video');
+            this.settleTwWeb(result, null, gated ? 'success-video-gate-bypass' : 'success-video');
             return;
           }
           if (sig === this.twPrevKey && elapsed >= 2500) {
             // 图文 / 混合：候选连续两轮一致且已过 2.5 秒，判定稳定收尾
             const kind: string = hasVideo ? 'mixed' : 'images';
-            this.logTwRenderHit(kind, result.candidates.length);
+            this.logTwRenderHit(kind, result.candidates.length, gated ? `gate-bypass-${data.gate}` : '');
             logWarn(`推特页面解析成功: ${result.title}，${result.candidates.length} 个媒体`);
-            this.settleTwWeb(result, null, hasVideo ? 'success-mixed' : 'success-images');
+            this.settleTwWeb(result, null,
+              gated ? `success-${kind}-gate-bypass` : (hasVideo ? 'success-mixed' : 'success-images'));
             return;
           }
           this.twPrevKey = sig;
@@ -3875,7 +4286,8 @@ export struct ShareParseDialog {
         if (this.twLoggedOutStreak >= 3) {
           const noMedia: boolean = result === null && kept.length === 0 &&
             data.video.length === 0 && data.perfVideos.length === 0 && data.stateVideoUrls.length === 0;
-          if (gated || noMedia) {
+          // r625：有可用线索（gatedUsable / 已组装结果 / 最佳快照）不走登录墙，先走候选下载
+          if ((gated && !gatedUsable && this.twBestResult === null) || noMedia) {
             logInfo(`ShareParseWeb tw web login wall streak=${this.twLoggedOutStreak} poll=${this.twPollCount} ` +
               `gate=${data.gate.length > 0 ? data.gate : '-'}`);
             this.logTwRenderHit('error', 0, 'login-wall');
@@ -3885,18 +4297,18 @@ export struct ShareParseDialog {
         }
         // 12 秒上限：gate 还在按 gate 定性失败；有最佳快照按快照交付，否则按 stage 失败
         if (elapsed >= 12000) {
-          if (gated) {
-            this.logTwRenderHit('error', 0, `gate-${data.gate}`);
-            this.settleTwWeb(null, new Error(this.twGateFailMessage(data.gate)), `blocked-gate-${data.gate}`);
-          } else if (this.twBestResult !== null) {
+          if (this.twBestResult !== null) {
             const best: ShareParseResult = this.twBestResult;
             const hasVideo: boolean = best.candidates.some((c: ShareCandidate): boolean => c.kind === 'video');
             const hasImage: boolean = best.candidates.some((c: ShareCandidate): boolean => c.kind === 'image');
             const kind: string = hasVideo && hasImage ? 'mixed' : (hasVideo ? 'video' : 'images');
-            this.logTwRenderHit(kind, best.candidates.length);
+            this.logTwRenderHit(kind, best.candidates.length, gated ? `gate-bypass-${data.gate}` : '');
             logWarn(`推特页面解析成功: ${best.title}，${best.candidates.length} 个媒体`);
             this.twSettleBest = true;
-            this.settleTwWeb(best, null, 'success-best');
+            this.settleTwWeb(best, null, gated ? 'success-best-gate-bypass' : 'success-best');
+          } else if (gated) {
+            this.logTwRenderHit('error', 0, `gate-${data.gate}`);
+            this.settleTwWeb(null, new Error(this.twGateFailMessage(data.gate)), `blocked-gate-${data.gate}`);
           } else {
             this.logTwRenderHit('timeout', 0, this.twSawRender ? 'no-media' : 'no-render');
             this.settleTwWeb(null, new Error(TW_WEB_FAIL_MESSAGE), 'timeout');
@@ -4191,9 +4603,22 @@ export struct ShareParseDialog {
     if (this.webSettled || !this.webActive) {
       return;
     }
+    // r621：重载/切桌面页后等新页面 onPageEnd 再检测——旧 DOM 还在时轮询
+    // 只会读到墙页错误文本误判 page-error（auto-reload 抢跑根因）。8 秒还没
+    // 等到 pageEnd 则兜底放行（导航异常时不挂死，总截止仍在）。
+    if (this.webAwaitPageEnd) {
+      if (Date.now() - this.webNavIssuedAt < 8000) {
+        return;
+      }
+      this.webAwaitPageEnd = false;
+      logInfo('ShareParseWeb await pageEnd timeout, resume polling');
+    }
+    const gen: number = this.webNavGen;
     try {
       this.webController.runJavaScript(DOUYIN_POLL_SCRIPT).then((raw: string) => {
-        if (this.webSettled) {
+        // r621：在途轮询的回包若已跨代次（期间发了重载/切页）或仍在等新
+        // pageEnd，整包丢弃——它读的是旧页面。
+        if (this.webSettled || gen !== this.webNavGen || this.webAwaitPageEnd) {
           return;
         }
         // 与 BrowserLite collectDomVideoSources 同一套解包：字符串结果会被再包一层引号
@@ -4275,20 +4700,7 @@ export struct ShareParseDialog {
         // r317：pageEnd 可能迟到（r316 真机上内容先于最终 pageEnd 可读），轮询里
         // 再用 getUrl 补认一次页面类型——当前地址一落到 /share/video|note/ 就更新。
         try {
-          const curUrl: string = this.webController.getUrl();
-          let t: string = '';
-          if (curUrl.indexOf('/share/video/') >= 0) {
-            t = 'video';
-          } else if (curUrl.indexOf('/share/note/') >= 0) {
-            t = 'note';
-          }
-          if (t.length > 0 && t !== this.webPageType) {
-            this.webPageType = t;
-            if (!this.webPageTypeLogged) {
-              this.webPageTypeLogged = true;
-              logInfo(`ShareParseWeb pageType=${this.webPageType}`);
-            }
-          }
+          this.noteDouyinPageType(this.webController.getUrl());
         } catch (e) {
           // 读不到当前地址就沿用 pageEnd 认的类型
         }
@@ -4304,14 +4716,76 @@ export struct ShareParseDialog {
           if (cur === '' || cur === 'about:blank') {
             this.webReloadIssued = true;
             logInfo('ShareParseWeb reload issued');
+            this.beginDouyinNav(this.webTargetUrl, false);
+          }
+        }
+        // r622/r623：图集判定——pageType note/slides / aweme_type=68 / 路由图集
+        // 在手即图集类，禁止 success-video 抢跑丢图片，也不再挡图文收尾分支；
+        // 背景音乐归 audio，并存的真视频流归 video 候选与图集同时交付。
+        const noteLike: boolean = this.webPageType === 'note' || this.webPageType === 'slides' ||
+          data.awemeType === 68 || data.routerImages.length > 0;
+        const effHasVideo: boolean = data.hasVideo && !noteLike;
+        let musicUrl: string = data.routerMusic.startsWith('http') ? data.routerMusic : data.music;
+        if (!musicUrl.startsWith('http') && ShareParser.isDouyinAudioUrl(data.video)) {
+          musicUrl = ShareParser.sanitizeDouyinPlayUrl(data.video).length > 0 ?
+            ShareParser.sanitizeDouyinPlayUrl(data.video) : data.video;
+          const vidAt: number = musicUrl.indexOf('video_id=');
+          if (vidAt >= 0) {
+            musicUrl = musicUrl.substring(vidAt + 9).split('&')[0];
             try {
-              this.webController.loadUrl(this.webTargetUrl);
+              musicUrl = decodeURIComponent(musicUrl);
             } catch (e) {
-              logWarn(`抖音解析 Web 重发加载失败: ${(e as Error).message}`);
+              // 解不开按原文
             }
           }
         }
-        const vResult: ShareParseResult | null = ShareParser.douyinVideoResultFromWeb(data);
+        // r623：图集类并存真视频——DOM 直链优先，其次 perf 探针、路由
+        // detail.video；音频/畸形 play 地址经净化拒绝（背景音乐不冒充视频）。
+        // r624：纯图文（note / aweme_type=68，非 slides）没有主视频，页面
+        // <video> 与 detail.video 挂的都是背景音乐流（常为无扩展名音频
+        // 直链，靠扩展名判不出来）——绝不组装 _视频.mp4：尚无音乐候选时
+        // 改归 audio，已有音乐候选则丢弃这条重复流。实况照片视频走
+        // images[].video 独立展开，与主视频流同址时也不重复交付。
+        const pureNote: boolean = this.webPageType !== 'slides' &&
+          (this.webPageType === 'note' || data.awemeType === 68);
+        let mixedVideoUrl: string = '';
+        if (noteLike) {
+          const mixedSources: string[] = [data.video, data.perf, data.routerVideo];
+          for (const src of mixedSources) {
+            if (src.startsWith('http') && !ShareParser.isDouyinAudioUrl(src)) {
+              const cleanSrc: string = ShareParser.sanitizeDouyinPlayUrl(src);
+              if (cleanSrc.startsWith('http')) {
+                if (pureNote) {
+                  let isLiveDup: boolean = false;
+                  for (const lv of data.routerLive) {
+                    if (ShareParser.sameDouyinMediaUrl(cleanSrc, lv)) {
+                      isLiveDup = true;
+                      break;
+                    }
+                  }
+                  if (!isLiveDup && !musicUrl.startsWith('http')) {
+                    musicUrl = cleanSrc;
+                  }
+                } else {
+                  mixedVideoUrl = cleanSrc;
+                }
+                break;
+              }
+            }
+          }
+        }
+        // r623：额外等待仅限 slides/note 未拿全——video 元素已挂载（hv=1）
+        // 但真视频直链还没到时，图集结算多等一轮短轮询（至多一轮）；普通
+        // 视频快速结算与已拿全的图集都不加等待。
+        let holdGallery: boolean = false;
+        if (noteLike && !pureNote && data.hasVideo && mixedVideoUrl.length === 0 &&
+          !this.webGalleryPendingWaited) {
+          this.webGalleryPendingWaited = true;
+          holdGallery = true;
+          logInfo('ShareParseWeb gallery hold one poll: video element pending url');
+        }
+        const vResult: ShareParseResult | null = noteLike ? null :
+          ShareParser.douyinVideoResultFromWeb(data);
         if (vResult !== null) {
           this.logRenderHit('video', data.video);
           logWarn(`抖音页面解析成功: ${vResult.title}`);
@@ -4320,7 +4794,7 @@ export struct ShareParseDialog {
         }
         // r314 旁路：video 没给直链（空或 blob）但性能条目里探到疑似视频文件，
         // 直接把探针地址当视频地址收下（组装仍走 douyinVideoResultFromWeb 同一条路）
-        if (data.perf.startsWith('http')) {
+        if (!noteLike && data.perf.startsWith('http') && !ShareParser.isDouyinAudioUrl(data.perf)) {
           logInfo(`ShareParseWeb perf accepted url=${spTrunc(data.perf, 120)}`);
           const perfData: DouyinWebData = new DouyinWebData();
           perfData.video = data.perf;
@@ -4333,6 +4807,22 @@ export struct ShareParseDialog {
             this.logRenderHit('data', data.perf);
             logWarn(`抖音页面解析成功(性能条目): ${pResult.title}`);
             this.settleDouyinWeb(pResult, null, 'success-video');
+            return;
+          }
+        }
+        // r621：桌面页路由数据图集——_ROUTER_DATA/RENDER_DATA 里是作品本体
+        // 全量图（无水印优先、实况平行），拿到即收尾，不等 DOM 稳定判定；
+        // 图已是干净版，标记 cleanapi 已跑跳过换图（省一枪超时等待），实况
+        // 先展开成独立行。视频页不走这里（封面图不冒充图文）。
+        if (data.routerImages.length > 0 && this.webPageType !== 'video' && !holdGallery) {
+          const rResult: ShareParseResult | null = ShareParser.douyinNoteResultFromDetail(
+            data.desc.length > 0 ? data.desc : data.title, data.routerImages, data.routerLive);
+          if (rResult !== null) {
+            this.webCleanApiDone = true;
+            spAppendDouyinMixed(rResult, mixedVideoUrl, musicUrl, data.routerMusicTitle);
+            rResult.candidates = spDedupeCandidates(spExpandLiveCandidates(rResult.candidates));
+            logWarn(`抖音页面解析成功(桌面路由图文): ${rResult.title}，共 ${rResult.candidates.length} 个资源`);
+            this.settleDouyinWeb(rResult, null, spDouyinSettleReason(rResult));
             return;
           }
         }
@@ -4353,8 +4843,10 @@ export struct ShareParseDialog {
         // htmlLen 冻结那几轮；墙页是抖音随机风控，早一拍重载就能早一拍拿到正常页。
         const wallDecisive: boolean = data.pageText.indexOf('请尝试在抖音内观看') >= 0 ||
           data.pageText.indexOf('抱歉出错了') >= 0;
-        const wallCond: boolean = errMarker.length > 0 && !data.hasVideo &&
-          !data.video.startsWith('http') && !data.perf.startsWith('http') &&
+        const wallCond: boolean = errMarker.length > 0 && !effHasVideo &&
+          !(data.video.startsWith('http') && !noteLike &&
+            !ShareParser.isDouyinAudioUrl(data.video)) &&
+          !data.perf.startsWith('http') &&
           data.imagesAll.length === 0 && (errFrozen || wallDecisive) &&
           ShareParser.douyinImageResultFromWeb(data) === null;
         if (wallCond) {
@@ -4365,27 +4857,56 @@ export struct ShareParseDialog {
           // 总时限仍受原 25 秒 deadline 约束，不会因重载无限拖延。
           if (!this.webWallRetried) {
             this.webWallRetried = true;
-            logInfo(`ShareParse douyin wall page detected, auto-reload once pageText=${spTrunc(spOneLine(data.pageText), 120)}`);
-            this.webErrorStreak = 0;
-            this.webPrevHtmlLen = -999;
-            this.webPageTextLast = '';
-            this.webRenderHitLogged = false;
-            this.webPageType = 'unknown';
-            this.webPageTypeLogged = false;
-            this.webNoVideoStreak = 0;
-            this.webTapIssued = false;
-            this.webPrevImgsAll = [];
-            this.webBestImgsAll = [];
+            this.webRetryCount++;
+            logInfo(`ShareParse stage=wechat_mobile event=wall retry=${this.webRetryCount} waitMs=1000 ` +
+              `pageText=${spTrunc(spOneLine(data.pageText), 120)}`);
+            this.webPageType = spDouyinPageType(this.webLastPageEndUrl).length > 0 ?
+              spDouyinPageType(this.webLastPageEndUrl) : 'unknown';
+            this.webPageTypeLogged = this.webPageType !== 'unknown';
             const bustUrl: string = this.webTargetUrl +
               (this.webTargetUrl.indexOf('?') >= 0 ? '&' : '?') + '_wr=' + Date.now();
-            try {
-              this.webController.loadUrl(bustUrl);
-            } catch (e) {
-              logWarn(`抖音墙页自动重载失败: ${(e as Error).message}`);
+            // r621：风控墙先等 1000ms（800-1200 区间）再真重载——等待期先置
+            // await+递增代次挡住轮询/旧回包，到点经 beginDouyinNav 换页并
+            // 等新 onPageEnd 再检测，auto-reload 不再被抢跑误杀。
+            this.webNavGen++;
+            this.webAwaitPageEnd = true;
+            this.webNavIssuedAt = Date.now();
+            this.resetDouyinPhase();
+            if (this.webNavTimer >= 0) {
+              clearTimeout(this.webNavTimer);
             }
+            this.webNavTimer = setTimeout(() => {
+              this.webNavTimer = -1;
+              if (!this.webSettled) {
+                this.beginDouyinNav(bustUrl, false);
+              }
+            }, 1000);
             return;
           }
-          // r637：重载后仍判墙页即收尾——已给过第二次机会，一次命中就定性，不再干等。
+          // r621：重载后仍是墙页——先切桌面 UA 详情页（douyin.com/note|video/
+          // <id>，路由数据/DOM 提取），桌面页也失败才 page-error 收尾走
+          // cleanapi 兜底，不再直接把希望压在 cleanapi 一枪上。
+          if (!this.webDesktopTried) {
+            const workId: string = this.cleanApiWorkId();
+            // r623：slides 桌面兜底走 note 详情页，pageType 保持 slides 不降级
+            let kind: string = this.webPageType === 'slides' ? 'note' : this.webPageType;
+            if (kind !== 'note' && kind !== 'video') {
+              kind = this.webTargetUrl.indexOf('/video/') >= 0 ||
+                this.webLastPageEndUrl.indexOf('/video/') >= 0 ? 'video' : 'note';
+            }
+            if (workId.length > 0) {
+              this.webDesktopTried = true;
+              this.webExpectVideo = kind === 'video' && this.webPageType !== 'slides';
+              if (this.webPageType !== 'slides') {
+                this.webPageType = kind;
+              }
+              this.webRetryCount++;
+              logInfo(`ShareParse stage=pc_web retry=${this.webRetryCount} kind=${kind} id=${workId}`);
+              this.beginDouyinNav(`https://www.douyin.com/${kind}/${workId}`, true);
+              return;
+            }
+          }
+          // 重载+桌面页都给过机会仍判墙页，一次命中就定性收尾（cleanapi 兜底）。
           if (this.webErrorStreak >= 1) {
             logInfo(`ShareParse douyin pageText=${spTrunc(spOneLine(data.pageText), 200)}`);
             this.logRenderHit('error', '');
@@ -4420,8 +4941,8 @@ export struct ShareParseDialog {
         // r319 安全阀：15 秒还没等到「图集 + 页面双稳」，但手里已有见过的最大
         // 图集——用最佳快照收尾，不再干等到 25 秒超时（真一张都没有的仍走超时
         // 失败）。只走图文路（note / unknown、无 video 元素），视频路不经这里。
-        if (!data.hasVideo && this.webPageType !== 'video' &&
-          Date.now() - this.webStartAt >= 15000 && this.webBestImgsAll.length > 0) {
+        if (!effHasVideo && this.webPageType !== 'video' &&
+          Date.now() - this.webPhaseStartAt >= 15000 && this.webBestImgsAll.length > 0) {
           const bestData: DouyinWebData = new DouyinWebData();
           bestData.title = data.title;
           bestData.desc = data.desc;
@@ -4435,7 +4956,8 @@ export struct ShareParseDialog {
             logInfo(`ShareParseWeb struct drop n=${this.webStructDropMax} kept=${bResult.candidates.length}`);
             logInfo(`ShareParseWeb scriptids n=${this.webBestScriptIds} drop=${this.webBestScriptDrop}`);
             this.webSettleLoadedNote = ` loaded=${spLoadedCount(this.webBestFps)}/${this.webBestImgsAll.length}`;
-            this.settleDouyinWeb(bResult, null, 'success-images');
+            spAppendDouyinMixed(bResult, mixedVideoUrl, musicUrl, data.routerMusicTitle);
+            this.settleDouyinWeb(bResult, null, spDouyinSettleReason(bResult));
             return;
           }
         }
@@ -4448,12 +4970,15 @@ export struct ShareParseDialog {
         // 让 htmlLen 变化，稳定性被清零，白等到 poll#8 约 3.5s 才收尾。降到 2.4s
         // 让已稳定的 poll#6 直接收尾，省约 1s。保留 2.4s 下限 + 双稳判定不变，
         // 仍挡得住 r331 那种「首图平台期、后面才补齐全图」的误收。
-        if (!data.hasVideo && Date.now() - this.webStartAt >= 2400 && this.webPageType !== 'video') {
+        if (!effHasVideo && Date.now() - this.webPhaseStartAt >= 2400 && this.webPageType !== 'video') {
           if (data.imagesAll.length > 0) {
             // r318：DOM 里有全量图集时以它为准——懒加载可能还在往 DOM 里补图，
             // 须连续两轮逐项不变（稳定）才用 imgsAll 收尾；还没稳定本轮不收尾，
             // 也不回退老规则（老规则只认已真加载的大图，会先把首图误收走）。
-            if (imgsAllStable) {
+            // r621：放宽首次结算——图集+页面双稳须连续两轮成立（共三轮
+            // 逐项不变）才收尾，防懒加载半成品 DOM 在平台期被误收。
+            this.webStableStreak = imgsAllStable ? this.webStableStreak + 1 : 0;
+            if (imgsAllStable && this.webStableStreak >= 2 && !holdGallery) {
               const allData: DouyinWebData = new DouyinWebData();
               allData.title = data.title;
               allData.desc = data.desc;
@@ -4466,14 +4991,17 @@ export struct ShareParseDialog {
                 logInfo(`ShareParseWeb struct drop n=${this.webStructDropMax} kept=${aResult.candidates.length}`);
                 logInfo(`ShareParseWeb scriptids n=${this.webScriptIdsLast} drop=${this.webScriptDropMax}`);
                 this.webSettleLoadedNote = ` loaded=${loadedNow}/${data.imagesAll.length}`;
-                this.settleDouyinWeb(aResult, null, 'success-images');
+                spAppendDouyinMixed(aResult, mixedVideoUrl, musicUrl, data.routerMusicTitle);
+                this.settleDouyinWeb(aResult, null, spDouyinSettleReason(aResult));
               }
             }
           } else {
-            const iResult: ShareParseResult | null = ShareParser.douyinImageResultFromWeb(data);
+            const iResult: ShareParseResult | null = holdGallery ? null :
+              ShareParser.douyinImageResultFromWeb(data);
             if (iResult !== null) {
-              logWarn(`抖音页面解析成功(图文): ${iResult.title}，共 ${iResult.candidates.length} 张`);
-              this.settleDouyinWeb(iResult, null, 'success-images');
+              spAppendDouyinMixed(iResult, mixedVideoUrl, musicUrl, data.routerMusicTitle);
+              logWarn(`抖音页面解析成功(图文): ${iResult.title}，共 ${iResult.candidates.length} 个资源`);
+              this.settleDouyinWeb(iResult, null, spDouyinSettleReason(iResult));
             }
           }
         }
@@ -4481,13 +5009,29 @@ export struct ShareParseDialog {
         // r319：连本轮 htmlLen 一起记，下一轮双稳判定用
         this.webPrevImgsAll = data.imagesAll.slice();
         this.webPrevHtmlLen = data.htmlLen;
+        // r623：slides/note 只有真视频、图集始终没提取到——等满 6 秒确认
+        // 图片确实不在后单独交付视频（+音乐），不干等 25 秒超时丢视频。
+        if (!this.webSettled && noteLike && mixedVideoUrl.length > 0 &&
+          data.routerImages.length === 0 && data.imagesAll.length === 0 &&
+          Date.now() - this.webPhaseStartAt >= 6000 &&
+          ShareParser.douyinImageResultFromWeb(data) === null) {
+          const onlyResult: ShareParseResult = new ShareParseResult();
+          onlyResult.platform = '抖音';
+          onlyResult.referer = 'https://www.douyin.com/';
+          onlyResult.title = data.title.length > 0 ? data.title :
+            (data.desc.length > 0 ? data.desc : '抖音作品');
+          spAppendDouyinMixed(onlyResult, mixedVideoUrl, musicUrl, data.routerMusicTitle);
+          logWarn(`抖音页面解析成功(图集类仅视频): ${onlyResult.title}`);
+          this.settleDouyinWeb(onlyResult, null, spDouyinSettleReason(onlyResult));
+          return;
+        }
         // r496：视频轨渲染等待上限 12 秒——走到这里说明本轮已把旧提取路径
         // （video 元素 / 性能探针 / 图文门）完整跑过一遍仍无果，这轮就是超时
         // 后的兜底一试，再失败。只管视频轨（目标地址带 /video/、已认出
         // video 页、或已有 video 元素）；图文轨继续走 15 秒阀门与 25 秒
         // 总截止，不受这条影响。页面文本带错误标记时报错带原话，否则旧文案。
-        if (!this.webSettled && Date.now() - this.webStartAt >= 12000 &&
-          (this.webExpectVideo || this.webPageType === 'video' || data.hasVideo)) {
+        if (!this.webSettled && Date.now() - this.webPhaseStartAt >= 12000 &&
+          (this.webExpectVideo || this.webPageType === 'video' || effHasVideo)) {
           this.logRenderHit('timeout', '');
           let failMsg: string = DOUYIN_WEB_FAIL_MESSAGE;
           if (spDouyinErrorMarker(this.webPageTextLast).length > 0) {
@@ -4575,18 +5119,16 @@ export struct ShareParseDialog {
           }
           // r317：按落点地址认页面类型（跟跳终点才是 /share/video|note/ 的真地址）；
           // 只认 http 地址，about:blank 不算。类型随后续 pageEnd 更新，日志只记第一次。
+          // r621：换页等待的新页面到达——落点带作品路径（分享页/桌面详情页）
+          // 才解除等待并以此刻为阶段起点；中间重定向页不解除，免得旧判定抢跑。
+          if (this.webAwaitPageEnd && event.url.startsWith('http') &&
+            spDouyinPageType(event.url).length > 0) {
+            this.webAwaitPageEnd = false;
+            this.webPhaseStartAt = Date.now();
+            logInfo(`ShareParseWeb pageEnd await cleared gen=${this.webNavGen}`);
+          }
           if (event.url.startsWith('http')) {
-            if (event.url.indexOf('/share/video/') >= 0) {
-              this.webPageType = 'video';
-            } else if (event.url.indexOf('/share/note/') >= 0) {
-              this.webPageType = 'note';
-            } else {
-              this.webPageType = 'unknown';
-            }
-            if (!this.webPageTypeLogged) {
-              this.webPageTypeLogged = true;
-              logInfo(`ShareParseWeb pageType=${this.webPageType}`);
-            }
+            this.noteDouyinPageType(event.url);
           }
           this.pollDouyinWeb();
           // r498：小红书提取进行中时顺带触发一轮小红书轮询（未在提取时
@@ -4793,6 +5335,11 @@ export struct ShareResultDialog {
   @Builder
   candidateRow(i: number) {
     Row({ space: 8 }) {
+      // r621：图集弹窗预览——图片候选行首显缩略图（单张/全部下载按钮不变）
+      if (this.result.candidates[i].kind === 'image') {
+        Image(this.result.candidates[i].url).width(44).height(44).borderRadius(8)
+          .objectFit(ImageFit.Cover)
+      }
       Text(this.result.candidates[i].label).fontSize(15).fontColor(Theme.text()).layoutWeight(1)
         .maxLines(1).textOverflow({ overflow: TextOverflow.Ellipsis })
       Button(this.added[i] ? '已添加' : '下载').border({ width: 1, color: Theme.controlBorder() })

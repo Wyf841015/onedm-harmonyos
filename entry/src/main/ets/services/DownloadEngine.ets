@@ -25,6 +25,7 @@ import { DownloadTaskInfo, ProgressEvent, SegmentInfo, SegmentStatus, TaskStatus
 import { DownloadStore } from './DownloadStore';
 import { HlsDownloader, ERR_HOST_BUSY } from './HlsDownloader';
 import { DashDownloader } from './DashDownloader';
+import { TempDirs } from './TempDirs';
 import { isDashContentType, isMpdUrl, looksLikeMpdText } from './MpdParser';
 import { SniffBackgroundKeepAlive } from './SniffBackgroundKeepAlive';
 import { BrowserGateHosts } from './BrowserGateHosts';
@@ -33,6 +34,8 @@ import { SpeedLimiter } from './SpeedLimiter';
 import { DownloadNotifier } from './DownloadNotifier';
 import { categoryOfFile, ensureDir, extOfFile, findUnsafeZipEntry, parentDirOf, uniqueDirPath, uniqueFilePath, unzipZipTo } from './FilePostProcess';
 import { BackgroundRunner } from './BackgroundRunner';
+import { CdpFetcher, CapturedPlaylist } from './CdpFetcher';
+import { CdpPassiveSniffer } from './CdpPassiveSniffer';
 import { MediaHelper } from './MediaHelper';
 import { MediaConverter } from './MediaConverter';
 import promptAction from '@ohos.promptAction';
@@ -138,6 +141,13 @@ export class DownloadEngine {
    * 只清一次（首次真切网照清），叫醒重试不受影响 */
   private lastPoolClearAt: number = 0;
   private retryTimers: Map<string, number> = new Map<string, number>();
+  /** r629：自动重试 Regrab 在途任务（保活判据 + 防重入）。 */
+  private autoRegrabInFlight: Set<string> = new Set<string>();
+  /** r636：后处理在途任务（FFmpeg 合并/转码/移动/相册登记/去重搬移）。
+   * 任务进后处理前状态已切 COMPLETED，refreshBackgroundState 只数
+   * DOWNLOADING/QUEUED 时，多任务并行下另一个任务收尾触发 refresh
+   * 会误判无活动、提前 stopBackgroundRunning，大文件收尾被后台冻结。 */
+  private postProcessInFlight: Set<string> = new Set<string>();
   private tasks: Map<string, DownloadTaskInfo> = new Map<string, DownloadTaskInfo>();
   private running: Set<string> = new Set<string>();
   private pauseFlags: Set<string> = new Set<string>();
@@ -179,6 +189,10 @@ export class DownloadEngine {
    * 界面逐片涨、不等下一批写盘事件才跳 */
   private pendingEmitTimers: Map<string, number> = new Map<string, number>();
   private lastEmitBytes: Map<string, number> = new Map<string, number>();
+  /** r630：恢复态置位时的已下载字节基线（任务 id → 字节）。重拉进入
+   * DOWNLOADING 后字节真实越过基线 = 已正常拉取，恢复态立即退出；
+   * 整任务重下字节先回落时基线跟随回落，重新增长即退出。 */
+  private recoveryBaselineBytes: Map<string, number> = new Map<string, number>();
   /** 通知进度单调地板（任务 id → 已发最高百分比）：暂存/接管口径切换、
    * 字节重锚都不得让通知百分比回退；进度单位（到手片数/已下字节）真正
    * 变小（整任务重下/清单变更重置）时才清地板，见 notifyBasis。 */
@@ -235,6 +249,8 @@ export class DownloadEngine {
     // r539：全局「浏览器门」host 标记存储同处初始化（落盘在 filesDir，
     // 与 speed-history 同口径；HlsDownloader 与抓取侧共用）
     BrowserGateHosts.init(context);
+    // r631：临时文件根目录注入（filesDir/download-temp/<类型>/<taskId>）
+    TempDirs.init(context.filesDir, context.cacheDir);
     this.store = DownloadStore.getInstance();
     await this.store.init(context);
     // r705：切网自动重连——注册系统网络监听。Wi-Fi↔流量切换时 netLost→netAvailable，
@@ -279,6 +295,13 @@ export class DownloadEngine {
     DownloadNotifier.getInstance().cleanupStaleOngoing().catch(() => {});
     // r342：任务表就位后载入持久化的速度历史（详情页图表用），顺带剪掉任务已不存在的条目
     this.ensureSpeedHistoryLoaded();
+    // r631：启动清扫已完成/已取消任务的临时残留（含历史版本平铺在
+    // 目标目录的 .hls_*_<taskId>*）；暂停/失败待重试的不动（续传要用）
+    for (const task of tasks) {
+      if (task.status === TaskStatus.COMPLETED || task.status === TaskStatus.CANCELED) {
+        TempDirs.cleanupTaskTemp(task, '启动清扫');
+      }
+    }
     logInfo(`DownloadEngine 初始化完成，载入 ${tasks.length} 个任务`);
     // r491：定时开始——启动先补跑一轮已到期的（应用没运行时错过的），再挂
     // 30 秒轮询；检查方法内部先清标记再启动，每个任务只会被补跑一次
@@ -497,6 +520,25 @@ export class DownloadEngine {
     // 已删的任务不再发进度
     if (!this.tasks.has(task.id)) {
       return;
+    }
+    // r630：恢复态退出——此前恢复文案只在收尾（完成/暂停/失败）清，
+    // Regrab 刷新成功进入正常分片下载后卡面仍粘着「正在重新拉取」
+    // （r627 有意保留作恢复轮标识，用户实机否决）。字节越过置位基线
+    // 即证明新清单/新一轮已真实拉取，当场清恢复态并刷状态；退避/
+    // Regrab 嗅探期 status 非 DOWNLOADING 或字节未动，不受影响。
+    if (task.recoveryText.length > 0 && task.status === TaskStatus.DOWNLOADING) {
+      const baseline: number | undefined = this.recoveryBaselineBytes.get(task.id);
+      if (baseline === undefined || task.downloadedSize < baseline) {
+        // 无基线（直写置位漏记）或整任务重下字节回落：基线锚到当前点
+        this.recoveryBaselineBytes.set(task.id, task.downloadedSize);
+      } else if (task.downloadedSize > baseline) {
+        task.recoveryText = '';
+        this.recoveryBaselineBytes.delete(task.id);
+        logInfo(`恢复态退出：已进入正常下载，清除正在重新拉取: ${task.fileName}`);
+        this.emitStatus(task);
+      }
+    } else if (task.recoveryText.length === 0) {
+      this.recoveryBaselineBytes.delete(task.id);
     }
     const now: number = Date.now();
     const lastTime: number = this.lastEmitTime.get(task.id) ?? 0;
@@ -1153,6 +1195,32 @@ export class DownloadEngine {
     return '';
   }
 
+  /** r636：合并/拷贝落盘前防爆盘。free 须 > 待处理总大小*1.2，不足返回
+   * 明确拦截文案（需清理约 XX MB）；statvfs 失败降级放行不误杀（同
+   * checkDiskSpace 口径）。probePath 取目标所在目录（同分区）。 */
+  private checkFreeSpaceForWrite(probePath: string, inputBytes: number, what: string): string {
+    if (probePath.length === 0 || inputBytes <= 0) {
+      return '';
+    }
+    let freeBytes: number = -1;
+    try {
+      freeBytes = statfs.getFreeSizeSync(probePath);
+    } catch (e) {
+      logWarn(`防爆盘(${what})：statvfs 失败，降级放行: ${(e as Error).message}`);
+      return '';
+    }
+    if (!Number.isFinite(freeBytes) || freeBytes < 0) {
+      return '';
+    }
+    const need: number = Math.floor(inputBytes * 1.2);
+    if (freeBytes > need) {
+      return '';
+    }
+    const cleanMb: number = Math.ceil((need - freeBytes) / (1024 * 1024));
+    return `存储空间不足（需清理约 ${cleanMb} MB）：${what}需约 ${formatSize(need)}` +
+      `（含 20% 安全余量），当前可用 ${formatSize(freeBytes)}`;
+  }
+
   async startTask(taskId: string): Promise<void> {
     const task: DownloadTaskInfo | undefined = this.tasks.get(taskId);
     if (!task) {
@@ -1278,6 +1346,10 @@ export class DownloadEngine {
       SpeedLimiter.getInstance().setTaskPriority(taskId, 0, false); // Phase 4 摘除活跃优先级
       task.sessionWaiting = false; task.parkedWaiting = false; task.audioStage = ''; // r473：本轮退出统一清会话等待标记（取消/删除等不走 onTask* 的出口也覆盖）
       this.running.delete(taskId);
+      // r631：取消/删除的 worker 已停稳，清临时（暂停不进此分支，续传保留）
+      if (this.cancelFlags.has(taskId)) {
+        TempDirs.cleanupTaskTemp(task, '取消/删除收尾');
+      }
       // 任务真正停下来了才清标志：删任务/取消时设的标志要活到 worker 退出为止（见 deleteTask）
       this.pauseFlags.delete(taskId);
       this.cancelFlags.delete(taskId);
@@ -1524,15 +1596,31 @@ export class DownloadEngine {
     this.directRunCounter++;
     const runKey: string = `${task.id}#${this.directRunCounter}`;
     this.directRunKeys.set(task.id, runKey);
+    // r631：Aria2 直链下到临时子目录（.aria2 伴随文件随之隔离），校验
+    // 通过才 moveTo 成品路径对外暴露；历史半成品在成品路径的先迁入
+    // 临时目录（含 .aria2 控制文件）保续传。
+    const ariaTmp: string = `${TempDirs.taskTempDir(task)}/direct.tmp`;
+    try {
+      if (!fs.accessSync(ariaTmp) && fs.accessSync(task.filePath)) {
+        TempDirs.moveTo(task.filePath, ariaTmp);
+        try {
+          TempDirs.moveTo(`${task.filePath}.aria2`, `${ariaTmp}.aria2`);
+        } catch (e) {
+          // 无控制文件就按已有字节续（aria2 continue 口径）
+        }
+      }
+    } catch (e) {
+      // 迁不进来就让 aria2 在临时路径新下，不阻塞
+    }
     let aria2Ok: boolean = false;
     for (const cand of candidates) {
       // r340：日志脱敏——FTP 地址里嵌着密码，先过 maskUrlPassword 再截断打印
-      logInfo(`Aria2 下载开始: ${maskUrlPassword(cand).substring(0, 100)} -> ${task.filePath}`);
+      logInfo(`Aria2 下载开始: ${maskUrlPassword(cand).substring(0, 100)} -> ${ariaTmp}`);
       try {
         // r253：进度实时化——native 约每 200ms 报一次已下载/总字节（绝对值，
         // 续传时含已落盘部分），这里直接对齐到 task.downloadedSize 再走现有
         // 500ms 节流发给列表；下载完成仍以收尾的 stat 大小为准。
-        await bridge.download(cand, task.filePath, headers, undefined,
+        await bridge.download(cand, ariaTmp, headers, undefined,
           (completed: number, total: number): void => {
             task.downloadedSize = completed;
             if (total > 0 && task.totalSize <= 0) {
@@ -1560,9 +1648,14 @@ export class DownloadEngine {
         }
         logWarn(`Aria2 下载失败: ${(e as Error).message}`);
         try {
-          fs.unlinkSync(task.filePath);
+          fs.unlinkSync(ariaTmp);
         } catch (err) {
           // 残留文件删不掉也不阻塞（单次下载会 TRUNC 覆盖）
+        }
+        try {
+          fs.unlinkSync(`${ariaTmp}.aria2`);
+        } catch (err) {
+          // 伴随控制文件没有就算了
         }
       }
     }
@@ -1576,7 +1669,7 @@ export class DownloadEngine {
     }
     let size: number = 0;
     try {
-      size = fs.statSync(task.filePath).size;
+      size = fs.statSync(ariaTmp).size;
     } catch (e) {
       logWarn(`Aria2 下载完成但文件不存在，落回原有流程`);
       return false;
@@ -1584,7 +1677,7 @@ export class DownloadEngine {
     if (size <= 0) {
       logWarn(`Aria2 下载完成但文件是空的，落回原有流程`);
       try {
-        fs.unlinkSync(task.filePath);
+        fs.unlinkSync(ariaTmp);
       } catch (e) {
         // 忽略
       }
@@ -1597,7 +1690,7 @@ export class DownloadEngine {
       if (!acceptDynamic) {
         logWarn(`Aria2 下载文件大小不符（应为 ${task.totalSize}，实际 ${size}），落回原有流程`);
         try {
-          fs.unlinkSync(task.filePath);
+          fs.unlinkSync(ariaTmp);
         } catch (e) {
           // 忽略
         }
@@ -1605,7 +1698,18 @@ export class DownloadEngine {
       }
       task.totalSize = size;
     }
-    // 成功：文件已完整，清掉分段记录（Aria2 内部已多线程分段下完），进度收尾。
+    // 成功：校验通过才落位成品路径（r631），清 .aria2 伴随与分段记录
+    try {
+      TempDirs.moveTo(ariaTmp, task.filePath);
+    } catch (e) {
+      logWarn(`Aria2 产物落位失败，落回原有流程: ${(e as Error).message}`);
+      return false;
+    }
+    try {
+      fs.unlinkSync(`${ariaTmp}.aria2`);
+    } catch (e) {
+      // 伴随控制文件没有就算了
+    }
     task.downloadedSize = size;
     if (task.totalSize < 0) {
       task.totalSize = size;
@@ -1715,6 +1819,7 @@ export class DownloadEngine {
     this.resumeRequested.delete(taskId);
     // r521：用户手动暂停作废宿主占用等待的延后重跑（代次删除，定时器失效）
     this.hostBusyWaits.delete(taskId);
+    this.clearAutoRetry(taskId); // r629：退避等待中暂停=停自动重试
     // r605：暂停请求当场落日志——与收尾「下载已暂停（用户暂停）」配对，
     // 双任务时序里一眼分清用户动作与自动让行（旧口径只有收尾一行，
     // 还与自动暂停同文案，排查时无从定性）
@@ -1749,7 +1854,7 @@ export class DownloadEngine {
     // 这里不重复打）。
     task.status = TaskStatus.PAUSED;
     task.speed = 0;
-    task.audioStage = ''; // r616：暂停即清音轨阶段，卡面不残留「拉取独立音轨」
+    task.audioStage = ''; task.recoveryText = ''; // r616/r626：暂停即清阶段文案
     await this.persistTask(task);
     this.emitStatus(task);
     // r574：进度通知即时标“已暂停”，不等 worker 排空后的 onTaskPaused
@@ -2129,6 +2234,7 @@ export class DownloadEngine {
     }
     // r392：取消作废“收尾后继续”意图，任务不能被 finally 重新拉起
     this.resumeRequested.delete(taskId);
+    this.clearAutoRetry(taskId); // r629
     this.cancelFlags.add(taskId);
     this.pauseFlags.add(taskId);
     // r717：置任务对象标志，流式下载 dataReceive 回调下一块即读到并停流（毫秒级）
@@ -2141,7 +2247,7 @@ export class DownloadEngine {
     // r465：直链任务同步掐断在途的 Aria2 下载（同 pauseTask 口径）
     this.cancelDirectAria2Run(taskId);
     this.wakeWaiters();
-    task.sessionWaiting = false; task.parkedWaiting = false; task.audioStage = ''; // r473：收尾清会话等待标记
+    task.sessionWaiting = false; task.parkedWaiting = false; task.audioStage = ''; task.recoveryText = ''; // r473/r626：收尾清阶段标记
     task.status = TaskStatus.CANCELED;
     await this.persistTask(task);
     this.emitStatus(task);
@@ -2154,6 +2260,10 @@ export class DownloadEngine {
     } catch (e) {
       // 文件不存在就忽略
     }
+    // r631：取消清临时；worker 还在跑时等 startTask finally 停稳再清
+    if (!this.running.has(taskId)) {
+      TempDirs.cleanupTaskTemp(task, '用户取消');
+    }
   }
 
   /** 删除一个任务（连同文件和数据库记录） */
@@ -2164,6 +2274,7 @@ export class DownloadEngine {
     }
     // r392：删除作废“收尾后继续”意图，已删任务绝不能被 finally 重新拉起
     this.resumeRequested.delete(taskId);
+    this.clearAutoRetry(taskId); // r629
     // 正在跑的任务：只设标志，不能在这里清。
     // 以前设完立刻 delete，worker 循环里 `pauseFlags.has()` 就永远为 false，
     // 用户删掉任务后它还会把剩下的分段全下完（写进已 unlink 的 fd，纯耗流量和电）。
@@ -2186,6 +2297,7 @@ export class DownloadEngine {
     }
     this.lastEmitTime.delete(taskId);
     this.lastEmitBytes.delete(taskId);
+    this.recoveryBaselineBytes.delete(taskId); // r630
     this.notifyPctFloor.delete(taskId);
     this.notifyUnitsSeen.delete(taskId);
     this.notifyBasisLogged.delete(taskId);
@@ -2236,6 +2348,10 @@ export class DownloadEngine {
         }
       }
     }
+    // r631：删除清临时子目录+历史残留；worker 在跑时 finally 停稳再清
+    if (!wasRunning) {
+      TempDirs.cleanupTaskTemp(task, '删除任务');
+    }
     this.emitRemoved(taskId);
     this.refreshBackgroundState();
   }
@@ -2258,6 +2374,52 @@ export class DownloadEngine {
     }
   }
 
+  /** r626：置/清恢复中文案并刷卡面（Regrab 刷清单/重拉阶段用） */
+  setRecoveryText(taskId: string, text: string): void {
+    const task: DownloadTaskInfo | undefined = this.tasks.get(taskId);
+    if (!task || task.recoveryText === text) {
+      return;
+    }
+    task.recoveryText = text;
+    // r630：记字节基线，正常拉取越过即退出恢复态（见 emitProgress）
+    if (text.length > 0) {
+      this.recoveryBaselineBytes.set(taskId, task.downloadedSize);
+    } else {
+      this.recoveryBaselineBytes.delete(taskId);
+    }
+    this.emitStatus(task);
+  }
+
+  /**
+   * r627：Regrab 扑空/异常判定最终失败——清恢复态（蓝字退、红字回）并
+   * 发失败通知，与自动重试耗尽口径一致（此前只有 toast）。通知开关/
+   * opt-out 由 DownloadNotifier 内部把关。
+   * r628：红字 errorMessage 同步为 Regrab 原因（此前仍是旧失败原因，
+   * 与日志/通知口径不一致），并落库防重启后回旧原因。
+   */
+  notifyRegrabFailed(taskId: string, reason: string): void {
+    const task: DownloadTaskInfo | undefined = this.tasks.get(taskId);
+    if (!task) {
+      return;
+    }
+    task.recoveryText = '';
+    task.errorMessage = reason;
+    this.emitStatus(task);
+    this.persistTask(task).catch((e: Error) => {
+      logWarn(`Regrab 失败原因落库失败: ${task.fileName}，${e.message}`);
+    });
+    logWarn(`Regrab 最终失败，正在重新拉取结束: ${task.fileName}（${reason}）`);
+    TempDirs.cleanupTaskTemp(task, 'Regrab 最终失败'); // r631
+    DownloadNotifier.getInstance().notifyFailed(task.id, task.fileName, reason).catch(() => {
+      // 通知失败不影响任务状态
+    });
+  }
+
+  /** r626：错误原文是否为 HTTP 400（清单/分片均可，词边界防 4000 误认） */
+  private static isHttp400(error: string): boolean {
+    return /HTTP 400(?![0-9])/.test(error);
+  }
+
   /**
    * 重试一个失败的任务。
    * resetCount=true 是用户手动重试（清零重试计数）；自动重试必须传 false，
@@ -2277,6 +2439,9 @@ export class DownloadEngine {
       task.failCount = 0;
     }
     task.errorMessage = '';
+    if (task.recoveryText.length > 0) {
+      logInfo(`正在重新拉取: ${task.fileName}（${task.recoveryText}）`);
+    }
     if (!task.isM3u8) {
       for (const seg of task.segments) {
         if (seg.status === SegmentStatus.FAILED) {
@@ -2440,7 +2605,7 @@ export class DownloadEngine {
    * 是谁停的）。日志带来源，后续时序分析直接定性。 */
   private async onTaskPaused(task: DownloadTaskInfo,
     reason: string = '用户暂停'): Promise<void> {
-    task.sessionWaiting = false; task.parkedWaiting = false; task.audioStage = ''; // r473：收尾清会话等待标记
+    task.sessionWaiting = false; task.parkedWaiting = false; task.audioStage = ''; task.recoveryText = ''; // r473/r626：收尾清阶段标记
     task.status = TaskStatus.PAUSED;
     task.speed = 0;
     task.errorMessage = '';
@@ -2463,7 +2628,7 @@ export class DownloadEngine {
   }
 
   private async onTaskCompleted(task: DownloadTaskInfo): Promise<void> {
-    task.sessionWaiting = false; task.parkedWaiting = false; task.audioStage = ''; // r473：收尾清会话等待标记
+    task.sessionWaiting = false; task.parkedWaiting = false; task.audioStage = ''; task.recoveryText = ''; // r473/r626：收尾清阶段标记
     // r606：落盘极小视频兜底——埋点/统计端点（如 youtube.com/measurement/follow_on）
     // 只回几十字节，却因无后缀混进抓取候选被当视频下载完成、登记相册，污染相册。
     // 视频扩展名文件 <1KB 不可能含有效 moov/mdat 盒，判为无效：删文件、判失败、
@@ -2502,6 +2667,7 @@ export class DownloadEngine {
         SpeedLimiter.getInstance().clear(task.id);
         // Phase 7 防僵尸：此终态不发结果通知，进度通知必须显式撤掉
         DownloadNotifier.getInstance().cancel(task.id).catch(() => {});
+        TempDirs.cleanupTaskTemp(task, '无效内容最终失败'); // r631
         this.refreshBackgroundState();
         return;
       }
@@ -2538,6 +2704,11 @@ export class DownloadEngine {
    *  ③ 相册登记独立于合并结果，任何情况下都尝试（无声视频也要能进相册）；
    *  ④ 全部结束后才刷新后台保活。 */
   private async runPostProcess(task: DownloadTaskInfo): Promise<void> {
+    // r636：同步登记后处理在途（本方法未被 await，首个 await 前执行到
+    // 这里），refreshBackgroundState 据此保活到整条链结束。
+    this.postProcessInFlight.add(task.id);
+    this.refreshBackgroundState();
+    try {
     await this.mergeYoutubeAudioGuarded(task);
     try {
       await this.autoTranscodeToMp4(task);
@@ -2554,8 +2725,16 @@ export class DownloadEngine {
     } catch (e) {
       logWarn(`文件后处理失败，不影响相册登记: ${(e as Error).message}`);
     }
+    // r624：音频/BGM 任务隔离视频后处理——不走相册登记与视频去重，
+    // 按音频文件正常落盘（转码链 VIDEO_EXTS 本就不含音频扩展名）。
+    const doneExt: string = extOfFile(task.fileName).toLowerCase();
+    const isAudioTask: boolean = ['mp3', 'm4a', 'aac', 'ogg', 'opus', 'flac', 'wav']
+      .includes(doneExt);
+    if (isAudioTask) {
+      logInfo(`音频/BGM 任务完成，跳过视频相册登记与去重: ${task.fileName}`);
+    }
     try {
-      if (this.context && task.fileName.toLowerCase().endsWith('.mp4')) {
+      if (!isAudioTask && this.context && task.fileName.toLowerCase().endsWith('.mp4')) {
         // r634：登记相册（相册那份可见可播），随后把公共下载目录里的 mp4 正本搬回
         // App 私有沙箱——新下载与存量走同一条去重路径。这样系统文件管理里只剩
         // 相册一份，软件内从沙箱正本播放/导出/删除，链路稳定。
@@ -2566,7 +2745,14 @@ export class DownloadEngine {
     } catch (e) {
       logWarn(`相册登记/去重失败: ${(e as Error).message}`);
     }
-    this.refreshBackgroundState();
+    // r631：成品校验/合并/转码/入库全完成后清本任务临时子目录+历史残留；
+    // 图片的 WebP→JPEG 转换在状态监听里异步跑，image 子目录等它 finally 自清防竞态
+    TempDirs.cleanupTaskTemp(task, '下载完成',
+      TempDirs.kindOf(task) === 'image' ? 'image' : '');
+    } finally {
+      this.postProcessInFlight.delete(task.id);
+      this.refreshBackgroundState();
+    }
   }
 
   /**
@@ -2647,6 +2833,13 @@ export class DownloadEngine {
           }
           n++;
         }
+        // r636：公共→沙箱拷贝前防爆盘，不足保留公共正本不强写。
+        const collapseSpaceReason: string =
+          this.checkFreeSpaceForWrite(sandboxDir, srcSize, '视频正本搬回沙箱');
+        if (collapseSpaceReason.length > 0) {
+          logWarn(`正本搬移拦截，保留公共副本: ${collapseSpaceReason}`);
+          return;
+        }
         fs.copyFileSync(src, dest);
         if (fs.statSync(dest).size !== srcSize) {
           try {
@@ -2705,10 +2898,18 @@ export class DownloadEngine {
    * EntryAbility 调用，逐个走 collapseVideoToSandbox（与新建共用、幂等、失败保留原状）。
    */
   async dedupeLegacyGalleryVideos(): Promise<void> {
-    const tasks: DownloadTaskInfo[] = Array.from(this.tasks.values());
-    for (const task of tasks) {
-      await this.collapseVideoToSandbox(task);
-      await this.cleanPublicOrphanCopy(task);
+    // r636：存量去重搬移同属后处理，计入保活判据防搬移中途释放常驻。
+    this.postProcessInFlight.add('__dedupe_legacy__');
+    this.refreshBackgroundState();
+    try {
+      const tasks: DownloadTaskInfo[] = Array.from(this.tasks.values());
+      for (const task of tasks) {
+        await this.collapseVideoToSandbox(task);
+        await this.cleanPublicOrphanCopy(task);
+      }
+    } finally {
+      this.postProcessInFlight.delete('__dedupe_legacy__');
+      this.refreshBackgroundState();
     }
   }
 
@@ -2842,12 +3043,12 @@ export class DownloadEngine {
       logWarn(`音视频合并跳过：视频文件不存在 ${task.fileName}`);
       return;
     }
-    const dir: string = task.filePath.substring(0, task.filePath.lastIndexOf('/'));
+    const dir: string = TempDirs.taskTempDir(task); // r631：合并临时进 video/<taskId>
     const stamp: string = `${task.id}_${Date.now()}`;
     const audioPath: string = `${dir}/${stamp}.audio.m4a`;
     const outPath: string = `${dir}/${stamp}.merged.mp4`;
     const cleanTemp = (): void => {
-      for (const p of [audioPath, outPath]) {
+      for (const p of [audioPath, `${audioPath}.aria2`, outPath]) {
         try {
           if (fs.accessSync(p)) {
             fs.unlinkSync(p);
@@ -2906,7 +3107,7 @@ export class DownloadEngine {
       await MediaConverter.mergeAudioVideo(task.filePath, audioPath, outPath);
       // 合并产物替换原文件：保持 task.filePath 不变，后续链路无感
       fs.unlinkSync(task.filePath);
-      fs.renameSync(outPath, task.filePath);
+      TempDirs.moveTo(outPath, task.filePath);
       try {
         task.totalSize = fs.statSync(task.filePath).size;
         task.downloadedSize = task.totalSize;
@@ -2968,6 +3169,19 @@ export class DownloadEngine {
       return;
     }
     const dest: string = `${publicDir}/${task.fileName}`;
+    // r636：沙箱→公共目录拷贝前防爆盘，不足留沙箱不强写。
+    let moveSize: number = 0;
+    try {
+      moveSize = fs.statSync(task.filePath).size;
+    } catch (e) {
+      moveSize = 0;
+    }
+    const moveSpaceReason: string =
+      this.checkFreeSpaceForWrite(publicDir, moveSize, '移动到公共目录');
+    if (moveSpaceReason.length > 0) {
+      logWarn(`自动移动拦截（已留沙箱，可清理后手动导出）: ${moveSpaceReason}`);
+      return;
+    }
     try {
       fs.copyFileSync(task.filePath, dest);
     } catch (e) {
@@ -3015,6 +3229,8 @@ export class DownloadEngine {
       return;
     }
     const dst: string = task.filePath.substring(0, dot) + '.mp4';
+    // r631：转码中间产物进临时子目录，成功才落位 dst（失败不留半成品 mp4）
+    const dstTmp: string = `${TempDirs.taskTempDir(task)}/transcode.mp4`;
     this.autoTranscoding.add(task.id);
     promptAction.showToast({ message: `正在自动转 MP4：${task.fileName}` });
     task.transcodeProgress = 0;
@@ -3028,7 +3244,7 @@ export class DownloadEngine {
     try {
       // 带进度：AVTranscoder 没有进度事件，用输出文件大小 / 源文件大小估算，
       // 每 500ms 回一次（和手动转码同一套数据），任务卡片上就能看到进度条
-      await MediaConverter.convertToMp4(task.filePath, dst,
+      await MediaConverter.convertToMp4(task.filePath, dstTmp,
         (dstSize: number, srcSize: number, elapsedMs: number): void => {
           if (!this.tasks.has(task.id)) {
             return;
@@ -3051,12 +3267,13 @@ export class DownloadEngine {
       if (!this.tasks.has(task.id)) {
         // 任务中途被删了：刚转好的也清掉
         try {
-          fs.unlinkSync(dst);
+          fs.unlinkSync(dstTmp);
         } catch (e) {
           // 忽略
         }
         return;
       }
+      TempDirs.moveTo(dstTmp, dst);
       const original: string = task.filePath;
       task.transcodeProgress = -1;
       task.filePath = dst;
@@ -3079,6 +3296,11 @@ export class DownloadEngine {
       }
       promptAction.showToast({ message: '已自动转成 MP4，原文件已删除' });
     } catch (e) {
+      try {
+        fs.unlinkSync(dstTmp);
+      } catch (err) {
+        // 中间产物没有就算了
+      }
       const reason: string = `转码失败：${(e as Error).message}`;
       logWarn(`自动转码失败，已保留原文件: ${(e as Error).message}`);
       task.transcodeProgress = -1;
@@ -3139,7 +3361,7 @@ export class DownloadEngine {
   }
 
   private async onTaskFailed(task: DownloadTaskInfo, error: string): Promise<void> {
-    task.sessionWaiting = false; task.parkedWaiting = false; task.audioStage = ''; // r473：收尾清会话等待标记
+    task.sessionWaiting = false; task.parkedWaiting = false; task.audioStage = ''; task.recoveryText = ''; // r473/r626：收尾清阶段标记
     this.hostBusyWaits.delete(task.id); // r521：落真失败，宿主等待代次一并清掉
     let attribution: string = '';
     if (this.pauseFlags.has(task.id) || this.cancelFlags.has(task.id)) {
@@ -3173,9 +3395,31 @@ export class DownloadEngine {
       }
     }
     task.speed = 0;
+    // r626：先判自动重试去向再发状态——HTTP 400 且还会重试时是恢复中
+    // 不是终局失败，卡面显「正在重新拉取（第N/M次）」、日志不写下载失败；
+    // 耗尽/不重试才清恢复文案走最终失败口径（下方通知同判据复用）。
+    const settings: SettingsStore = SettingsStore.getInstance();
+    const noMediaTerminal: boolean = this.pageNoMediaTasks.has(task.id) ||
+      error === ERR_PAGE_NO_MEDIA;
+    const unlimited: boolean = settings.retryCount < 0;
+    const willAutoRetry: boolean = task.status === TaskStatus.FAILED &&
+      settings.autoRetry && !noMediaTerminal &&
+      (unlimited || task.failCount <= settings.retryCount);
+    const http400: boolean = DownloadEngine.isHttp400(error);
+    if (http400 && willAutoRetry) {
+      const countLabel: string = unlimited ? '无限' : `${settings.retryCount}`;
+      task.recoveryText = `正在重新拉取（第${task.failCount}/${countLabel}次）`;
+      this.recoveryBaselineBytes.set(task.id, task.downloadedSize); // r630
+    }
     await this.persistTask(task);
     this.emitStatus(task);
-    logWarn(`下载失败: ${task.fileName} - ${error}`);
+    if (http400 && willAutoRetry) {
+      logInfo(`HTTP 400 恢复中，正在重新拉取: ${task.fileName}（第${task.failCount}次，${error}）`);
+    } else if (http400 && task.status === TaskStatus.FAILED) {
+      logWarn(`HTTP 400 重试耗尽，最终失败: ${task.fileName} - ${error}`);
+    } else {
+      logWarn(`下载失败: ${task.fileName} - ${error}`);
+    }
     if (attribution.length > 0) {
       logWarn(attribution);
     }
@@ -3185,43 +3429,19 @@ export class DownloadEngine {
     // 重试真正跑起来时会重新发布；彻底失败的结果通知在下方另发。
     DownloadNotifier.getInstance().cancel(task.id).catch(() => {});
     if (task.status === TaskStatus.FAILED) {
-      // 自动重试：次数按设置、间隔指数退避（5s → 10s → 20s …，最多 5 分钟）。
-      // 站点限速/风控导致的 403 往往要等一会儿才恢复，等太短只会把封禁拖长。
-      const settings: SettingsStore = SettingsStore.getInstance();
-      // r551：失败通知改到「彻底失败」才发（用户口径）。还会进自动重试的
-      // 失败先不发通知——重试救回来就全程无失败通知（完成通知照旧在真
-      // 完成时发）；只有重试耗尽、或根本不进自动重试时才在此发。
-      // 「网页无媒体」（r432）是终局失败：retryTask/startTask 双拦、永不
-      // 真重试，经本路径时按彻底失败立即发（它在 addTask/startTask 里
-      // 直置 FAILED 的路径历来不发通知，本次不动）。
-      const noMediaTerminal: boolean = this.pageNoMediaTasks.has(task.id) ||
-        error === ERR_PAGE_NO_MEDIA;
-      // r705：retryCount < 0 表示「无限重试」（1DM 永不放弃，弱网/风控更扛）。
-      // 403 仍走长间隔退避，不会因为无限而把封禁拖长。
-      const unlimited: boolean = settings.retryCount < 0;
-      const willAutoRetry: boolean = settings.autoRetry && !noMediaTerminal &&
-        (unlimited || task.failCount <= settings.retryCount);
+      // 自动重试判据已在上方算好（r626，与恢复中文案同口径）；失败通知
+      // 仍只在彻底失败时发（r551），还会重试的不发。
       if (willAutoRetry) {
         // r701 速度包：按失败类型分流退避——429 线性退避、403 长间隔、其余指数退避，
         // 统一叠加 ±20% 抖动防多任务雷群。详见 retryDelaySec。
         const backoff: number = DownloadEngine.retryDelaySec(task.failCount, error, settings.retryIntervalSec);
         const countLabel: string = unlimited ? '无限' : `${settings.retryCount}`;
         logInfo(`自动重试 ${task.fileName}，${backoff} 秒后（第 ${task.failCount}/${countLabel} 次，原因 ${DownloadEngine.retryReasonOf(error)}）`);
-        // r705：存定时器句柄——切网时可提前叫醒；触发后从表里清掉
-        const oldTimer: number | undefined = this.retryTimers.get(task.id);
-        if (oldTimer !== undefined) {
-          clearTimeout(oldTimer);
-        }
-        const timer: number = setTimeout(() => {
-          this.retryTimers.delete(task.id);
-          const t: DownloadTaskInfo | undefined = this.tasks.get(task.id);
-          if (t && t.status === TaskStatus.FAILED) {
-            this.retryTask(task.id, false).catch((e: Error) => {
-              logWarn(`自动重试失败: ${e.message}`);
-            });
-          }
-        }, backoff * 1000);
-        this.retryTimers.set(task.id, timer);
+        this.scheduleAutoRetry(task.id, backoff);
+        // r629：退避期也要保活——此前 refreshBackgroundState 在排定时器
+        // 之前跑、只认 DOWNLOADING/QUEUED，退避期常驻任务被释放，切
+        // 后台进程被冻结，12s 退避拖到回前台才触发（11:02:34→11:07:28）。
+        this.refreshBackgroundState();
       } else {
         if (settings.autoRetry && !noMediaTerminal) {
           logWarn(`自动重试已达上限（${settings.retryCount} 次），停止重试: ${task.fileName}`);
@@ -3229,7 +3449,96 @@ export class DownloadEngine {
         DownloadNotifier.getInstance().notifyFailed(task.id, task.fileName, error).catch(() => {
           // 忽略
         });
+        // r631：彻底失败清临时（还会自动重试的退避期保留，见 willAutoRetry 分支）
+        TempDirs.cleanupTaskTemp(task, '彻底失败');
       }
+    }
+  }
+
+  /** r629：作废待执行的自动重试（暂停/取消/删除退避中任务时，防保活空挂+到点误拉）。 */
+  private clearAutoRetry(taskId: string): void {
+    const timer: number | undefined = this.retryTimers.get(taskId);
+    if (timer !== undefined) {
+      clearTimeout(timer);
+      this.retryTimers.delete(taskId);
+    }
+  }
+
+  /** r629：排自动重试定时器（切网可提前叫醒，触发后清表）。 */
+  private scheduleAutoRetry(taskId: string, delaySec: number): void {
+    const oldTimer: number | undefined = this.retryTimers.get(taskId);
+    if (oldTimer !== undefined) {
+      clearTimeout(oldTimer);
+    }
+    const timer: number = setTimeout(() => {
+      this.retryTimers.delete(taskId);
+      this.runAutoRetry(taskId).catch((e: Error) => {
+        logWarn(`自动重试失败: ${e.message}`);
+      });
+    }, delaySec * 1000);
+    this.retryTimers.set(taskId, timer);
+  }
+
+  /**
+   * r629：自动重试到点。HLS + HTTP 400 + 存量清单正文不可用 + 有来源页
+   * 可回时，先宿主嗅探 Regrab 刷新鲜 auth_key 清单再接力——此前 Regrab
+   * 只挂手动重试（HomeTab/TaskDetails.retryFailedHlsTask），冷启动恢复/
+   * 自动续跑的任务只拿过期清单重拉，400 耗尽必失败（11:02 _0b49 实证；
+   * referer 有落库、未丢）。判定与手动路径同口径（正文形状级可用则跳过
+   * Regrab 复用正文）。Regrab 扑空/异常不判终局：本轮退回旧清单重试，
+   * 次数耗尽仍走 onTaskFailed 最终失败+通知口径；旁听会话占用不顶宿主，
+   * 同样退回旧清单。已有捕获进行中（手动 Regrab）则延后 5s 再判，防竞态
+   * 双跑（10:13 手动 Regrab 与自动定时器同轮双拉实证）。
+   */
+  private async runAutoRetry(taskId: string): Promise<void> {
+    const task: DownloadTaskInfo | undefined = this.tasks.get(taskId);
+    if (!task || task.status !== TaskStatus.FAILED) {
+      this.refreshBackgroundState();
+      return;
+    }
+    if (task.isM3u8 && DownloadEngine.isHttp400(task.errorMessage) &&
+      task.referer.length > 0 && task.referer !== task.url &&
+      !this.autoRegrabInFlight.has(taskId)) {
+      const body: string = await this.getStoredPlaylistText(taskId);
+      const trimmed: string = body.trim();
+      const usable: boolean = trimmed.startsWith('#EXTM3U') &&
+        (trimmed.indexOf('#EXTINF') >= 0 || trimmed.indexOf('#EXT-X-STREAM-INF') >= 0);
+      if (!usable) {
+        const why: string = body.length === 0 ? '正文缺失' : '正文形状异常';
+        if (CdpFetcher.isCapturingPlaylist()) {
+          logInfo(`自动重试延后：已有清单捕获进行中，5 秒后再判: ${task.fileName}`);
+          this.scheduleAutoRetry(taskId, 5);
+          this.refreshBackgroundState();
+          return;
+        }
+        if (CdpPassiveSniffer.hasActiveSession()) {
+          logWarn(`自动重试：存量清单不可用（${why}），旁听会话进行中未做宿主嗅探，本轮退回旧清单重试: ${task.fileName}`);
+        } else {
+          this.autoRegrabInFlight.add(taskId);
+          this.refreshBackgroundState();
+          this.setRecoveryText(taskId, '正在重新拉取（刷新清单）');
+          logInfo(`自动重试：存量清单不可用（${why}），转宿主嗅探 Regrab，正在重新拉取: ${task.fileName}`);
+          try {
+            const cap: CapturedPlaylist | null = await CdpFetcher.capturePlaylistViaHost(task.referer);
+            if (cap) {
+              await this.updateTaskPlaylist(taskId, cap.url, cap.text);
+              logInfo(`重试前已刷新清单: ${task.fileName} ${maskUrlPassword(cap.url)}`);
+            } else {
+              logWarn(`自动重试 Regrab 扑空（宿主嗅探未捕获到清单），本轮退回旧清单重试: ${task.fileName}`);
+            }
+          } catch (e) {
+            logWarn(`自动重试 Regrab 出错（${(e as Error).message}），本轮退回旧清单重试: ${task.fileName}`);
+          } finally {
+            this.autoRegrabInFlight.delete(taskId);
+          }
+        }
+      }
+    }
+    const t: DownloadTaskInfo | undefined = this.tasks.get(taskId);
+    if (t && t.status === TaskStatus.FAILED) {
+      await this.retryTask(taskId, false);
+    } else {
+      this.refreshBackgroundState();
     }
   }
 
@@ -3265,6 +3574,9 @@ export class DownloadEngine {
 
   /** 重试原因短标签（仅用于日志）——从错误原文识别 HTTP 码 */
   private static retryReasonOf(error: string): string {
+    if (DownloadEngine.isHttp400(error)) {
+      return '400重新拉取';
+    }
     if (error.indexOf('HTTP 429') >= 0) {
       return '429限流(线性退避)';
     }
@@ -3387,12 +3699,23 @@ export class DownloadEngine {
     if (!this.context) {
       return;
     }
-    let active = false;
+    let downloadingCount: number = 0;
     this.tasks.forEach((task: DownloadTaskInfo) => {
       if (task.status === TaskStatus.DOWNLOADING || task.status === TaskStatus.QUEUED) {
-        active = true;
+        downloadingCount++;
       }
     });
+    // r636：释放条件严格为 下载中===0 && 后处理===0（退避/Regrab 在途
+    // 另算活动，见下）；任一非零都保持 DATA_TRANSFER 常驻。
+    const postProcessCount: number = this.postProcessInFlight.size;
+    let active: boolean = downloadingCount > 0 || postProcessCount > 0;
+    // r629：退避等待/自动 Regrab 在途也算活动——释放常驻任务切后台进程
+    // 被冻结，setTimeout 不触发，退避被拖到回前台（11:02:34 排 12s、
+    // 11:07:28 才跑）。长退避（403 900s）可能超系统无进度回收线，仍
+    // 比必冻结好；到点/终局各收尾点都会再 refresh 释放。
+    if (this.retryTimers.size > 0 || this.autoRegrabInFlight.size > 0) {
+      active = true;
+    }
     if (active) {
       BackgroundRunner.start(this.context).catch((e: Error) => {
         logWarn(`申请后台常驻失败: ${e.message}`);
@@ -3696,7 +4019,7 @@ export class DownloadEngine {
    *  1. requestInStream + on('dataReceive') 每块 ArrayBuffer 立即 fs.writeSync 到沙箱 cacheDir
    *     临时文件，内存恒定（只留一块，十几 KB），不再把整个文件读进 ArrayBuffer；
    *  2. 每块到达先看 task.isPaused / task.isCanceled（毫秒级暂停），并把进度刷进 relationalStore；
-   *  3. 下载与校验全在 cacheDir 内完成，仅在最终成功后流式拷贝（copyFileSync）到目标路径
+   *  3. 下载与校验全在临时子目录内完成，仅在最终成功后流式拷贝（copyFileSync）到目标路径
    *     （公共目录或沙箱正本），失败/暂停绝不污染用户可见的最终文件。
    *
    * r584：恢复时带 Range 试探——206 合法则 APPEND 追加续传，200 则清空重下，
@@ -3716,12 +4039,17 @@ export class DownloadEngine {
     const headers: Record<string, string> = HttpClient.downloadHeaders(
       task.referer, task.cookies, task.additionalHeaders, task.url);
     const timeoutMs: number = Math.max(30000, SettingsStore.getInstance().downloadTimeoutSec * 1000);
-    // ①沙箱 cacheDir 临时文件：所有下载/校验都在这里完成，不碰最终路径
-    const tempPath: string = `${this.context.cacheDir}/single_${task.id}.tmp`;
+    // ①沙箱临时子目录文件：所有下载/校验都在这里完成，不碰最终路径
+    // r631：单次下载临时文件进 <类型>/<taskId> 子目录；历史 cacheDir
+    // 平铺的暂停半成品先迁入保续传偏移
+    const tempPath: string = `${TempDirs.taskTempDir(task)}/single.tmp`;
     try {
-      fs.mkdirSync(this.context.cacheDir, true);
+      const legacySingle: string = `${this.context.cacheDir}/single_${task.id}.tmp`;
+      if (!fs.accessSync(tempPath) && fs.accessSync(legacySingle)) {
+        TempDirs.moveTo(legacySingle, tempPath);
+      }
     } catch (e) {
-      // cacheDir 一定存在，mkdir 只是保险
+      // 迁不进来就新下，不阻塞
     }
 
     // db 进度刷盘串行化：同一时刻只允许一个 update 在飞；飞行期间的新进度记在
@@ -3861,7 +4189,7 @@ export class DownloadEngine {
         // 暂停：保留临时文件（下次恢复带 Range 试探续传）。Phase 2：以临时文件
         // 实际大小为准对账最新偏移并刷库（每块已轻量刷 downloaded_size，这里
         // 再全量 persist 一次，冷启动读到的偏移与磁盘一致；临时文件路径为
-        // cacheDir/single_<任务id>.tmp 确定性命名，无需另存列）。
+        // 临时子目录 single.tmp 确定性命名，无需另存列）。
         try {
           if (fs.accessSync(tempPath)) {
             task.downloadedSize = fs.statSync(tempPath).size;
@@ -3960,7 +4288,7 @@ export class DownloadEngine {
     }
   }
 
-  /** r717：流式拷贝文件（固定 1MB 缓冲，内存恒定）——从沙箱 cacheDir 临时文件到最终路径。
+  /** r717：流式拷贝文件（固定 1MB 缓冲，内存恒定）——从沙箱临时子目录文件到最终路径。
    *  r583：拷贝后大小复核；失败（异常或大小不一致）删除残留的半截最终文件，
    *  源临时文件保留（调用方只在拷贝成功后才删），重试不必整文件重下校验前的数据。 */
   private async copyStreamToFile(src: string, dest: string): Promise<void> {
@@ -4058,6 +4386,10 @@ export class DownloadEngine {
       logInfo('切网重连：netId 抖动去抖，15s 内已清过 uTLS 连接池，本次跳过清池');
     } else {
       this.lastPoolClearAt = Date.now();
+      // r635：与清池同去抖门——切网瞬间打断在途 Aria2 分片批次，
+      // 不让它死等旧网卡到超时；结算层改走兜底链在新网络重发。
+      // 与切网重连开关无关（同清池，属正确性动作）。
+      HlsDownloader.getInstance().interruptAria2ForNetworkSwitch();
       import('./UtlsProbeBridge').then((bridge: typeof import('./UtlsProbeBridge')): void => {
         if (bridge.utlsResetPool()) {
           logInfo('切网重连：uTLS 连接池已清（旧网络连接不再复用）');
@@ -4081,7 +4413,8 @@ export class DownloadEngine {
       const t: DownloadTaskInfo | undefined = this.tasks.get(id);
       if (t && t.status === TaskStatus.FAILED && !this.pageNoMediaTasks.has(id)) {
         logInfo(`切网重连：立即重试 ${t.fileName}`);
-        this.retryTask(id, false).catch((e: Error): void => {
+        // r629：与定时器到点同路（HLS 400 先 Regrab 刷清单再接力）
+        this.runAutoRetry(id).catch((e: Error): void => {
           logWarn(`切网重连重试失败: ${e.message}`);
         });
       }

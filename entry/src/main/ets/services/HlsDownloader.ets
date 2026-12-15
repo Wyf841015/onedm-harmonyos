@@ -138,6 +138,7 @@ import util from '@ohos.util';
 import cryptoFramework from '@ohos.security.cryptoFramework';
 import { DownloadTaskInfo } from '../models/DownloadTask';
 import { DownloadStore } from './DownloadStore';
+import { TempDirs } from './TempDirs';
 import { SettingsStore, DEFAULT_USER_AGENT } from './SettingsStore';
 import { SpeedLimiter } from './SpeedLimiter';
 import webview from '@ohos.web.webview';
@@ -656,6 +657,14 @@ export class HlsDownloader {
   // 无运行在跑时按它取消也只是 native 侧空操作。
   private runKeys: Map<string, string> = new Map<string, string>();
   private runCounter: number = 0;
+  /** r635：在途 Aria2 调用计数（取消键 → 在途数；批量一会话记 1、
+   * 单片逐个记）。切网打断只打真正在途的键，不打历史残留键。 */
+  private aria2InFlightKeys: Map<string, number> = new Map<string, number>();
+  /** r635：被切网打断的运行代次键集。native 取消回来的错误与暂停
+   * 取消同形（ARIA2_CANCELLED），靠此集在结算层区分：切网打断不是
+   * 停止，失败片改走兜底链在新网络立即重发；暂停/取消标志在场时
+   * 仍按停止处理（用户动作优先）。新一轮 start 换键时清旧键。 */
+  private netSwitchInterruptedKeys: Set<string> = new Set<string>();
   private keyCache: Map<string, Uint8Array> = new Map<string, Uint8Array>();
   private segmentProgress: Map<string, SegmentProgress> = new Map();
   /** r542：每任务已「到手」（任一供片路径拉取成功、未必已写盘）的分片下标
@@ -756,6 +765,57 @@ export class HlsDownloader {
     }).catch((): void => {
       // 桥加载失败也不影响暂停标志兜底
     });
+  }
+
+  /** r635：登记一次在途 Aria2 调用（切网打断的命中面）。 */
+  private aria2InFlightEnter(key: string): void {
+    if (key.length === 0) {
+      return;
+    }
+    this.aria2InFlightKeys.set(key, (this.aria2InFlightKeys.get(key) ?? 0) + 1);
+  }
+
+  private aria2InFlightLeave(key: string): void {
+    const n: number = (this.aria2InFlightKeys.get(key) ?? 0) - 1;
+    if (n <= 0) {
+      this.aria2InFlightKeys.delete(key);
+    } else {
+      this.aria2InFlightKeys.set(key, n);
+    }
+  }
+
+  /** r635：切网瞬间打断在途 Aria2 分片批次/单片——旧网卡上的连接
+   * 死等到超时才回（2026-12-15 日志切网后批结算仍拖 60~100 秒）。
+   * 先记切网代次再发 native 取消，结算层据此把取消片改走兜底链
+   * 在新网络重发，不当暂停收尾。返回打断的代次数。 */
+  interruptAria2ForNetworkSwitch(): number {
+    const keys: string[] = Array.from(this.aria2InFlightKeys.keys());
+    if (keys.length === 0) {
+      return 0;
+    }
+    for (const key of keys) {
+      this.netSwitchInterruptedKeys.add(key);
+    }
+    HlsDownloader.getAria2().then((bridge: typeof import('./Aria2Bridge') | null): void => {
+      if (bridge) {
+        for (const key of keys) {
+          bridge.cancelDownload(key);
+        }
+      }
+    }).catch((): void => {
+      // 桥不可用时在途调用按自身超时收尾，快超时已把上限压到秒级
+    });
+    logInfo(`切网重连：已打断 ${keys.length} 个在途 Aria2 分片批次，改走兜底链在新网络重发`);
+    return keys.length;
+  }
+
+  /** r635：本任务当前代次是否被切网打断（且用户未暂停/取消）。 */
+  private netSwitchInterrupted(taskId: string): boolean {
+    if (this.pauseFlags.has(taskId) || this.cancelFlags.has(taskId)) {
+      return false;
+    }
+    const key: string | undefined = this.runKeys.get(taskId);
+    return key !== undefined && this.netSwitchInterruptedKeys.has(key);
   }
 
   /** r456：这个错误是不是 Aria2 被取消（native 原因串带 ARIA2_CANCELLED 标记）。
@@ -1188,8 +1248,21 @@ export class HlsDownloader {
 
   /** r543：暂存文件路径（任务输出目录，与 Aria2 批量临时文件同口径） */
   private static spoolPathOf(task: DownloadTaskInfo, segIndex: number): string {
-    const dir: string = task.filePath.substring(0, task.filePath.lastIndexOf('/'));
-    return `${dir}/.hls_spool_${task.id}_${segIndex}.tmp`;
+    // r631：暂存片进 video/<taskId> 临时子目录，不再与成品同目录平铺
+    return `${TempDirs.taskTempDir(task)}/.hls_spool_${task.id}_${segIndex}.tmp`;
+  }
+
+  /** r631：读既有暂存片时新位置优先、历史平铺位置兜底（升级前暂停的任务续传不丢片） */
+  private static spoolPathExisting(task: DownloadTaskInfo, segIndex: number): string {
+    const fresh: string = HlsDownloader.spoolPathOf(task, segIndex);
+    try {
+      if (fs.accessSync(fresh)) {
+        return fresh;
+      }
+    } catch (e) {
+      // 查不到走历史位置
+    }
+    return `${TempDirs.legacyDirOf(task)}/.hls_spool_${task.id}_${segIndex}.tmp`;
   }
 
   /**
@@ -1848,9 +1921,10 @@ export class HlsDownloader {
     if (segments.some((s: HlsSegment): boolean => s.keyUri.length > 0)) {
       return;
     }
-    const dir: string = task.filePath.substring(0, task.filePath.lastIndexOf('/'));
     const prefix: string = `.hls_spool_${task.id}_`;
     const spoolSizes: Map<number, number> = new Map<number, number>();
+    // r631：新临时子目录 + 历史平铺目录都扫（升级前暂存孤儿仍可推断续传）
+    for (const dir of [TempDirs.taskTempDir(task), TempDirs.legacyDirOf(task)]) {
     try {
       const names: string[] = fs.listFileSync(dir);
       for (const name of names) {
@@ -1872,7 +1946,8 @@ export class HlsDownloader {
         }
       }
     } catch (e) {
-      return;
+      // 单个目录读不到不阻塞另一目录的孤儿推断
+    }
     }
     if (spoolSizes.size === 0) {
       return;
@@ -1910,7 +1985,7 @@ export class HlsDownloader {
     let verified: boolean = false;
     try {
       const spoolBuf: ArrayBuffer = HlsDownloader.readSpoolBuf(
-        HlsDownloader.spoolPathOf(task, minSpool));
+        HlsDownloader.spoolPathExisting(task, minSpool));
       const tailBuf: ArrayBuffer = new ArrayBuffer(firstSpoolSize);
       const tf: fs.File = fs.openSync(task.filePath, fs.OpenMode.READ_ONLY);
       try {
@@ -1945,6 +2020,11 @@ export class HlsDownloader {
         } catch (e) {
           // 删不掉不阻塞
         }
+        try {
+          fs.unlinkSync(`${TempDirs.legacyDirOf(task)}/.hls_spool_${task.id}_${idx}.tmp`);
+        } catch (e) {
+          // 历史位置没有就不管
+        }
       });
     }
   }
@@ -1963,6 +2043,10 @@ export class HlsDownloader {
     // 都带此键，暂停/取消按它一键全断；上一轮残留的在途调用带的是旧键，
     // 只会被旧键的取消命中（暂停时已发过），不会误伤本轮。
     this.runCounter++;
+    const prevRunKey: string | undefined = this.runKeys.get(task.id);
+    if (prevRunKey !== undefined) {
+      this.netSwitchInterruptedKeys.delete(prevRunKey);
+    }
     this.runKeys.set(task.id, `${task.id}#${this.runCounter}`);
     this.resetFlags(task.id);
     // r535：恢复落盘的 browserOnly 标记（应用重启后续传的已打标任务
@@ -2017,6 +2101,9 @@ export class HlsDownloader {
     // r89：不断点续传了。每次重跑不再无条件截断：先解析清单，再看库里记的
     // hlsDoneSegments——有已完成分片且文件还在，就跳过已下分片、续写文件；
     // 否则才从头写。挂后台回来、应用被杀、断网重连都不再丢已下的几十 MB。
+    // r634：SAMPLE-AES 自研 CTR 解密终局失败时 FFmpeg 本地清单兜底要用
+    // 本轮清单（刷新后同步更新，见 refreshPlaylist 处）
+    let playlistForFallback: HlsPlaylist | null = null;
     try {
       let playlist: HlsPlaylist;
       let usedStoredBody: boolean = false;
@@ -2040,6 +2127,7 @@ export class HlsDownloader {
       if (task.hlsDoneSegments > 0 && usedStoredBody) {
         logInfo(`HLS 续传：复用嗅探清单正文，从第 ${task.hlsDoneSegments} 个分片续下（不重拉清单）`);
       }
+      playlistForFallback = playlist;
       let segments: HlsSegment[] = playlist.segments;
       if (segments.length === 0) {
         throw new Error('播放列表中没有分片');
@@ -2886,6 +2974,7 @@ export class HlsDownloader {
             refreshCount++;
             segments = refreshed.playlist.segments;
             playlist = refreshed.playlist;
+            playlistForFallback = refreshed.playlist;
             // r585：旁听分片表同步换新签名，防旁听按过期地址抄片
             this.playlistSegments.set(task.id, segments);
             task.playlistText = refreshed.text;
@@ -3076,6 +3165,18 @@ export class HlsDownloader {
       // r216：别直接取 (e as Error).message——有些错误不是 Error 实例、或 message 本身是对象，
       // 拼进日志就变成 “[object Object]”，真实原因全丢了。先转成可读字符串。
       let msg: string = HlsDownloader.errorText(e);
+      // r634：SAMPLE-AES 自研 CTR 解密终局失败（同片 3 次降级重拉仍炸，
+      // 或密钥/PES/样本结构异常）→ FFmpeg 本地清单兜底：原始分片落沙箱
+      // + 本地 .m3u8（保留 EXT-X-KEY/IV/MAP）+ remux 解密转封装。
+      // 兜底成功按正常完成收尾；兜底也失败/暂停取消则回原失败口径。
+      // 仅主轨 SAMPLE-AES 触发，AES-128/256 与其它失败不进此路。
+      if (msg.indexOf('SAMPLE-AES') >= 0 && playlistForFallback !== null &&
+        !this.pauseFlags.has(task.id) && !this.cancelFlags.has(task.id)) {
+        const fbOk: boolean = await this.trySampleAesFfmpegFallback(task, playlistForFallback, hooks);
+        if (fbOk) {
+          return;
+        }
+      }
       // 403 到这里还没恢复：签名地址已过期（重拉清单也 403）或 CDN 拦住了所有客户端——
       // 重新抓一条新链接才有机会下，别让用户对着一句干巴巴的“HTTP 403”猜。
       // r225：别只写“已过期”——08:40 日志的 403 不是签名过期（签名还有效），
@@ -3087,6 +3188,216 @@ export class HlsDownloader {
       logWarn(`HLS 下载失败: ${msg}`);
       hooks.onFailed(task, msg);
       throw hinted ? new Error(msg) : (e instanceof Error ? e : new Error(msg));
+    }
+  }
+
+  /**
+   * r634：SAMPLE-AES FFmpeg 本地清单兜底（自研 CTR 终局失败才进）。
+   * 取舍：CTR 是主路（分片级续传、真相账、暂停语义都长在它上面，
+   * 不回退）；FFmpeg 路要整表重拉原始分片、无续传，只作解密结构
+   * 异常时的最后手段。原始分片落任务临时子目录 sampleaes/ 并改名
+   * 标准扩展（.ts/.m4s，等价 -allowed_extensions ALL），密钥落本地
+   * key 文件，生成保留 EXT-X-KEY（METHOD/IV）/EXT-X-MAP/
+   * EXT-X-BYTERANGE 的本地 .m3u8，MediaConverter.remuxLocalHls
+   * （-c copy +faststart）解密转封装到 .mp4。成功：成品落位（.ts
+   * 改名 .mp4 查重）+ 独立音轨合并 + 正常完成回调，返回 true；
+   * 任一步失败/暂停/取消：清理临时目录、返回 false 回原失败口径。
+   */
+  private async trySampleAesFfmpegFallback(task: DownloadTaskInfo,
+    playlist: HlsPlaylist, hooks: HlsHooks): Promise<boolean> {
+    const segs: HlsSegment[] = playlist.segments;
+    if (segs.length === 0) {
+      return false;
+    }
+    const dir: string = `${TempDirs.taskTempDir(task)}/sampleaes`;
+    const cleanup = (): void => {
+      try {
+        const names: string[] = fs.listFileSync(dir);
+        for (const name of names) {
+          try {
+            fs.unlinkSync(`${dir}/${name}`);
+          } catch (e) {
+            // 单文件删不掉不阻断其余清理
+          }
+        }
+        fs.rmdirSync(dir);
+      } catch (e) {
+        // 目录不存在/删不掉由任务临时清理兜底
+      }
+    };
+    try {
+      logWarn(`SAMPLE-AES 自研解密失败，转 FFmpeg 本地清单兜底：共 ${segs.length} 片整表重拉`);
+      cleanup();
+      fs.mkdirSync(dir, true);
+      const isFmp4: boolean = playlist.initUri.length > 0;
+      const segExt: string = isFmp4 ? 'm4s' : 'ts';
+      // 密钥落本地（同 URI 只拉一次；优先内存缓存）
+      const keyNames: Map<string, string> = new Map<string, string>();
+      for (const seg of segs) {
+        if (seg.keyUri.length === 0 || keyNames.has(seg.keyUri)) {
+          continue;
+        }
+        let key: Uint8Array | undefined = this.keyCache.get(seg.keyUri);
+        if (!key) {
+          const headers: Record<string, string> = this.headersFor(task, seg.keyUri);
+          key = new Uint8Array(await this.fetchKeyBuffer(seg.keyUri, headers, task));
+          this.keyCache.set(seg.keyUri, key);
+        }
+        const keyName: string = `key_${keyNames.size}.bin`;
+        const kf: fs.File = fs.openSync(`${dir}/${keyName}`,
+          fs.OpenMode.CREATE | fs.OpenMode.WRITE_ONLY | fs.OpenMode.TRUNC);
+        try {
+          fs.writeSync(kf.fd, new Uint8Array(key).buffer);
+        } finally {
+          fs.closeSync(kf.fd);
+        }
+        keyNames.set(seg.keyUri, keyName);
+      }
+      if (isFmp4) {
+        const initBuf: ArrayBuffer = await this.fetchInitSegment(
+          playlist.initUri, playlist.initByteRange, task);
+        const inf: fs.File = fs.openSync(`${dir}/init.mp4`,
+          fs.OpenMode.CREATE | fs.OpenMode.WRITE_ONLY | fs.OpenMode.TRUNC);
+        try {
+          fs.writeSync(inf.fd, initBuf);
+        } finally {
+          fs.closeSync(inf.fd);
+        }
+      }
+      // 4 路并发重拉原始分片落本地（TS 先剥伪装头，FFmpeg 认不出伪装）
+      let nextFetch: number = 0;
+      let fetched: number = 0;
+      const worker = async (): Promise<void> => {
+        while (nextFetch < segs.length) {
+          if (this.cancelFlags.has(task.id) || this.pauseFlags.has(task.id)) {
+            return;
+          }
+          const idx: number = nextFetch;
+          nextFetch++;
+          const seg: HlsSegment = segs[idx];
+          const raw: ArrayBuffer = await this.fetchSegment(task, seg);
+          let data: Uint8Array = new Uint8Array(raw);
+          if (!isFmp4) {
+            const strip: TsStripResult = stripTsDisguiseHeader(data);
+            if (strip.stripped > 0) {
+              data = strip.data;
+            }
+          }
+          const sf: fs.File = fs.openSync(`${dir}/seg_${idx}.${segExt}`,
+            fs.OpenMode.CREATE | fs.OpenMode.WRITE_ONLY | fs.OpenMode.TRUNC);
+          try {
+            fs.writeSync(sf.fd, new Uint8Array(data).buffer);
+          } finally {
+            fs.closeSync(sf.fd);
+          }
+          fetched++;
+          hooks.onProgress(task, fetched, segs.length);
+        }
+      };
+      const workers: Promise<void>[] = [];
+      for (let w: number = 0; w < Math.min(4, segs.length); w++) {
+        workers.push(worker());
+      }
+      await Promise.all(workers);
+      if (this.cancelFlags.has(task.id) || this.pauseFlags.has(task.id) ||
+        fetched < segs.length) {
+        logWarn(`SAMPLE-AES FFmpeg 兜底中断：已拉 ${fetched}/${segs.length} 片，回原失败口径`);
+        cleanup();
+        return false;
+      }
+      // 本地清单：保留 EXT-X-KEY/IV、EXT-X-MAP、EXT-X-BYTERANGE
+      let maxDur: number = 0;
+      for (const seg of segs) {
+        if (seg.duration > maxDur) {
+          maxDur = seg.duration;
+        }
+      }
+      let text: string = '#EXTM3U\n#EXT-X-VERSION:7\n' +
+        `#EXT-X-TARGETDURATION:${Math.max(1, Math.ceil(maxDur))}\n` +
+        '#EXT-X-MEDIA-SEQUENCE:0\n';
+      if (isFmp4) {
+        text += '#EXT-X-MAP:URI="init.mp4"\n';
+      }
+      let curKeySig: string = '';
+      for (let i: number = 0; i < segs.length; i++) {
+        const seg: HlsSegment = segs[i];
+        const keySig: string = seg.keyUri.length > 0 ?
+          `${seg.keyMethod}|${seg.keyUri}|${seg.keyIv}` : '';
+        if (keySig !== curKeySig) {
+          curKeySig = keySig;
+          if (keySig.length === 0) {
+            text += '#EXT-X-KEY:METHOD=NONE\n';
+          } else {
+            const keyName: string = keyNames.get(seg.keyUri) ?? '';
+            text += `#EXT-X-KEY:METHOD=${seg.keyMethod},URI="${keyName}"` +
+              (seg.keyIv.length > 0 ? `,IV=0x${seg.keyIv}` : '') + '\n';
+          }
+        }
+        if (seg.byteRange.length > 0) {
+          text += `#EXT-X-BYTERANGE:${seg.byteRange}\n`;
+        }
+        text += `#EXTINF:${seg.duration > 0 ? seg.duration : maxDur},\nseg_${i}.${segExt}\n`;
+      }
+      text += '#EXT-X-ENDLIST\n';
+      const m3u8Path: string = `${dir}/local.m3u8`;
+      const mf: fs.File = fs.openSync(m3u8Path,
+        fs.OpenMode.CREATE | fs.OpenMode.WRITE_ONLY | fs.OpenMode.TRUNC);
+      try {
+        fs.writeSync(mf.fd, text);
+      } finally {
+        fs.closeSync(mf.fd);
+      }
+      const outTmp: string = `${dir}/out.mp4`;
+      await MediaConverter.remuxLocalHls(m3u8Path, outTmp);
+      const outSize: number = fs.statSync(outTmp).size;
+      if (outSize <= 0) {
+        throw new Error('FFmpeg 本地清单解密产物为空');
+      }
+      // 成品落位：.ts 改名 .mp4（查重防覆盖他人文件，同 fMP4 口径）
+      if (task.filePath.toLowerCase().endsWith('.ts')) {
+        const outDir: string = task.filePath.substring(0, task.filePath.lastIndexOf('/'));
+        const base: string = task.fileName.substring(0, task.fileName.length - 3);
+        let mp4Name: string = `${base}.mp4`;
+        let mp4Path: string = `${outDir}/${mp4Name}`;
+        let n: number = 1;
+        while (HlsDownloader.fileExists(mp4Path) && n <= 999) {
+          mp4Name = `${base} (${n}).mp4`;
+          mp4Path = `${outDir}/${mp4Name}`;
+          n++;
+        }
+        task.fileName = mp4Name;
+        task.filePath = mp4Path;
+      }
+      TempDirs.moveTo(outTmp, task.filePath);
+      cleanup();
+      task.hlsDoneSegments = segs.length;
+      task.downloadedSize = outSize;
+      task.totalSize = outSize;
+      const store: DownloadStore = DownloadStore.getInstance();
+      await store.updateTask(task);
+      // 独立音轨照常合并；暂停返回 false 时静默退出、续传补合并
+      const mergedAudio: boolean = await this.downloadAudioAndMerge(task, hooks);
+      if (!mergedAudio) {
+        return true;
+      }
+      let finalSize: number = outSize;
+      try {
+        finalSize = fs.statSync(task.filePath).size;
+      } catch (e) {
+        // 读不到就用兜底产物大小
+      }
+      task.downloadedSize = finalSize;
+      task.totalSize = finalSize;
+      this.clearPersistedBrowserOnlyMark(task);
+      this.deleteWriteTruth(task);
+      this.clearParkedStateById(task.id);
+      logInfo(`SAMPLE-AES FFmpeg 本地清单兜底成功: ${task.fileName}（${finalSize} B）`);
+      hooks.onComplete(task);
+      return true;
+    } catch (e) {
+      logWarn(`SAMPLE-AES FFmpeg 本地清单兜底失败，回原失败口径: ${HlsDownloader.errorText(e)}`);
+      cleanup();
+      return false;
     }
   }
 
@@ -3129,8 +3440,8 @@ export class HlsDownloader {
     hooks?: HlsHooks): Promise<boolean> {
     const store: DownloadStore = DownloadStore.getInstance();
     const dir: string = task.filePath.substring(0, task.filePath.lastIndexOf('/'));
-    const audioTmp: string = `${dir}/.hls_audio_${task.id}.tmp`;
-    const mergedTmp: string = `${dir}/.hls_merged_${task.id}.mp4`;
+    const audioTmp: string = `${TempDirs.taskTempDir(task)}/.hls_audio_${task.id}.tmp`;
+    const mergedTmp: string = `${TempDirs.taskTempDir(task)}/.hls_merged_${task.id}.mp4`;
     logInfo(`独立音轨：开始拉音轨清单 ${task.audioUrl}`);
     let audioPlaylist: HlsPlaylist;
     try {
@@ -3182,10 +3493,27 @@ export class HlsDownloader {
           const seg: HlsSegment = segs[idx];
           const raw: ArrayBuffer = await this.fetchSegment(task, seg);
           let data: Uint8Array = new Uint8Array(raw);
+          // r634：独立音轨补 TS 伪装头剥离（与主轨 writeOneBuf 同口径：
+          // SAMPLE-AES TS 解密靠首字节 0x47 分流须解密前剥，解密后/无加密
+          // 落盘前再剥；fMP4 initUri 非空不剥）
+          if (audioPlaylist.initUri.length === 0 && seg.keyMethod === 'SAMPLE-AES') {
+            const pre: TsStripResult = stripTsDisguiseHeader(data);
+            if (pre.stripped > 0) {
+              logInfo(`TS 伪装头剥离：音轨分片 ${seg.index} 解密前裁掉 ${pre.stripped} B`);
+              data = pre.data;
+            }
+          }
           if (seg.keyUri.length > 0) {
             data = seg.keyMethod === 'SAMPLE-AES' ?
               await this.decryptSampleAes(data, seg, task) :
               await this.decryptSegment(data, seg, task);
+          }
+          if (audioPlaylist.initUri.length === 0) {
+            const strip: TsStripResult = stripTsDisguiseHeader(data);
+            if (strip.stripped > 0) {
+              logInfo(`TS 伪装头剥离：音轨分片 ${seg.index} 裁掉 ${strip.stripped} B 伪装头`);
+              data = strip.data;
+            }
           }
           bufs.set(idx, data);
           while (bufs.has(nextWrite)) {
@@ -3270,7 +3598,7 @@ export class HlsDownloader {
         n++;
       }
       try {
-        fs.renameSync(mergedTmp, mp4Path);
+        TempDirs.moveTo(mergedTmp, mp4Path);
       } catch (e) {
         throw new Error(`独立音轨合并产物落位失败: ${HlsDownloader.errorText(e)}`);
       }
@@ -3283,7 +3611,7 @@ export class HlsDownloader {
       task.filePath = mp4Path;
     } else {
       try {
-        fs.renameSync(mergedTmp, task.filePath);
+        TempDirs.moveTo(mergedTmp, task.filePath);
       } catch (e) {
         throw new Error(`独立音轨合并产物落位失败: ${HlsDownloader.errorText(e)}`);
       }
@@ -3382,8 +3710,7 @@ export class HlsDownloader {
    * 任务）不代表清单拉不到，逐次一试的成本只是一次快速失败。
    */
   private async fetchPlaylistViaUtls(playlistUrl: string, task: DownloadTaskInfo): Promise<string> {
-    const dir: string = task.filePath.substring(0, task.filePath.lastIndexOf('/'));
-    const tmpPath: string = `${dir}/.hls_utls_playlist_${task.id}.tmp`;
+    const tmpPath: string = `${TempDirs.taskTempDir(task)}/.hls_utls_playlist_${task.id}.tmp`;
     let failReason: string = '';
     try {
       const bridge: typeof import('./UtlsProbeBridge') | null = await HlsDownloader.getUtls();
@@ -4076,7 +4403,7 @@ export class HlsDownloader {
       // r229：先试 WebView“下载”（不走 CORS，初始化分片是二进制文件，fetch 会被 CORS 拦）
       try {
         logWarn(`初始化分片原生拉取失败（${lastError.message}），改走 WebView 下载: ${uri}`);
-        const tmpPath: string = `${task.filePath.substring(0, task.filePath.lastIndexOf('/'))}/.hls_init_${task.id}.tmp`;
+        const tmpPath: string = `${TempDirs.taskTempDir(task)}/.hls_init_${task.id}.tmp`;
         try {
           await WebViewDownloader.download(uri, tmpPath);
           const stat: fs.Stat = fs.statSync(tmpPath);
@@ -4180,8 +4507,7 @@ export class HlsDownloader {
       throw new Error('WebView 未就绪');
     }
     // 临时文件：和任务文件同目录（不跨盘），文件名带分片序号防重名
-    const dir: string = task.filePath.substring(0, task.filePath.lastIndexOf('/'));
-    const tmpPath: string = `${dir}/.hls_seg_${task.id}_${seg.index}.tmp`;
+    const tmpPath: string = `${TempDirs.taskTempDir(task)}/.hls_seg_${task.id}_${seg.index}.tmp`;
     let lastReceived: number = 0;
     try {
       await WebViewDownloader.download(seg.uri, tmpPath, (received: number): void => {
@@ -4253,8 +4579,7 @@ export class HlsDownloader {
     if (!WebViewDownloader.available()) {
       throw new Error('WebView 未就绪');
     }
-    const dir: string = task.filePath.substring(0, task.filePath.lastIndexOf('/'));
-    const tmpPath: string = `${dir}/.hls_key_${task.id}.tmp`;
+    const tmpPath: string = `${TempDirs.taskTempDir(task)}/.hls_key_${task.id}.tmp`;
     try {
       await WebViewDownloader.download(keyUri, tmpPath);
       const stat: fs.Stat = fs.statSync(tmpPath);
@@ -4426,8 +4751,7 @@ export class HlsDownloader {
     if (!bridge) {
       throw new Error('Aria2 不可用');
     }
-    const dir: string = task.filePath.substring(0, task.filePath.lastIndexOf('/'));
-    const tmpPath: string = `${dir}/.hls_aria2_playlist_${task.id}.tmp`;
+    const tmpPath: string = `${TempDirs.taskTempDir(task)}/.hls_aria2_playlist_${task.id}.tmp`;
     logInfo(`Aria2 拉清单: ${playlistUrl.substring(0, 100)}`);
     // r605：单级时限竞速——超时按取消键掐断 native 会话快速回落，
     // 不陪握手卡死吃满 connect-timeout/max-tries（见常量注）。取消键
@@ -4436,7 +4760,7 @@ export class HlsDownloader {
     // finally 自清；未处理拒绝在此吞掉防 unhandled。
     const cancelKey: string = `${task.id}#playlist#${Date.now()}`;
     const fetchPromise: Promise<string> =
-      bridge.fetchText(playlistUrl, headers, tmpPath, cancelKey);
+      bridge.fetchText(playlistUrl, headers, tmpPath, cancelKey, true);
     fetchPromise.catch((): void => {
       // 超时取消后的迟到拒绝：竞速分支已处置
     });
@@ -4464,8 +4788,7 @@ export class HlsDownloader {
     if (!bridge) {
       throw new Error('Aria2 不可用');
     }
-    const dir: string = task.filePath.substring(0, task.filePath.lastIndexOf('/'));
-    const tmpPath: string = `${dir}/.hls_aria2_seg_${task.id}_${seg.index}.tmp`;
+    const tmpPath: string = `${TempDirs.taskTempDir(task)}/.hls_aria2_seg_${task.id}_${seg.index}.tmp`;
     let range: string = '';
     if (seg.byteRange.length > 0) {
       const parts: string[] = seg.byteRange.split('@');
@@ -4481,15 +4804,22 @@ export class HlsDownloader {
     // 转增量再累加；完成时按实际字节数补齐余量，不双算。
     // r456：带本轮取消键——暂停/取消时 native 按键摘除本分片（见 pause）。
     let segCompleted: number = 0;
-    const buf: ArrayBuffer = await bridge.fetchArrayBuffer(seg.uri, headers, tmpPath, range,
-      (completed: number, total: number): void => {
-        const delta: number = Math.max(0, completed - segCompleted);
-        segCompleted = completed;
-        task.downloadedSize += delta;
-        if (onBytes) {
-          onBytes(task);
-        }
-      }, this.runKeys.get(task.id) ?? '');
+    const segRunKey: string = this.runKeys.get(task.id) ?? '';
+    this.aria2InFlightEnter(segRunKey);
+    let buf: ArrayBuffer;
+    try {
+      buf = await bridge.fetchArrayBuffer(seg.uri, headers, tmpPath, range,
+        (completed: number, total: number): void => {
+          const delta: number = Math.max(0, completed - segCompleted);
+          segCompleted = completed;
+          task.downloadedSize += delta;
+          if (onBytes) {
+            onBytes(task);
+          }
+        }, segRunKey, true);
+    } finally {
+      this.aria2InFlightLeave(segRunKey);
+    }
     if (seg.byteRange.length > 0) {
       // Range 语义：aria2 下到的应正好是该区间；服务器若回 200（整文件）长度会对不上，
       // 抛错落回原有链路（WebView 下载会整文件拉下来再截区间）。
@@ -5063,7 +5393,6 @@ export class HlsDownloader {
       this.convertParkedErrors(task, batch, settledBufs, settledErrs, onBytes);
       return;
     }
-    const dir: string = task.filePath.substring(0, task.filePath.lastIndexOf('/'));
     // 组装批量项：请求头/Range/临时路径与 fetchSegmentViaAria2 逐字同口径。
     // Range 非法的片不进批量（记预置错误、稍后走兜底——与单片路径里
     // fetchSegmentViaAria2 先抛错再落兜底的行为一致）。
@@ -5100,7 +5429,7 @@ export class HlsDownloader {
       itemBatchIdx.push(idx);
       items.push({
         url: seg.uri,
-        outPath: `${dir}/.hls_aria2_seg_${task.id}_${seg.index}.tmp`,
+        outPath: `${TempDirs.taskTempDir(task)}/.hls_aria2_seg_${task.id}_${seg.index}.tmp`,
         headers: this.headersFor(task, seg.uri),
         range: range
       });
@@ -5140,7 +5469,9 @@ export class HlsDownloader {
     const segCompleted: number[] = new Array<number>(batch.length).fill(0);
     let results: HlsAria2BatchResult[] | null = null;
     let batchError: Error | null = null;
+    const batchRunKey: string = this.runKeys.get(task.id) ?? '';
     if (items.length > 0) {
+      this.aria2InFlightEnter(batchRunKey);
       try {
         results = await bridge.downloadBatch(items,
           (index: number, completed: number, total: number): void => {
@@ -5154,12 +5485,22 @@ export class HlsDownloader {
             if (onBytes) {
               onBytes(task);
             }
-          }, this.runKeys.get(task.id) ?? '', onSessionWait);
+          }, batchRunKey, onSessionWait, true);
       } catch (e) {
         // 整批没跑起来（native 缺失/参数非法）：不是取消就全片走兜底，
         // 是取消就全片记取消（与单片路径 fetchSegment 的取消上抛同语义）。
         batchError = HttpClient.normalizeError(e as Object);
+      } finally {
+        this.aria2InFlightLeave(batchRunKey);
       }
+    }
+    // r635：本批是否被切网打断（取消错误改走兜底重发、不当停止）
+    const batchNetInterrupted: boolean = this.netSwitchInterrupted(task.id);
+    const batchHasCancelled: boolean =
+      (batchError !== null && HlsDownloader.isAria2Cancelled(batchError)) ||
+      (results !== null && results.some((r: HlsAria2BatchResult): boolean => r.cancelled));
+    if (batchNetInterrupted && batchHasCancelled) {
+      logInfo('切网重连：Aria2 批次已被打断，取消片改走兜底链在新网络重发');
     }
     // 逐片归置：成功读文件、取消记错、失败攒起来并发走兜底
     const fallbackIdx: number[] = [];
@@ -5179,7 +5520,7 @@ export class HlsDownloader {
         continue;
       }
       if (batchError) {
-        if (HlsDownloader.isAria2Cancelled(batchError)) {
+        if (HlsDownloader.isAria2Cancelled(batchError) && !batchNetInterrupted) {
           settledErrs[idx] = batchError;
         } else {
           fallbackIdx.push(idx);
@@ -5196,7 +5537,12 @@ export class HlsDownloader {
         continue;
       }
       if (r.cancelled) {
-        settledErrs[idx] = new Error(r.error.length > 0 ? r.error : 'ARIA2_CANCELLED: 下载已被暂停取消');
+        if (batchNetInterrupted) {
+          fallbackIdx.push(idx);
+          fallbackErr.set(idx, new Error('切网打断 Aria2 批次，改走兜底链在新网络重发'));
+        } else {
+          settledErrs[idx] = new Error(r.error.length > 0 ? r.error : 'ARIA2_CANCELLED: 下载已被暂停取消');
+        }
         continue;
       }
       if (!r.ok) {
@@ -5210,7 +5556,7 @@ export class HlsDownloader {
         fallbackErr.set(idx, new Error(r.error));
         continue;
       }
-      const tmpPath: string = `${dir}/.hls_aria2_seg_${task.id}_${seg.index}.tmp`;
+      const tmpPath: string = `${TempDirs.taskTempDir(task)}/.hls_aria2_seg_${task.id}_${seg.index}.tmp`;
       try {
         const buf: ArrayBuffer = HlsDownloader.readAria2TmpFile(tmpPath);
         if (seg.byteRange.length > 0) {
@@ -5246,7 +5592,7 @@ export class HlsDownloader {
     for (const idx of fallbackIdx) {
       const seg: HlsSegment = batch[idx];
       try {
-        fs.unlinkSync(`${dir}/.hls_aria2_seg_${task.id}_${seg.index}.tmp`);
+        fs.unlinkSync(`${TempDirs.taskTempDir(task)}/.hls_aria2_seg_${task.id}_${seg.index}.tmp`);
       } catch (e) {
         // 不存在/删不掉都不阻塞
       }
@@ -5278,8 +5624,7 @@ export class HlsDownloader {
     if (!bridge) {
       throw new Error('Aria2 不可用');
     }
-    const dir: string = task.filePath.substring(0, task.filePath.lastIndexOf('/'));
-    const tmpPath: string = `${dir}/.hls_aria2_init_${task.id}.tmp`;
+    const tmpPath: string = `${TempDirs.taskTempDir(task)}/.hls_aria2_init_${task.id}.tmp`;
     let range: string = '';
     if (byteRange.length > 0) {
       const parts: string[] = byteRange.split('@');
@@ -5291,7 +5636,8 @@ export class HlsDownloader {
       range = `${off}-${off + len - 1}`;
     }
     logInfo(`Aria2 拉初始化分片: ${uri.substring(0, 100)}`);
-    const buf: ArrayBuffer = await bridge.fetchArrayBuffer(uri, headers, tmpPath, range);
+    const buf: ArrayBuffer = await bridge.fetchArrayBuffer(uri, headers, tmpPath, range,
+      undefined, '', true);
     if (byteRange.length > 0) {
       // Range 语义：aria2 下到的就是该区间，不用再截；但长度不对要报错
       const wantLen: number = parseInt(byteRange.split('@')[0], 10);
@@ -5309,10 +5655,9 @@ export class HlsDownloader {
     if (!bridge) {
       throw new Error('Aria2 不可用');
     }
-    const dir: string = task.filePath.substring(0, task.filePath.lastIndexOf('/'));
-    const tmpPath: string = `${dir}/.hls_aria2_key_${task.id}.tmp`;
+    const tmpPath: string = `${TempDirs.taskTempDir(task)}/.hls_aria2_key_${task.id}.tmp`;
     logInfo(`Aria2 拉密钥: ${keyUri.substring(0, 100)}`);
-    return await bridge.fetchArrayBuffer(keyUri, headers, tmpPath);
+    return await bridge.fetchArrayBuffer(keyUri, headers, tmpPath, '', undefined, '', true);
   }
 
   /**
@@ -5402,7 +5747,7 @@ export class HlsDownloader {
     if (!segments) {
       throw new Error('旁听终止：无清单上下文（start 未登记分片表）');
     }
-    const dir: string = task.filePath.substring(0, task.filePath.lastIndexOf('/'));
+    const dir: string = TempDirs.taskTempDir(task); // r631：旁听抄片进临时子目录
     const infos: PassiveSegmentInfo[] = segments.map((s: HlsSegment): PassiveSegmentInfo => {
       return { index: s.index, uri: s.uri, duration: s.duration };
     });
@@ -5716,7 +6061,7 @@ export class HlsDownloader {
 
   /** r707：接管配方落盘文件路径（任务输出目录，按任务 id 一份）。 */
   private static takeoverRecipePath(task: DownloadTaskInfo): string {
-    return `${HlsDownloader.taskDirOf(task)}/.hls_takeover_recipe_${task.id}.json`;
+    return `${TempDirs.taskTempDir(task)}/.hls_takeover_recipe_${task.id}.json`;
   }
 
   /**
@@ -5751,7 +6096,8 @@ export class HlsDownloader {
    */
   private loadTakeoverRecipe(task: DownloadTaskInfo): PersistedTakeoverRecipe | null {
     try {
-      const path: string = HlsDownloader.takeoverRecipePath(task);
+      const path: string = HlsDownloader.sidecarPathExisting(task,
+        `.hls_takeover_recipe_${task.id}.json`);
       const st: fs.Stat = fs.statSync(path);
       if (st.size <= 0 || st.size > 16384) {
         return null;
@@ -5791,12 +6137,29 @@ export class HlsDownloader {
     } catch (e) {
       // 文件不在就不管
     }
+    try {
+      fs.unlinkSync(`${TempDirs.legacyDirOf(task)}/.hls_takeover_recipe_${task.id}.json`);
+    } catch (e) {
+      // 历史位置没有就不管
+    }
   }
 
   /** r550：写盘真相旁路文件路径（任务输出目录，与暂存文件同口径）。 */
   private static writeTruthPath(task: DownloadTaskInfo): string {
-    const dir: string = task.filePath.substring(0, task.filePath.lastIndexOf('/'));
-    return `${dir}/.hls_write_truth_${task.id}.json`;
+    return `${TempDirs.taskTempDir(task)}/.hls_write_truth_${task.id}.json`;
+  }
+
+  /** r631：读既有旁路文件时新位置优先、历史平铺兜底 */
+  private static sidecarPathExisting(task: DownloadTaskInfo, fileName: string): string {
+    const fresh: string = `${TempDirs.taskTempDir(task)}/${fileName}`;
+    try {
+      if (fs.accessSync(fresh)) {
+        return fresh;
+      }
+    } catch (e) {
+      // 查不到走历史位置
+    }
+    return `${TempDirs.legacyDirOf(task)}/${fileName}`;
   }
 
   /**
@@ -5831,7 +6194,8 @@ export class HlsDownloader {
   /** r550：读回写盘真相；文件不在/内容坏/任务对不上 → null（按无真相处理）。 */
   private loadWriteTruth(task: DownloadTaskInfo): HlsWriteTruth | null {
     try {
-      const path: string = HlsDownloader.writeTruthPath(task);
+      const path: string = HlsDownloader.sidecarPathExisting(task,
+        `.hls_write_truth_${task.id}.json`);
       const st: fs.Stat = fs.statSync(path);
       if (st.size <= 0 || st.size > 4096) {
         return null;
@@ -5862,6 +6226,11 @@ export class HlsDownloader {
       fs.unlinkSync(HlsDownloader.writeTruthPath(task));
     } catch (e) {
       // 文件不在就不管
+    }
+    try {
+      fs.unlinkSync(`${TempDirs.legacyDirOf(task)}/.hls_write_truth_${task.id}.json`);
+    } catch (e) {
+      // 历史位置没有就不管
     }
   }
 
@@ -6861,8 +7230,7 @@ export class HlsDownloader {
       cookie = session.headers['Cookie'] ?? '';
       referer = task.referer;
     }
-    const dir: string = task.filePath.substring(0, task.filePath.lastIndexOf('/'));
-    const tmpPath: string = `${dir}/.hls_utls_seg_${task.id}_${seg.index}${tmpSuffix}.tmp`;
+    const tmpPath: string = `${TempDirs.taskTempDir(task)}/.hls_utls_seg_${task.id}_${seg.index}${tmpSuffix}.tmp`;
     const segStartMs: number = Date.now();
     const text: string = await bridge.utlsFetchToFileText(seg.uri, referer, cookie, ua, tmpPath);
     // r535：Go 侧证书放宽过（CERT_RELAXED: 1）先记账（每任务一行明示）
@@ -7259,10 +7627,17 @@ export class HlsDownloader {
     } catch (e) {
       // r456：被暂停/取消摘除的 Aria2 分片立刻上抛——它不是失败，落进下面的
       // 兜底/重试链会把“立即暂停”拖成几十秒的重试，语义全错。
-      if (HlsDownloader.isAria2Cancelled(e as Error)) {
+      if (HlsDownloader.isAria2Cancelled(e as Error) &&
+        !this.netSwitchInterrupted(task.id)) {
         throw HttpClient.normalizeError(e as Object);
       }
       lastError = e as Error;
+      if (HlsDownloader.isAria2Cancelled(e as Error)) {
+        logInfo(`分片 ${seg.index} Aria2 被切网打断，改走兜底链在新网络重发`);
+      } else {
+        // r635：单片路此前不记 TLS 熔断，握手失败逐片重复陪等；与批量同口径
+        this.noteAria2TlsFailure(seg.uri, lastError.message);
+      }
       if (seg.byteRange.length > 0 && HlsDownloader.isAria2RangeIncompatible(lastError.message)) {
         this.tripByteRangeBreaker(task, lastError.message);
       }

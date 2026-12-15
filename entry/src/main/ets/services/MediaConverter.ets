@@ -12,6 +12,7 @@
  * 画质/音质取决于码率设置。
  */
 import fs from '@ohos.file.fs';
+import statfs from '@ohos.file.statvfs';
 import media from '@ohos.multimedia.media';
 import { logInfo, logWarn } from '../utils/Logger';
 import { taskpool } from '@kit.ArkTS';
@@ -315,6 +316,7 @@ export class MediaConverter {
     const head: Uint8Array = MediaConverter.readHead(srcPath, 64);
     const srcSize: number = MediaConverter.fileSize(srcPath);
     logInfo(`转 MP4 源文件嗅探: ${MediaConverter.sniffFormat(head)}，大小 ${srcSize} B，头64B=${MediaConverter.toHex(head)}`);
+    MediaConverter.ensureFreeSpaceForWrite(dstPath, srcSize, '转 MP4/重封装');
     const bridge: FfmpegBridge | null = await MediaConverter.getFfmpeg();
     if (bridge && MediaConverter.FFMPEG_REMUX_ENABLED) {
       try {
@@ -750,6 +752,7 @@ export class MediaConverter {
       throw new Error('FFmpeg 不可用，无法合并音视频');
     }
     const srcSize: number = MediaConverter.fileSize(videoPath) + MediaConverter.fileSize(audioPath);
+    MediaConverter.ensureFreeSpaceForWrite(outputPath, srcSize, '音视频合并');
     const startMs: number = Date.now();
     let timerId = -1;
     try {
@@ -771,6 +774,35 @@ export class MediaConverter {
         clearInterval(timerId);
       }
     }
+    return outputPath;
+  }
+
+  /**
+   * r634：本地 m3u8 索引 → MP4（SAMPLE-AES 兜底解密+无损转封装）。
+   * native 桥无 CLI 参数面：-c copy 与 movflags +faststart 由 remux 本体
+   * 固定实现；-allowed_extensions ALL 的等价处理在调用方——本地分片
+   * 一律改名标准扩展（.ts/.m4s）落沙箱，HLS demuxer 不会因伪装扩展
+   * 拒读。FFmpeg 不可用抛错，调用方回原失败口径。
+   */
+  static async remuxLocalHls(m3u8Path: string, outputPath: string): Promise<string> {
+    const bridge: FfmpegBridge | null = await MediaConverter.getFfmpeg();
+    if (!bridge) {
+      throw new Error('FFmpeg 不可用，无法走本地清单解密');
+    }
+    // r636：待处理总量=本地清单同目录分片总大小（清单本身只是索引）。
+    let segBytes: number = 0;
+    try {
+      const segDir: string = m3u8Path.substring(0, m3u8Path.lastIndexOf('/'));
+      for (const name of fs.listFileSync(segDir)) {
+        segBytes += MediaConverter.fileSize(`${segDir}/${name}`);
+      }
+    } catch (e) {
+      segBytes = 0;
+    }
+    MediaConverter.ensureFreeSpaceForWrite(outputPath, segBytes, '本地清单解密转封装');
+    logInfo(`remuxLocalHls 开始: ${m3u8Path} -> ${outputPath}`);
+    await MediaConverter.remuxWithProgress(bridge, m3u8Path, outputPath, undefined, 0, 0, true);
+    logInfo(`remuxLocalHls 完成: ${outputPath}`);
     return outputPath;
   }
 
@@ -812,6 +844,36 @@ export class MediaConverter {
     }
   }
 
+  /** r636：合并/remux/转码落盘前防爆盘——输出所在分区可用空间须大于
+   * 待处理总大小*1.2（faststart 二次搬移/临时文件余量），不足抛明确
+   * 「存储空间不足（需清理约 XX MB）」拦截，绝不强写坏分片/半成品；
+   * statvfs 失败降级放行不误杀。调用方既有 catch 保留原文件口径不变。 */
+  static ensureFreeSpaceForWrite(outputPath: string, inputBytes: number, what: string): void {
+    if (inputBytes <= 0 || outputPath.length === 0) {
+      return;
+    }
+    const slash: number = outputPath.lastIndexOf('/');
+    const probePath: string = slash > 0 ? outputPath.substring(0, slash) : outputPath;
+    let freeBytes: number = -1;
+    try {
+      freeBytes = statfs.getFreeSizeSync(probePath);
+    } catch (e) {
+      logWarn(`防爆盘(${what})：statvfs 失败，降级放行: ${(e as Error).message}`);
+      return;
+    }
+    if (!Number.isFinite(freeBytes) || freeBytes < 0) {
+      return;
+    }
+    const need: number = Math.floor(inputBytes * 1.2);
+    if (freeBytes > need) {
+      return;
+    }
+    const cleanMb: number = Math.ceil((need - freeBytes) / (1024 * 1024));
+    throw new Error(`存储空间不足（需清理约 ${cleanMb} MB）：${what}需约 ` +
+      `${Math.ceil(need / (1024 * 1024))} MB（含 20% 安全余量），` +
+      `当前可用 ${Math.floor(freeBytes / (1024 * 1024))} MB`);
+  }
+
   /**
    * r617：公开的系统重编码入口——把任意可解码容器（WebM/VP9/Opus 等）重编码成
    * H264/AAC 的 MP4。用于 SABR 录制：MSE 分片是 VP9/Opus，FFmpeg -c copy 塞进
@@ -846,6 +908,9 @@ export class MediaConverter {
 
   private static async transcode(srcPath: string, dstPath: string, audioOnly: boolean,
     onProgress?: TranscodeProgress): Promise<string> {
+    // r636：打开 dst 即 TRUNC，防爆盘必须在开文件之前。
+    MediaConverter.ensureFreeSpaceForWrite(dstPath, MediaConverter.fileSize(srcPath),
+      audioOnly ? '提取音频' : '系统转码');
     const srcFile: fs.File = fs.openSync(srcPath, fs.OpenMode.READ_ONLY);
     const dstFile: fs.File = fs.openSync(dstPath, fs.OpenMode.CREATE | fs.OpenMode.READ_WRITE | fs.OpenMode.TRUNC);
     const transcoder: media.AVTranscoder = await media.createAVTranscoder();

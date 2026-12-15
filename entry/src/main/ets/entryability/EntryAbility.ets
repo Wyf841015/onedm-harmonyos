@@ -44,6 +44,7 @@ import { MediaConverter } from '../services/MediaConverter';
 import { LegacyCookieCleanup } from '../services/LegacyCookieCleanup';
 import { SniffHost } from '../services/SniffHost';
 import { CdpPassiveSniffer } from '../services/CdpPassiveSniffer';
+import { SniffRuleManager } from '../services/SniffRuleManager';
 
 export default class EntryAbility extends UIAbility {
   /** 待打开的主题链接（idmtheme 深链收到后由首页 onPageShow 消费） */
@@ -234,6 +235,8 @@ export default class EntryAbility extends UIAbility {
   /** 首帧之后才需要的初始化：全部异步串行跑，失败只记日志，不影响已经显示出来的首页 */
   private async initDeferred(): Promise<void> {
     try {
+      // r637：动态嗅探规则库——本地秒读（沙箱/rawfile/兜底）+ 后台异步热更新，不阻塞
+      SniffRuleManager.getInstance().init(this.context);
       await AdBlocker.getInstance().init(this.context);
       await PasswordStore.getInstance().init(this.context);
       await CapturedLinksStore.getInstance().init(this.context);

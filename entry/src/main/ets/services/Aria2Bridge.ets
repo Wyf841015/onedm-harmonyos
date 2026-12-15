@@ -106,9 +106,9 @@ export async function download(url: string, outPath: string,
   headers: Record<string, string>, range?: string,
   onProgress?: Aria2ProgressCallback, cancelKey?: string,
   onSessionWait?: Aria2SessionWaitCallback, perTaskLimitKBps?: number,
-  parallelSmallStream?: boolean): Promise<void> {
+  parallelSmallStream?: boolean, fastTimeout?: boolean): Promise<void> {
   await downloadOrThrow(url, outPath, headers, range, onProgress, cancelKey, onSessionWait,
-    perTaskLimitKBps, parallelSmallStream);
+    perTaskLimitKBps, parallelSmallStream, fastTimeout);
 }
 
 /** r603：主动把某次下载留下的 aria2.log 尾部记进运行日志（超时/取消等
@@ -118,6 +118,26 @@ export function dumpLogTail(outPath: string): void {
 }
 
 /** r491：把会话选项串里的 max-download-limit 行换成单任务限速值（KB/s → aria2 的 NK） */
+/** r635：HLS 清单/分片快速熔断选项——connect-timeout=5、timeout=8，
+ * 且 max-tries 收为 1：只压超时不收重试次数的话，握手卡死仍要连试
+ * 设置的 5 次（5s×5+retry-wait），熔断回落照样迟到。HLS 侧失败有
+ * 原生/会话头/uTLS 兜底链承接，Aria2 本级只试一轮。直链下载不传
+ * 此标志、仍吃设置页全局超时/重试。 */
+function optionsWithFastTimeout(base: string): string {
+  return base.split('\n').map((line: string): string => {
+    if (line.startsWith('connect-timeout=')) {
+      return 'connect-timeout=5';
+    }
+    if (line.startsWith('timeout=')) {
+      return 'timeout=8';
+    }
+    if (line.startsWith('max-tries=')) {
+      return 'max-tries=1';
+    }
+    return line;
+  }).join('\n');
+}
+
 function optionsWithPerTaskLimit(base: string, perTaskLimitKBps: number): string {
   const lines: string[] = base.split('\n')
     .filter((l: string): boolean => !l.startsWith('max-download-limit='));
@@ -164,7 +184,8 @@ interface Aria2BatchResultJson {
  */
 export async function downloadBatch(items: Aria2BatchItem[],
   onProgress?: Aria2BatchProgressCallback, cancelKey?: string,
-  onSessionWait?: Aria2SessionWaitCallback): Promise<Aria2BatchItemResult[]> {
+  onSessionWait?: Aria2SessionWaitCallback,
+  fastTimeout?: boolean): Promise<Aria2BatchItemResult[]> {
   if (items.length === 0) {
     return [];
   }
@@ -190,7 +211,9 @@ export async function downloadBatch(items: Aria2BatchItem[],
     json = await (fn as (urls: string[], outs: string[], headers: string[], ranges: string[],
       options: string, onProgress?: Aria2BatchProgressCallback,
       cancelKey?: string) => Promise<string>)(urls, outs, headersArr, ranges,
-      SettingsStore.getInstance().aria2OptionsString(), wrappedProgress, cancelKey ?? '');
+      fastTimeout ? optionsWithFastTimeout(SettingsStore.getInstance().aria2OptionsString())
+        : SettingsStore.getInstance().aria2OptionsString(),
+      wrappedProgress, cancelKey ?? '');
   } catch (e) {
     dumpAria2LogTail(items[0].outPath);
     throw e instanceof Error ? e : new Error(`${e}`);
@@ -278,7 +301,7 @@ async function downloadOrThrow(url: string, outPath: string,
   headers: Record<string, string>, range?: string,
   onProgress?: Aria2ProgressCallback, cancelKey?: string,
   onSessionWait?: Aria2SessionWaitCallback, perTaskLimitKBps?: number,
-  parallelSmallStream?: boolean): Promise<void> {
+  parallelSmallStream?: boolean, fastTimeout?: boolean): Promise<void> {
   // r473：占用记账——本调用在途期间计数在册（fetchArrayBuffer/fetchBytes
   // 也经此路，一并计入占用，但它们不带等待回调、不报等待）。
   const track: Aria2SessionTrack = aria2SessionEnter(onSessionWait);
@@ -313,8 +336,11 @@ async function downloadOrThrow(url: string, outPath: string,
         return line;
       }).join('\n');
     }
-    const options: string = (perTaskLimitKBps !== undefined && perTaskLimitKBps > 0)
+    let options: string = (perTaskLimitKBps !== undefined && perTaskLimitKBps > 0)
       ? optionsWithPerTaskLimit(baseOptions, perTaskLimitKBps) : baseOptions;
+    if (fastTimeout) {
+      options = optionsWithFastTimeout(options);
+    }
     if (forceIPv4) {
       logInfo('Aria2 对该任务强制 IPv4（googlevideo 出口 IPv6 被封，r599）');
     }
@@ -332,9 +358,10 @@ async function downloadOrThrow(url: string, outPath: string,
 
 /** Aria2 拉文本（清单）：下到 tmpPath，读成字符串，删临时文件。 */
 export async function fetchText(url: string, headers: Record<string, string>,
-  tmpPath: string, cancelKey?: string): Promise<string> {
+  tmpPath: string, cancelKey?: string, fastTimeout?: boolean): Promise<string> {
   try {
-    await downloadOrThrow(url, tmpPath, headers, '', undefined, cancelKey);
+    await downloadOrThrow(url, tmpPath, headers, '', undefined, cancelKey,
+      undefined, undefined, undefined, fastTimeout);
     const stat: fs.Stat = fs.statSync(tmpPath);
     if (stat.size <= 0) {
       throw new Error('Aria2 拉到的文件是空的');
@@ -356,9 +383,10 @@ export async function fetchText(url: string, headers: Record<string, string>,
  */
 export async function fetchArrayBuffer(url: string, headers: Record<string, string>,
   tmpPath: string, range?: string, onProgress?: Aria2ProgressCallback,
-  cancelKey?: string): Promise<ArrayBuffer> {
+  cancelKey?: string, fastTimeout?: boolean): Promise<ArrayBuffer> {
   try {
-    await downloadOrThrow(url, tmpPath, headers, range, onProgress, cancelKey);
+    await downloadOrThrow(url, tmpPath, headers, range, onProgress, cancelKey,
+      undefined, undefined, undefined, fastTimeout);
     const stat: fs.Stat = fs.statSync(tmpPath);
     if (stat.size <= 0) {
       throw new Error('Aria2 拉到的文件是空的');
@@ -382,7 +410,9 @@ export async function fetchArrayBuffer(url: string, headers: Record<string, stri
 
 /** Aria2 拉文本并返回字节（解密密钥等要原始字节时用，不经过 TextDecoder）。 */
 export async function fetchBytes(url: string, headers: Record<string, string>,
-  tmpPath: string, range?: string, cancelKey?: string): Promise<Uint8Array> {
-  const buf: ArrayBuffer = await fetchArrayBuffer(url, headers, tmpPath, range, undefined, cancelKey);
+  tmpPath: string, range?: string, cancelKey?: string,
+  fastTimeout?: boolean): Promise<Uint8Array> {
+  const buf: ArrayBuffer = await fetchArrayBuffer(url, headers, tmpPath, range, undefined,
+    cancelKey, fastTimeout);
   return new Uint8Array(buf);
 }

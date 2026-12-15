@@ -16,6 +16,7 @@ import { guessFileName, isDownloadableUrl, resolveUrl, isHashLikeName, isGeneric
 import { logInfo, logWarn } from '../utils/Logger';
 import { isDashContentType, isMpdUrl, looksLikeMpdText } from './MpdParser';
 import common from '@ohos.app.ability.common';
+import { SniffRuleManager } from './SniffRuleManager';
 
 /** 抓到的可下载链接 */
 export class GrabbedLink {
@@ -38,6 +39,9 @@ export class GrabbedLink {
   pageDurationSec: number = 0;
   /** 判定为广告/预览分片：页面里真正在播的视频远长于它 */
   adLike: boolean = false;
+  /** r638：短时长降权保留（未命中广告黑名单、与长正片混排）：排长正片之后、
+   * 不占 ★、不默认勾选，但保留在候选列表可下载；区别于 adLike 的滤除口径 */
+  shortClip: boolean = false;
   /** r253：从页面 DOM 的 <video> 里读到的源地址——播放器正在用的就是主视频（见 collectDomVideoSources） */
   domVideo: boolean = false;
 
@@ -172,8 +176,32 @@ export class Grabber {
         }
       }
     }
+    // r637：规则库候选过滤/降权——adBlockPatterns 命中标广告、清单时长短于
+    // minMainVideoDurationSec 且另有达标候选时标 shortClip 降权保留不滤除；非广告排前（主视频首位标 ★
+    // 由 BrowserLite 主选规则定稿，这里保证抓取列表顺序同口径）
+    const ruleManager: SniffRuleManager = SniffRuleManager.getInstance();
+    const grabbed: GrabbedLink[] = Array.from(found.values());
+    const minMainSec: number = ruleManager.minMainVideoDurationSec;
+    const hasQualified: boolean = grabbed.some((l: GrabbedLink) =>
+      l.durationSec >= minMainSec && !ruleManager.isAdByRules(l.url));
+    for (const link of grabbed) {
+      if (ruleManager.isAdByRules(link.url)) {
+        link.adLike = true;
+      } else if (hasQualified && link.durationSec > 0 && link.durationSec < minMainSec) {
+        link.shortClip = true;
+      }
+    }
+    grabbed.sort((a: GrabbedLink, b: GrabbedLink) => {
+      if (a.adLike !== b.adLike) {
+        return a.adLike ? 1 : -1;
+      }
+      if (a.shortClip !== b.shortClip) {
+        return a.shortClip ? 1 : -1;
+      }
+      return b.durationSec - a.durationSec;
+    });
     logInfo(`抓取完成: ${pageUrl}，找到 ${found.size} 个可下载链接`);
-    return Array.from(found.values());
+    return grabbed;
   }
 
   /**
@@ -234,8 +262,12 @@ export class Grabber {
         }
         // isM3u8 / contentType 一定要透传：无后缀的流地址在嗅探层已经靠正文和 Content-Type 认成 HLS 了，
         // 引擎只按后缀判会把正片当普通文件下（最后得到一个内容是 #EXTM3U 的小文件）
+        // r637：规则库 siteOverrides extraHeaders 合并入请求头快照（只补缺失键，
+        // 不覆盖页面原头、永不覆盖 Cookie——cookies 独立参数走浏览器实取登录态）
+        const mergedHeaders: string = SniffRuleManager.getInstance()
+          .mergeExtraHeaders(link.headersJson, referer ?? '', link.url);
         const task = await engine.addTask(link.url, link.fileName, referer, cookies,
-          link.headersJson, link.playlistText, link.isM3u8, link.contentType, uiContext);
+          mergedHeaders, link.playlistText, link.isM3u8, link.contentType, uiContext);
         added++;
         // 加入后立即开始下载（不在这里 await：startTask 会跑完整下载，await 会卡住循环）
         engine.startTask(task.id).catch(() => {

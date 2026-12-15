@@ -110,6 +110,17 @@ interface Timeouts {
   read: number;
 }
 
+/** r632：原始响应（状态码+响应头+二进制正文），主文档 CSP 剥离代发与 GM_xmlhttpRequest 用；
+ * 非 2xx 不抛错，状态原样交调用方 */
+/** r633：主文档代发被第二道防线中止（非 HTML / 超上限），上层据此安全结束响应 */
+export const ERR_MAIN_DOC_ABORTED: string = 'MAIN_DOC_ABORTED';
+
+export interface RawHttpResponse {
+  code: number;
+  headers: Record<string, string>;
+  body: ArrayBuffer;
+}
+
 export class HttpClient {
   /**
    * 浏览器（WebView）的真实 UA，由 BrowserLite 在页面加载后用 navigator.userAgent 抓回来。
@@ -371,6 +382,161 @@ export class HttpClient {
       throw HttpClient.normalizeError(e as Object);
     } finally {
       request.destroy();
+    }
+  }
+
+  /**
+   * r632：原始请求——任意方法/头/字符串正文，返回状态码+响应头+二进制正文，非 2xx 不抛错。
+   * 主文档 CSP 剥离代发（要原样状态与头）和 GM_xmlhttpRequest（绕网页跨域）共用。
+   * 调用方传入的头优先于默认头（mergeHeaders 口径）。
+   */
+  static async fetchRaw(url: string, method: string, extraHeaders?: Record<string, string>,
+    bodyText: string = ''): Promise<RawHttpResponse> {
+    const request: http.HttpRequest = http.createHttp();
+    const t: Timeouts = HttpClient.timeouts();
+    try {
+      const upper: string = method.toUpperCase();
+      let reqMethod: http.RequestMethod = http.RequestMethod.GET;
+      if (upper === 'POST') {
+        reqMethod = http.RequestMethod.POST;
+      } else if (upper === 'PUT') {
+        reqMethod = http.RequestMethod.PUT;
+      } else if (upper === 'DELETE') {
+        reqMethod = http.RequestMethod.DELETE;
+      } else if (upper === 'HEAD') {
+        reqMethod = http.RequestMethod.HEAD;
+      } else if (upper === 'OPTIONS') {
+        reqMethod = http.RequestMethod.OPTIONS;
+      }
+      const reqOptions: http.HttpRequestOptions = {
+        method: reqMethod,
+        header: HttpClient.mergeHeaders(HttpClient.defaultHeaders, extraHeaders),
+        expectDataType: http.HttpDataType.ARRAY_BUFFER,
+        connectTimeout: t.connect,
+        readTimeout: Math.min(t.read, 30000)
+      };
+      if (bodyText.length > 0 && upper !== 'GET' && upper !== 'HEAD') {
+        reqOptions.extraData = bodyText;
+      }
+      const response: http.HttpResponse = await request.request(url, reqOptions);
+      const headers: Record<string, string> = (response.header ?? {}) as Record<string, string>;
+      const body: ArrayBuffer = (response.result instanceof ArrayBuffer)
+        ? response.result as ArrayBuffer : new ArrayBuffer(0);
+      return { code: response.responseCode, headers: headers, body: body };
+    } catch (e) {
+      throw HttpClient.normalizeError(e as Object);
+    } finally {
+      request.destroy();
+    }
+  }
+
+  /**
+   * r633：主文档 CSP 剥离专用流式代发（第二道防线，防无后缀直链爆内存）。
+   * requestInStream 流式接收，绝不整包进内存后才判定：
+   * - headersReceive 一到就查 Content-Type（非 text/html / application/xhtml+xml
+   *   立即 destroy 中止）与 Content-Length（> maxBodyBytes 立即中止）；
+   * - dataReceive 累计超过 maxBodyBytes 立即 destroy 中止；
+   * - 中止抛 ERR_MAIN_DOC_ABORTED 前缀错误，上层安全结束响应不转圈。
+   * Accept-Encoding 强制 identity：流式块不经透明解压，压缩正文塞回 WebView
+   * 且已剔除 content-encoding 头会成乱码；identity 同时让上限按真实字节算。
+   */
+  static async fetchHtmlCapped(url: string, extraHeaders: Record<string, string>,
+    maxBodyBytes: number): Promise<RawHttpResponse> {
+    const request: http.HttpRequest = http.createHttp();
+    const t: Timeouts = HttpClient.timeouts();
+    const chunks: Array<ArrayBuffer> = [];
+    let received: number = 0;
+    let abortReason: string = '';
+    let respHeaders: Record<string, string> = {};
+    let headerStatus: number = -1;
+    const abort = (reason: string): void => {
+      if (abortReason.length === 0) {
+        abortReason = reason;
+        logWarn(`主文档代发中止（${reason}）: ${url.substring(0, 120)}`);
+        try { request.destroy(); } catch (e) { /* 已断开忽略 */ }
+      }
+    };
+    const headersHandler = (header: Object): void => {
+      const headers: Record<string, string> = {};
+      const raw: Record<string, Object> = header as Record<string, Object>;
+      for (const key of Object.keys(raw)) {
+        headers[key] = `${raw[key]}`;
+      }
+      respHeaders = headers;
+      let statusLine: string = '';
+      let contentType: string = '';
+      let contentLength: number = -1;
+      for (const key of Object.keys(headers)) {
+        const lk: string = key.toLowerCase();
+        if (lk === 'status-line') {
+          statusLine = headers[key];
+        } else if (lk === 'content-type') {
+          contentType = headers[key].toLowerCase();
+        } else if (lk === 'content-length') {
+          const n: number = parseInt(headers[key], 10);
+          if (!isNaN(n)) {
+            contentLength = n;
+          }
+        }
+      }
+      const m: RegExpExecArray | null = /(\d{3})/.exec(statusLine);
+      headerStatus = m ? parseInt(m[1], 10) : -1;
+      // 重定向中间响应不判定，等最终响应头（headersReceive 会再触发）
+      if (headerStatus >= 300 && headerStatus < 400) {
+        return;
+      }
+      if (contentType.length > 0 &&
+        contentType.indexOf('text/html') < 0 &&
+        contentType.indexOf('application/xhtml+xml') < 0) {
+        abort(`Content-Type 非 HTML: ${contentType.substring(0, 60)}`);
+        return;
+      }
+      if (contentLength > maxBodyBytes) {
+        abort(`Content-Length ${contentLength} 超上限 ${maxBodyBytes}`);
+      }
+    };
+    const dataHandler = (chunk: ArrayBuffer): void => {
+      if (abortReason.length > 0 || chunk.byteLength === 0) {
+        return;
+      }
+      received += chunk.byteLength;
+      if (received > maxBodyBytes) {
+        abort(`累计接收 ${received} 超上限 ${maxBodyBytes}`);
+        return;
+      }
+      chunks.push(chunk);
+    };
+    try {
+      request.on('headersReceive', headersHandler);
+      request.on('dataReceive', dataHandler);
+      const headers: Record<string, string> = HttpClient.mergeHeaders(HttpClient.defaultHeaders, extraHeaders);
+      headers['Accept-Encoding'] = 'identity';
+      const code: number = await request.requestInStream(url, {
+        method: http.RequestMethod.GET,
+        header: headers,
+        expectDataType: http.HttpDataType.ARRAY_BUFFER,
+        connectTimeout: t.connect,
+        readTimeout: Math.min(t.read, 30000)
+      });
+      if (abortReason.length > 0) {
+        throw new Error(`${ERR_MAIN_DOC_ABORTED}: ${abortReason}`);
+      }
+      const body: Uint8Array = new Uint8Array(received);
+      let offset: number = 0;
+      for (const chunk of chunks) {
+        body.set(new Uint8Array(chunk), offset);
+        offset += chunk.byteLength;
+      }
+      return { code: code > 0 ? code : headerStatus, headers: respHeaders, body: body.buffer as ArrayBuffer };
+    } catch (e) {
+      if (abortReason.length > 0) {
+        throw new Error(`${ERR_MAIN_DOC_ABORTED}: ${abortReason}`);
+      }
+      throw HttpClient.normalizeError(e as Object);
+    } finally {
+      try { request.off('headersReceive', headersHandler); } catch (e) { /* 忽略 */ }
+      try { request.off('dataReceive', dataHandler); } catch (e) { /* 忽略 */ }
+      try { request.destroy(); } catch (e) { /* 忽略 */ }
     }
   }
 

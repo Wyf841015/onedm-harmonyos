@@ -12,6 +12,7 @@ import { HttpClient } from '../utils/HttpClient';
 import { logInfo, logWarn } from '../utils/Logger';
 import { DashManifest, DashSegment, DashTrack, looksLikeMpdText, parseMpd } from './MpdParser';
 import { MediaConverter } from './MediaConverter';
+import { TempDirs } from './TempDirs';
 
 const BATCH: number = 4;
 const SEG_RETRIES: number = 3;
@@ -73,7 +74,7 @@ export class DashDownloader {
     logInfo(`DASH 开始: ${task.fileName} 时长 ${Math.round(manifest.durationSec)}s ` +
       tracks.map((t: DashTrack) => `${t.kind} ${t.codecs} ${Math.round(t.bandwidth / 1000)}kbps ${t.segments.length}片`).join(' + '));
 
-    const dir: string = task.filePath.substring(0, task.filePath.lastIndexOf('/'));
+    const dir: string = TempDirs.taskTempDir(task); // r631：轨临时文件进 video/<taskId>
     const tmpPaths: string[] = [];
     try {
       for (const track of tracks) {

@@ -14,6 +14,7 @@ import { HlsDownloader } from '../services/HlsDownloader';
 import { SettingsStore } from '../services/SettingsStore';
 import { MediaHelper, PublicExportResult } from '../services/MediaHelper';
 import { MediaConverter } from '../services/MediaConverter';
+import { TempDirs } from '../services/TempDirs';
 import { Theme } from '../services/Theme';
 import { DownloadTaskInfo, ProgressEvent, TaskStatus, audioStageText, stageHlsPercent } from '../models/DownloadTask';
 import { formatSize, maskUrlPassword } from '../utils/UrlUtils';
@@ -156,6 +157,7 @@ export struct TaskDetails {
         updated.hlsDoneSegments = live.hlsDoneSegments;
         updated.hlsBytesDone = live.hlsBytesDone;
         updated.audioStage = live.audioStage;
+        updated.recoveryText = live.recoveryText;
         updated.audioDoneSegments = live.audioDoneSegments;
         updated.audioTotalSegments = live.audioTotalSegments;
         updated.audioUrl = live.audioUrl;
@@ -569,17 +571,25 @@ export struct TaskDetails {
       return;
     }
     if (this.regrabBusy) {
+      // r628：占用是暂时挡下、非本任务最终失败（刷新可能正在进行），
+      // 只 toast 不发失败通知，防中途误报/与终局通知重复；已有恢复态
+      // （如 400 自动重试排队中）保留不动。
       promptAction.showToast({ message: '正在刷新链接…' });
       return;
     }
     const fn: RegrabFn | null = this.regrabFn;
     if (!fn) {
+      // r628：组件未就绪则本次重试无路可走，按最终失败对齐：清恢复态、
+      // 红字同步原因、发失败通知（与扑空同口径）。
+      this.engine.notifyRegrabFailed(task.id, '刷新组件未就绪');
       logWarn(`拿不到新鲜链接: ${task.fileName}，刷新组件未就绪，已停止重试`);
       promptAction.showToast({ message: '拿不到新鲜链接：刷新组件未就绪，已停止重试' });
       return;
     }
     this.regrabBusy = true;
     promptAction.showToast({ message: '正在刷新链接…' });
+    this.engine.setRecoveryText(task.id, '正在重新拉取（刷新链接）'); // r626
+    logInfo(`Regrab 刷链接，正在重新拉取: ${task.fileName}`);
     fn(task.referer, task.url).then(async (r: RegrabResult) => {
       this.regrabBusy = false;
       if (r.ok) {
@@ -589,11 +599,13 @@ export struct TaskDetails {
           logWarn(`重试失败: ${e.message}`);
         });
       } else {
+        this.engine.notifyRegrabFailed(task.id, r.reason); // r627：扑空清恢复态+失败通知
         logWarn(`拿不到新鲜链接: ${task.fileName}，${r.reason}，已停止重试`);
         promptAction.showToast({ message: `拿不到新鲜链接：${r.reason}，已停止重试` });
       }
     }).catch((e: Error) => {
       this.regrabBusy = false;
+      this.engine.notifyRegrabFailed(task.id, '刷新出错'); // r627
       logWarn(`拿不到新鲜链接: ${task.fileName}，${e.message}，已停止重试`);
       promptAction.showToast({ message: '拿不到新鲜链接：刷新出错，已停止重试' });
     });
@@ -628,32 +640,50 @@ export struct TaskDetails {
         return;
       }
       if (this.regrabBusy) {
+        // r628：占用为暂时挡下，非最终失败，只 toast 不发失败通知
         promptAction.showToast({ message: '正在刷新链接…' });
         return;
       }
       if (CdpPassiveSniffer.hasActiveSession()) {
-        // 宿主嗅探要载入来源页，会顶掉正在跑的旁听会话——先停下说明
+        // 宿主嗅探要载入来源页，会顶掉正在跑的旁听会话——先停下说明。
+        // r628：旁听占用同为暂时挡下（稍后可重试），不发失败通知、
+        // 不动已有恢复态，防误报/重复通知。
         logWarn(`拿不到新鲜链接: ${task.fileName}，存量清单不可用（${why}），旁听会话进行中未做宿主嗅探，已停止重试`);
         promptAction.showToast({ message: '拿不到新鲜链接：旁听会话进行中，稍后再试' });
         return;
       }
       this.regrabBusy = true;
       promptAction.showToast({ message: '正在刷新链接…' });
-      logInfo(`重试：存量清单不可用（${why}），转宿主嗅探 Regrab: ${task.fileName}`);
-      const cap: CapturedPlaylist | null = await CdpFetcher.capturePlaylistViaHost(task.referer);
-      this.regrabBusy = false;
-      if (cap) {
-        await this.engine.updateTaskPlaylist(task.id, cap.url, cap.text);
-        logInfo(`重试前已刷新清单: ${task.fileName} ${maskUrlPassword(cap.url)}`);
-        this.engine.retryTask(task.id).catch((e: Error) => {
-          logWarn(`重试失败: ${e.message}`);
-        });
-      } else {
-        logWarn(`拿不到新鲜链接: ${task.fileName}，存量清单不可用（${why}），宿主嗅探未捕获到清单，已停止重试`);
-        promptAction.showToast({ message: '拿不到新鲜链接：宿主嗅探未捕获到清单，已停止重试' });
+      this.engine.setRecoveryText(task.id, '正在重新拉取（刷新清单）'); // r626
+      logInfo(`重试：存量清单不可用（${why}），转宿主嗅探 Regrab，正在重新拉取: ${task.fileName}`);
+      // r628：try 只罩刷新清单阶段（宿主嗅探+落账）——只有这一段抛错
+      // 才算「刷新清单出错」发失败通知；读存量正文阶段的抛错走外层
+      // catch，不误发（此前外层 catch 罩全程）。
+      try {
+        const cap: CapturedPlaylist | null = await CdpFetcher.capturePlaylistViaHost(task.referer);
+        this.regrabBusy = false;
+        if (cap) {
+          await this.engine.updateTaskPlaylist(task.id, cap.url, cap.text);
+          logInfo(`重试前已刷新清单: ${task.fileName} ${maskUrlPassword(cap.url)}`);
+          this.engine.retryTask(task.id).catch((e: Error) => {
+            logWarn(`重试失败: ${e.message}`);
+          });
+        } else {
+          this.engine.notifyRegrabFailed(task.id, '宿主嗅探未捕获到清单'); // r627：扑空清恢复态+失败通知
+          logWarn(`拿不到新鲜链接: ${task.fileName}，存量清单不可用（${why}），宿主嗅探未捕获到清单，已停止重试`);
+          promptAction.showToast({ message: '拿不到新鲜链接：宿主嗅探未捕获到清单，已停止重试' });
+        }
+      } catch (e) {
+        // r627：宿主嗅探/落账抛异常清恢复态回红字+失败通知（与非 HLS
+        // 一致），regrabBusy 一并复位，防蓝字永久残留、后续重试被挡
+        this.regrabBusy = false;
+        this.engine.notifyRegrabFailed(task.id, `刷新清单出错：${(e as Error).message}`);
+        logWarn(`重试失败: ${(e as Error).message}`);
       }
     }).catch((e: Error) => {
-      logWarn(`重试失败: ${e.message}`);
+      // r628：读存量清单正文阶段抛错——尚未进入刷新，不发「刷新清单
+      // 出错」失败通知、不动恢复态，只记日志说明。
+      logWarn(`读取存量清单失败，未做刷新: ${task.fileName}，${e.message}`);
     });
   }
 
@@ -764,12 +794,14 @@ export struct TaskDetails {
     this.convertingPercent = 0;
     try {
       const dst: string = task.filePath.replace(/\.[^.]+$/, '.mp4');
-      await MediaConverter.convertToMp4(task.filePath, dst,
+      const dstTmp: string = `${TempDirs.taskTempDir(task)}/transcode.mp4`; // r631
+      await MediaConverter.convertToMp4(task.filePath, dstTmp,
         (dstSize: number, srcSize: number, elapsedMs: number) => {
           const pct: number = srcSize > 0 ? Math.min(99, Math.floor((dstSize / srcSize) * 100)) : 0;
           this.convertingPercent = pct;
           this.convertingText = `转 MP4 中… 已出 ${formatSize(dstSize)} · 用时 ${Math.floor(elapsedMs / 1000)}s`;
         });
+      TempDirs.moveTo(dstTmp, dst);
       this.convertingPercent = 100;
       this.convertingText = '转码完成';
       promptAction.showToast({ message: `已转成 MP4：${dst}` });
@@ -788,16 +820,18 @@ export struct TaskDetails {
       return;
     }
     const dst: string = task.filePath.replace(/\.[^.]+$/, '.m4a');
+    const dstTmp: string = `${TempDirs.taskTempDir(task)}/extract.m4a`; // r631
     this.converting = true;
     this.convertingPercent = 0;
     this.convertingText = '正在提取音频…';
     try {
-      await MediaConverter.extractAudio(task.filePath, dst,
+      await MediaConverter.extractAudio(task.filePath, dstTmp,
         (dstSize: number, srcSize: number, elapsedMs: number) => {
           const pct: number = srcSize > 0 ? Math.min(99, Math.floor((dstSize / srcSize) * 100)) : 0;
           this.convertingPercent = pct;
           this.convertingText = `提音频中… 已出 ${formatSize(dstSize)} · 用时 ${Math.floor(elapsedMs / 1000)}s`;
         });
+      TempDirs.moveTo(dstTmp, dst);
       this.convertingPercent = 100;
       this.convertingText = '提取完成';
       promptAction.showToast({ message: `音频已提取：${dst}` });
@@ -1065,7 +1099,7 @@ export struct TaskDetails {
               Text('基本信息').fontSize(16).fontWeight(FontWeight.Bold).fontColor(Theme.text())
                 .margin({ bottom: 4 })
               this.infoRowWide('文件名', this.task!.fileName)
-              this.infoRow('状态', audioStageText(this.task!).length > 0 ? audioStageText(this.task!) : statusText(this.task!.status))
+              this.infoRow('状态', (this.task!.recoveryText.length > 0 && this.task!.status !== TaskStatus.DOWNLOADING) ? this.task!.recoveryText : (audioStageText(this.task!).length > 0 ? audioStageText(this.task!) : statusText(this.task!.status)))
               this.infoRow('文件大小', this.task!.totalSize > 0 ? formatSize(this.task!.totalSize) : '未知')
               this.infoRow('已下载', `${formatSize(this.displayDownloadedBytes())}（${this.progressPercent()}%）`)
               this.infoRow('下载速度', this.task!.status === TaskStatus.DOWNLOADING && this.task!.speed > 0

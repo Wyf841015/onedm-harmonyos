@@ -1463,6 +1463,13 @@ export struct HomeTab {
   private taskMetaText(taskIn: DownloadTaskInfo): string {
     this.stallTickDep(taskIn);
     const task: DownloadTaskInfo = this.liveTask(taskIn);
+    if (task.recoveryText.length > 0 && task.status !== TaskStatus.DOWNLOADING) {
+      // r627：蓝字状态词已是「正在重新拉取」，副文案只留括号内细节
+      // （第N/M次/刷新清单）去重；进入重拉下载（DOWNLOADING）后本分支
+      // 让位，下面的 HLS 分片/总大小文案照常显示，不再整程盖住进度
+      const open: number = task.recoveryText.indexOf('（');
+      return open >= 0 ? task.recoveryText.substring(open) : task.recoveryText;
+    }
     if (task.status === TaskStatus.COMPLETED) {
       return task.totalSize > 0
         ? `总大小 ${formatSize(task.totalSize)} · 已完成`
@@ -1547,17 +1554,25 @@ export struct HomeTab {
       return;
     }
     if (this.regrabBusy) {
+      // r628：占用是暂时挡下、非本任务最终失败（刷新可能正在进行），
+      // 只 toast 不发失败通知，防中途误报/与终局通知重复；已有恢复态
+      // （如 400 自动重试排队中）保留不动。
       promptAction.showToast({ message: '正在刷新链接…' });
       return;
     }
     const fn: RegrabFn | null = this.regrabFn;
     if (!fn) {
+      // r628：组件未就绪则本次重试无路可走，按最终失败对齐：清恢复态、
+      // 红字同步原因、发失败通知（与扑空同口径）。
+      this.engine.notifyRegrabFailed(task.id, '刷新组件未就绪');
       logWarn(`拿不到新鲜链接: ${task.fileName}，刷新组件未就绪，已停止重试`);
       promptAction.showToast({ message: '拿不到新鲜链接：刷新组件未就绪，已停止重试' });
       return;
     }
     this.regrabBusy = true;
     promptAction.showToast({ message: '正在刷新链接…' });
+    this.engine.setRecoveryText(task.id, '正在重新拉取（刷新链接）'); // r626
+    logInfo(`Regrab 刷链接，正在重新拉取: ${task.fileName}`);
     fn(task.referer, task.url).then(async (r: RegrabResult) => {
       this.regrabBusy = false;
       if (r.ok) {
@@ -1567,11 +1582,13 @@ export struct HomeTab {
           logWarn(`重试失败: ${e.message}`);
         });
       } else {
+        this.engine.notifyRegrabFailed(task.id, r.reason); // r627：扑空清恢复态+失败通知
         logWarn(`拿不到新鲜链接: ${task.fileName}，${r.reason}，已停止重试`);
         promptAction.showToast({ message: `拿不到新鲜链接：${r.reason}，已停止重试` });
       }
     }).catch((e: Error) => {
       this.regrabBusy = false;
+      this.engine.notifyRegrabFailed(task.id, '刷新出错'); // r627
       logWarn(`拿不到新鲜链接: ${task.fileName}，${e.message}，已停止重试`);
       promptAction.showToast({ message: '拿不到新鲜链接：刷新出错，已停止重试' });
     });
@@ -1612,32 +1629,50 @@ export struct HomeTab {
         return;
       }
       if (this.regrabBusy) {
+        // r628：占用为暂时挡下，非最终失败，只 toast 不发失败通知
         promptAction.showToast({ message: '正在刷新链接…' });
         return;
       }
       if (CdpPassiveSniffer.hasActiveSession()) {
-        // 宿主嗅探要载入来源页，会顶掉正在跑的旁听会话——先停下说明
+        // 宿主嗅探要载入来源页，会顶掉正在跑的旁听会话——先停下说明。
+        // r628：旁听占用同为暂时挡下（稍后可重试），不发失败通知、
+        // 不动已有恢复态，防误报/重复通知。
         logWarn(`拿不到新鲜链接: ${task.fileName}，存量清单不可用（${why}），旁听会话进行中未做宿主嗅探，已停止重试`);
         promptAction.showToast({ message: '拿不到新鲜链接：旁听会话进行中，稍后再试' });
         return;
       }
       this.regrabBusy = true;
       promptAction.showToast({ message: '正在刷新链接…' });
-      logInfo(`重试：存量清单不可用（${why}），转宿主嗅探 Regrab: ${task.fileName}`);
-      const cap: CapturedPlaylist | null = await CdpFetcher.capturePlaylistViaHost(task.referer);
-      this.regrabBusy = false;
-      if (cap) {
-        await this.engine.updateTaskPlaylist(task.id, cap.url, cap.text);
-        logInfo(`重试前已刷新清单: ${task.fileName} ${maskUrlPassword(cap.url)}`);
-        this.engine.retryTask(task.id).catch((e: Error) => {
-          logWarn(`重试失败: ${e.message}`);
-        });
-      } else {
-        logWarn(`拿不到新鲜链接: ${task.fileName}，存量清单不可用（${why}），宿主嗅探未捕获到清单，已停止重试`);
-        promptAction.showToast({ message: '拿不到新鲜链接：宿主嗅探未捕获到清单，已停止重试' });
+      this.engine.setRecoveryText(task.id, '正在重新拉取（刷新清单）'); // r626
+      logInfo(`重试：存量清单不可用（${why}），转宿主嗅探 Regrab，正在重新拉取: ${task.fileName}`);
+      // r628：try 只罩刷新清单阶段（宿主嗅探+落账）——只有这一段抛错
+      // 才算「刷新清单出错」发失败通知；读存量正文阶段的抛错走外层
+      // catch，不误发（此前外层 catch 罩全程）。
+      try {
+        const cap: CapturedPlaylist | null = await CdpFetcher.capturePlaylistViaHost(task.referer);
+        this.regrabBusy = false;
+        if (cap) {
+          await this.engine.updateTaskPlaylist(task.id, cap.url, cap.text);
+          logInfo(`重试前已刷新清单: ${task.fileName} ${maskUrlPassword(cap.url)}`);
+          this.engine.retryTask(task.id).catch((e: Error) => {
+            logWarn(`重试失败: ${e.message}`);
+          });
+        } else {
+          this.engine.notifyRegrabFailed(task.id, '宿主嗅探未捕获到清单'); // r627：扑空清恢复态+失败通知
+          logWarn(`拿不到新鲜链接: ${task.fileName}，存量清单不可用（${why}），宿主嗅探未捕获到清单，已停止重试`);
+          promptAction.showToast({ message: '拿不到新鲜链接：宿主嗅探未捕获到清单，已停止重试' });
+        }
+      } catch (e) {
+        // r627：宿主嗅探/落账抛异常清恢复态回红字+失败通知（与非 HLS
+        // 一致），regrabBusy 一并复位，防蓝字永久残留、后续重试被挡
+        this.regrabBusy = false;
+        this.engine.notifyRegrabFailed(task.id, `刷新清单出错：${(e as Error).message}`);
+        logWarn(`重试失败: ${(e as Error).message}`);
       }
     }).catch((e: Error) => {
-      logWarn(`重试失败: ${e.message}`);
+      // r628：读存量清单正文阶段抛错——尚未进入刷新，不发「刷新清单
+      // 出错」失败通知、不动恢复态，只记日志说明。
+      logWarn(`读取存量清单失败，未做刷新: ${task.fileName}，${e.message}`);
     });
   }
 
@@ -2689,6 +2724,24 @@ export struct HomeTab {
       return 'failed';
     }
     const c: ShareCandidate = r.candidates[index];
+    // r624 建任务防线：抖音背景音乐/纯音频绝不以 _视频.mp4 建任务——
+    // kind 与文件名任一露馅（audio 却 .mp4、或 video 却音频直链）都在
+    // 建任务前改归 audio 并换背景音乐名+真实音频扩展名。
+    if (c.platform === '抖音' &&
+      (c.kind === 'audio' || ShareParser.isDouyinAudioUrl(c.url))) {
+      const audioExt: string = ShareParser.douyinAudioExt(c.url);
+      if (c.kind !== 'audio' || c.fileName.toLowerCase().endsWith('.mp4')) {
+        c.kind = 'audio';
+        c.label = '背景音乐';
+        c.fileName = c.fileName.replace(/_视频\.mp4$/i, `_背景音乐.${audioExt}`)
+          .replace(/\.mp4$/i, `.${audioExt}`);
+        if (c.fileName.indexOf('_背景音乐') < 0) {
+          c.fileName = c.fileName.replace(new RegExp(`\\.${audioExt}$`, 'i'), `_背景音乐.${audioExt}`);
+        }
+        logInfo(`分享候选 BGM 改归 kind=audio file=${c.fileName}`);
+      }
+    }
+    logInfo(`分享候选建任务 kind=${c.kind} file=${c.fileName}`);
     const ctx: common.UIAbilityContext = getContext(this) as common.UIAbilityContext;
     const fileExists = (p: string): boolean => {
       try {
@@ -2727,7 +2780,7 @@ export struct HomeTab {
     } else {
       try {
         const task: DownloadTaskInfo = await this.engine.addTask(c.url, c.fileName, c.referer,
-          c.cookies, undefined, undefined, undefined, undefined, ctx, c.audioUrl);
+          c.cookies, c.headers.length > 0 ? c.headers : undefined, undefined, undefined, undefined, ctx, c.audioUrl);
         this.engine.startTask(task.id).catch((e: Error) => {
           logWarn(`下载失败: ${e.message}`);
         });
@@ -2753,7 +2806,7 @@ export struct HomeTab {
         }
         if (!videoDup) {
           const vtask: DownloadTaskInfo = await this.engine.addTask(c.liveVideoUrl, videoFileName, c.referer,
-            undefined, undefined, undefined, undefined, undefined, ctx);
+            undefined, c.headers.length > 0 ? c.headers : undefined, undefined, undefined, undefined, ctx);
           logInfo(`实况视频一并下载: ${videoFileName}`);
           this.engine.startTask(vtask.id).catch((e: Error) => {
             logWarn(`下载失败: ${e.message}`);
@@ -3518,6 +3571,10 @@ export struct HomeTab {
             }
             if (task.scheduledAt > Date.now()) {
               Text(`定时 ${formatScheduleTime(task.scheduledAt)}`).fontSize(12).fontColor('#007AFF')
+            } else if (task.recoveryText.length > 0 && task.status !== TaskStatus.DOWNLOADING) {
+              // r630：下载中以活跃阶段为准，恢复文案不粘卡面（引擎侧
+              // 字节推进即清 recoveryText，这里是展示兜底）
+              Text('正在重新拉取 ').fontSize(12).fontColor('#007AFF') // r626
             } else if (task.status !== TaskStatus.DOWNLOADING && task.status !== TaskStatus.PAUSED) {
               Text(statusText(task.status)).fontSize(12).fontColor(Theme.muted())
             }
@@ -3542,7 +3599,7 @@ export struct HomeTab {
                 .fontColor(Theme.muted()).maxLines(1)
             }
           }.width('100%')
-          if (task.status === TaskStatus.FAILED && task.errorMessage.length > 0) {
+          if (task.status === TaskStatus.FAILED && task.recoveryText.length === 0 && task.errorMessage.length > 0) {
             Text(task.errorMessage).fontSize(12).fontColor(Color.Red)
               .maxLines(2).textOverflow({ overflow: TextOverflow.Ellipsis })
           }
@@ -3777,7 +3834,7 @@ export struct HomeTab {
               })
             }, (task: DownloadTaskInfo) => task.status === TaskStatus.DOWNLOADING
               ? `${task.id}|${task.status}|${task.priority}`
-              : `${task.id}|${task.status}|${task.downloadedSize}|${task.totalSize}|${task.scheduledAt}|${task.priority}|${task.errorMessage}`)
+              : `${task.id}|${task.status}|${task.downloadedSize}|${task.totalSize}|${task.scheduledAt}|${task.priority}|${task.errorMessage}|${task.recoveryText}`)
           }.width('100%').height('100%').padding({ left: 16, right: 16, bottom: 0 })
           // r406：多选时列表底部留白 = 弹窗操作条壳高 58 + 距底（页签栏同式
           // max(bottomInsetVp, 28) + 8）+ 间隙 8——操作条改弹窗悬浮覆盖后

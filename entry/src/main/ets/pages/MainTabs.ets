@@ -90,6 +90,7 @@ import { FileDetails } from '../pages/FileDetails';
 import { BrowserLite } from '../pages/BrowserLite';
 import { Bookmarks } from '../pages/Bookmarks';
 import { CapturedLinks } from '../pages/CapturedLinks';
+import { Userscripts } from '../pages/Userscripts';
 import { DriveBrowser } from '../pages/DriveBrowser';
 import { ManualFilters } from '../pages/ManualFilters';
 import { Passwords } from '../pages/Passwords';
@@ -1423,6 +1424,11 @@ struct MainTabs {
       // 页眉带全部下载/清空按钮（复合形态）：同上
       HdsNavDestination() {
         CapturedLinks()
+      }.hideTitleBar(true)
+    } else if (name === 'Userscripts') {
+      // r632：脚本管理（页眉带导入按钮，复合形态）
+      HdsNavDestination() {
+        Userscripts()
       }.hideTitleBar(true)
     } else if (name === 'DriveBrowser') {
       HdsNavDestination() {

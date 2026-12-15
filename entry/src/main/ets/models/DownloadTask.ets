@@ -174,6 +174,12 @@ export class DownloadTaskInfo {
    * 重启后为 ''，续传走 alreadyDone 路径重进音轨阶段时重新置位。
    */
   audioStage: string = '';
+  /**
+   * r626：恢复中文案（运行时字段，不落库）：HTTP 400 自动重试等待/
+   * Regrab 刷清单/重拉阶段为「正在重新拉取…」，卡面/详情优先于
+   * 「失败」显示；重试耗尽/完成/暂停/取消即清，终局才显失败。
+   */
+  recoveryText: string = '';
   /** r616：独立音轨已下/总分片（运行时字段，不落库；音轨整条重拉不续片） */
   audioDoneSegments: number = 0;
   audioTotalSegments: number = 0;
@@ -235,6 +241,7 @@ export class DownloadTaskInfo {
     c.sessionWaiting = this.sessionWaiting;
     c.parkedWaiting = this.parkedWaiting;
     c.audioStage = this.audioStage;
+    c.recoveryText = this.recoveryText;
     c.audioDoneSegments = this.audioDoneSegments;
     c.audioTotalSegments = this.audioTotalSegments;
     c.speedLimitKBps = this.speedLimitKBps;

@@ -234,6 +234,11 @@ export class CdpFetcher {
    * 调用前须确认没有旁听会话在跑（载页会顶掉会话的宿主页），由调用方查
    * CdpPassiveSniffer.hasActiveSession() 把关。
    */
+  /** r629：是否已有清单捕获进行中（自动重试据此延后，防与手动 Regrab 竞态双跑）。 */
+  static isCapturingPlaylist(): boolean {
+    return CdpFetcher.playlistCapture !== null;
+  }
+
   static async capturePlaylistViaHost(referer: string): Promise<CapturedPlaylist | null> {
     if (!CdpFetcher.debuggingEnabled) {
       logWarn('宿主嗅探 Regrab：CDP 调试未开启');

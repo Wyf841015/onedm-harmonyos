@@ -56,6 +56,7 @@ import fs from '@ohos.file.fs';
 import common from '@ohos.app.ability.common';
 import image from '@ohos.multimedia.image';
 import { DownloadEngine } from './DownloadEngine';
+import { TempDirs } from './TempDirs';
 import { MediaHelper } from './MediaHelper';
 import { DownloadTaskInfo, TaskStatus } from '../models/DownloadTask';
 import { logInfo, logWarn } from '../utils/Logger';
@@ -309,7 +310,12 @@ export class ImageExtensionFixer {
       logInfo(`图片转JPEG跳过（目标已存在）: ${jpgName}`);
       return null;
     }
-    const tmpPath: string = `${jpgPath}.tmpconv`;
+    // r631：转换临时文件进 image/<taskId>，验非空后 moveTo 落位成品目录
+    const tmpTask: DownloadTaskInfo = new DownloadTaskInfo();
+    tmpTask.id = taskId;
+    tmpTask.fileName = jpgName;
+    tmpTask.filePath = jpgPath;
+    const tmpPath: string = `${TempDirs.taskTempDir(tmpTask)}/${jpgName}.tmpconv`;
     let srcFile: fs.File | null = null;
     let dstFile: fs.File | null = null;
     let source: image.ImageSource | null = null;
@@ -328,7 +334,7 @@ export class ImageExtensionFixer {
       if (size <= 0) {
         throw new Error('转换输出为空文件');
       }
-      fs.renameSync(tmpPath, jpgPath);
+      TempDirs.moveTo(tmpPath, jpgPath);
       try {
         fs.unlinkSync(srcPath);
       } catch (e) {
@@ -353,6 +359,8 @@ export class ImageExtensionFixer {
       }
       return null;
     } finally {
+      // r631：转换结束（成功已落位/失败已删 tmp）清 image/<taskId> 临时
+      TempDirs.cleanupTaskTemp(tmpTask, '图片转换完成');
       if (pixelMap !== null) {
         try {
           await pixelMap.release();
