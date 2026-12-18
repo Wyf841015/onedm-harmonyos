@@ -42,6 +42,8 @@ import { buildMsBarContent, MsBarParams, MultiSelectBarHost, MS_BAR_SWAP_DELAY_M
 import { PublicDownloadDir } from '../services/PublicDownloadDir';
 import { logInfo, logWarn } from '../utils/Logger';
 import { NewDownloadDialog, DeleteConfirmDialog, ShareParseDialog, ShareResultDialog, SpeedLimitDialog, MirrorUrlDialog } from '../components/TaskDialogs';
+import { BatchDownloadDialog } from '../components/BatchDownloadDialog';
+import { ExternalDownloadItem } from '../services/ExternalDownloadItem';
 import { GlassDialog } from '../components/GlassDialog';
 import { uiMaterial, ComponentContent } from '@kit.ArkUI';
 
@@ -424,6 +426,8 @@ export struct HomeTab {
    * 与通知点击同款双路消费：Watch 收热启动分享，aboutToAppear 读静态字段捡
    * 冷启动分享（见 consumeSharedInUrl） */
   @StorageProp('sharedInUrl') @Watch('onSharedInSignal') sharedInUrl: string = '';
+  /** 外部批量下载清单到达信号：弹出「解析目录」勾选确认 */
+  @StorageProp('externalBatchTick') @Watch('onExternalBatchSignal') externalBatchTick: number = 0;
   /** r491：分享解析弹窗的预填文案（外部分享分流时把链接原文带进去，其余入口为空） */
   @State sharePrefillText: string = '';
   /** r491：单任务限速弹窗控制器（长按菜单「限速」用） */
@@ -569,6 +573,7 @@ export struct HomeTab {
   private editorController: CustomDialogController | null = null;
   private shareParseController: CustomDialogController | null = null;
   private shareResultController: CustomDialogController | null = null;
+  private batchDownloadController: CustomDialogController | null = null;
   private deleteConfirmController: CustomDialogController | null = null;
 
   /** r291：多选状态变化时发布到 AppStorage（MainTabs.onBackPress 据此决定返回手势先退出多选）
@@ -986,6 +991,52 @@ export struct HomeTab {
     this.routeIncomingUrl(url);
   }
 
+  /** 外部批量下载清单到达（热启动 Watch） */
+  private onExternalBatchSignal(): void {
+    this.consumePendingBatchSelection();
+  }
+
+  /**
+   * 消费外部批量清单：弹「解析目录」勾选弹窗，点确定后才把所选条目加入下载队列。
+   * 冷启动由 aboutToAppear 调，热启动由 AppStorage Watch 调，先清静态字段防重复。
+   */
+  private consumePendingBatchSelection(): void {
+    const items: ExternalDownloadItem[] = EntryAbility.pendingBatchSelection;
+    if (items.length === 0) {
+      return;
+    }
+    const headers: string = EntryAbility.pendingBatchSelectionHeaders;
+    EntryAbility.pendingBatchSelection = [];
+    EntryAbility.pendingBatchSelectionHeaders = '';
+    AppStorage.setOrCreate<number>('externalBatchTick', 0);
+    if (this.batchDownloadController !== null) {
+      try { this.batchDownloadController.close(); } catch (e) { /* ignore */ }
+      this.batchDownloadController = null;
+    }
+    const picked: ExternalDownloadItem[] = items.slice();
+    this.batchDownloadController = new CustomDialogController({
+      builder: BatchDownloadDialog({
+        items: picked,
+        onConfirm: (selected: ExternalDownloadItem[]) => {
+          if (selected.length > 0) {
+            EntryAbility.enqueueExternalItems(selected, headers);
+          }
+        },
+        onDismiss: () => {
+          this.batchDownloadController = null;
+        }
+      }),
+      alignment: DialogAlignment.Center,
+      autoCancel: false,
+      customStyle: false,
+      backgroundColor: Color.Transparent,
+      cornerRadius: 24,
+      maskColor: 'rgba(0, 0, 0, 0.22)',
+      systemMaterial: Theme.materialOrFallback()
+    });
+    this.batchDownloadController.open();
+  }
+
   /**
    * r491：外部链接入口分流——与 + 号粘贴相同的入口流：
    * 平台链接（抖音/小红书/YouTube）→ 解析弹窗（预填原文，点「解析」走既有流）；
@@ -1053,6 +1104,10 @@ export struct HomeTab {
     this.consumePendingNotifyAction();
     // r491：冷启动被分享拉起时链接同样只在静态字段里，这里捡一次
     this.consumeSharedInUrl();
+    // 冷启动批量下载清单：延迟到首帧后弹出解析目录选择框
+    setTimeout(() => {
+      this.consumePendingBatchSelection();
+    }, 300);
     this.loading = false;
     // 启动时：自动继续未完成的下载（设置开启时，只续传已下载了一部分的；整个应用生命周期只跑一次，
     // 否则每次回到列表页都会把用户手动暂停的任务又续传起来）
