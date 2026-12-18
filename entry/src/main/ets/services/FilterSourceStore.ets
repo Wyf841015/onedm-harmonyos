@@ -51,6 +51,9 @@ const SEED_FILTER_SOURCES: FilterSource[] = [
 export class FilterSourceStore {
   private static instance: FilterSourceStore | null = null;
   private prefs: preferences.Preferences | null = null;
+  // r692子任务C C-H13：共享初始化任务，全部加载成功后才允许写入。
+  private initPromise: Promise<void> | null = null;
+  private loaded: boolean = false;
   private sources: FilterSource[] = [];
   /** 用户自维护的 hosts 拦截域名 */
   private hostsBlocked: Set<string> = new Set<string>();
@@ -65,60 +68,108 @@ export class FilterSourceStore {
   }
 
   async init(context: Context): Promise<void> {
-    if (this.prefs) {
+    // r692子任务C C-H13：并发初始化共用同一任务，失败后允许重试。
+    if (this.loaded) {
       return;
     }
-    this.prefs = await preferences.getPreferences(context, PREFS_NAME);
-    const seeded: boolean = (await this.prefs.get('seeded', false)) as boolean;
+    if (this.initPromise) {
+      await this.initPromise;
+      return;
+    }
+    this.initPromise = this.load(context);
     try {
-      const text: string = (await this.prefs.get('sources', '[]')) as string;
-      const arr = JSON.parse(text) as Array<Record<string, string | number | boolean | string[]>>;
-      this.sources = Array.isArray(arr)
-        ? arr.map((o) => {
-          const s: FilterSource = new FilterSource(
-            (o.url ?? '') as string, (o.name ?? '') as string);
-          s.enabled = (o.enabled ?? true) as boolean;
-          s.lastUpdated = (o.lastUpdated ?? 0) as number;
-          s.ruleCount = (o.ruleCount ?? 0) as number;
-          const doms: string[] = (o.domains ?? []) as string[];
-          s.domains = Array.isArray(doms) ? doms : [];
-          const rules: string[] = (o.rules ?? []) as string[];
-          s.rules = Array.isArray(rules) ? rules : [];
-          const cosmetic: string[] = (o.cosmetic ?? []) as string[];
-          s.cosmetic = Array.isArray(cosmetic) ? cosmetic : [];
-          return s;
-        })
-        : [];
-    } catch (e) {
-      this.sources = [];
+      await this.initPromise;
+    } finally {
+      this.initPromise = null;
     }
-    if (!seeded && this.sources.length === 0) {
-      // 首次使用：写入内置种子源（只记订阅，不立即拉取，点“更新全部规则源”时拉）
-      this.sources = SEED_FILTER_SOURCES.map((s) => new FilterSource(s.url, s.name));
-      await this.prefs.put('seeded', true);
-      await this.prefs.flush();
+  }
+
+  // r692子任务C C-H14、C-H15、C-H16：字符串数组逐项校验，不丢弃异常元素。
+  private static checkStrings(values: Array<string | null>): string[] {
+    if (!Array.isArray(values)) {
+      throw new Error('规则或域名列表不是数组');
     }
+    for (const value of values) {
+      if (typeof value !== 'string') {
+        throw new Error('规则或域名列表元素不是字符串');
+      }
+    }
+    return values as string[];
+  }
+
+  // r692子任务C C-H14：校验规则源及其字段，仅对旧版缺失字段使用默认值。
+  private static parseSources(text: string): FilterSource[] {
+    const arr: Array<FilterSource | null> = JSON.parse(text) as Array<FilterSource | null>;
+    if (!Array.isArray(arr)) {
+      throw new Error('规则源列表不是数组');
+    }
+    const sources: FilterSource[] = [];
+    for (const o of arr) {
+      if (o === null || typeof o !== 'object' || Array.isArray(o) ||
+        typeof o.url !== 'string' || o.url.trim().length === 0 ||
+        (o.name !== undefined && typeof o.name !== 'string') ||
+        (o.enabled !== undefined && typeof o.enabled !== 'boolean') ||
+        (o.lastUpdated !== undefined && typeof o.lastUpdated !== 'number') ||
+        (o.ruleCount !== undefined && typeof o.ruleCount !== 'number')) {
+        throw new Error('规则源元素或字段异常');
+      }
+      const s: FilterSource = new FilterSource(o.url, o.name ?? '');
+      s.enabled = o.enabled ?? true;
+      s.lastUpdated = o.lastUpdated ?? 0;
+      s.ruleCount = o.ruleCount ?? 0;
+      s.domains = o.domains === undefined ? [] : FilterSourceStore.checkStrings(o.domains);
+      s.rules = o.rules === undefined ? [] : FilterSourceStore.checkStrings(o.rules);
+      s.cosmetic = o.cosmetic === undefined ? [] : FilterSourceStore.checkStrings(o.cosmetic);
+      sources.push(s);
+    }
+    return sources;
+  }
+
+  // r692子任务C C-H13、C-H14、C-H15、C-H16：四键全部读取校验成功后再补种和提交。
+  private async load(context: Context): Promise<void> {
     try {
-      const text: string = (await this.prefs.get('manual_rules', '[]')) as string;
-      const arr = JSON.parse(text) as string[];
-      this.manualRules = new Set<string>(Array.isArray(arr) ? arr : []);
+      const prefs: preferences.Preferences = await preferences.getPreferences(context, PREFS_NAME);
+      const seeded: preferences.ValueType = await prefs.get('seeded', false);
+      const sourceText: preferences.ValueType = await prefs.get('sources', '__missing__');
+      const manualText: preferences.ValueType = await prefs.get('manual_rules', '[]');
+      const hostsText: preferences.ValueType = await prefs.get('hosts_blocked', '[]');
+      if (typeof seeded !== 'boolean' || typeof sourceText !== 'string' ||
+        typeof manualText !== 'string' || typeof hostsText !== 'string') {
+        throw new Error('规则源存储键类型异常');
+      }
+      const sourcesMissing: boolean = sourceText === '__missing__' && !(await prefs.has('sources'));
+      let sources: FilterSource[] = sourcesMissing ? [] : FilterSourceStore.parseSources(sourceText);
+      const manualRules: Set<string> = new Set<string>(
+        FilterSourceStore.checkStrings(JSON.parse(manualText) as Array<string | null>));
+      const hostsBlocked: Set<string> = new Set<string>(
+        FilterSourceStore.checkStrings(JSON.parse(hostsText) as Array<string | null>));
+      if ((!seeded || sourcesMissing) && sources.length === 0) {
+        // 首次使用：写入内置种子源（只记订阅，不立即拉取，点“更新全部规则源”时拉）。
+        // 593修复第3批C：sources 与 seeded 必须同批落盘——旧口径只写
+        // seeded，重启后预置源全丢且不再初始化；sources 键缺失的存量
+        // （旧版已中招）同样在此补种，用户主动删空（键为 '[]'）不重种。
+        sources = SEED_FILTER_SOURCES.map((s: FilterSource): FilterSource => new FilterSource(s.url, s.name));
+        await prefs.put('sources', JSON.stringify(sources));
+        await prefs.put('seeded', true);
+        await prefs.flush();
+      }
+      // r692子任务C C-H14、C-H15、C-H16：补种落盘成功后一次性提交，失败保留原状态。
+      this.sources = sources;
+      this.manualRules = manualRules;
+      this.hostsBlocked = hostsBlocked;
+      this.prefs = prefs;
+      this.loaded = true;
+      logInfo(`FilterSourceStore 初始化完成，规则源 ${this.sources.length} 个，手动规则 ${this.manualRules.size} 条，hosts ${this.hostsBlocked.size} 条`);
+      // r197：持久化的规则进过滤引擎（AdBlocker.init 未必已跑，rebuildEngine 是幂等的、会取当前状态）
+      AdBlocker.getInstance().rebuildEngine();
     } catch (e) {
-      this.manualRules = new Set<string>();
+      logWarn(`FilterSourceStore 初始化失败: ${(e as Error).message}`);
     }
-    try {
-      const text: string = (await this.prefs.get('hosts_blocked', '[]')) as string;
-      const arr = JSON.parse(text) as string[];
-      this.hostsBlocked = new Set<string>(Array.isArray(arr) ? arr : []);
-    } catch (e) {
-      this.hostsBlocked = new Set<string>();
-    }
-    logInfo(`FilterSourceStore 初始化完成，规则源 ${this.sources.length} 个，手动规则 ${this.manualRules.size} 条，hosts ${this.hostsBlocked.size} 条`);
-    // r197：持久化的规则进过滤引擎（AdBlocker.init 未必已跑，rebuildEngine 是幂等的、会取当前状态）
-    AdBlocker.getInstance().rebuildEngine();
   }
 
   private async save(): Promise<void> {
-    if (!this.prefs) {
+    // r692子任务C C-H14、C-H15、C-H16：加载未成功时禁止覆盖任何存量键。
+    if (!this.loaded || !this.prefs) {
       return;
     }
     await this.prefs.put('sources', JSON.stringify(this.sources));
@@ -143,6 +194,13 @@ export class FilterSourceStore {
 
   /** 启用/禁用一个规则源 */
   async setSourceEnabled(url: string, enabled: boolean): Promise<void> {
+    // r692子任务C C-H13、C-H14：等待初始化，加载失败不修改规则源。
+    if (!this.loaded && this.initPromise) {
+      await this.initPromise;
+    }
+    if (!this.loaded) {
+      return;
+    }
     const s: FilterSource | undefined = this.sources.find((x) => x.url === url);
     if (s) {
       s.enabled = enabled;
@@ -153,6 +211,13 @@ export class FilterSourceStore {
 
   /** 添加一个规则源并立即拉取 */
   async addSource(url: string): Promise<number> {
+    // r692子任务C C-H13、C-H14：等待初始化，加载失败不添加或拉取规则源。
+    if (!this.loaded && this.initPromise) {
+      await this.initPromise;
+    }
+    if (!this.loaded) {
+      return 0;
+    }
     const clean: string = url.trim();
     if (clean.length === 0 || this.sources.some((s) => s.url === clean)) {
       return 0;
@@ -166,6 +231,13 @@ export class FilterSourceStore {
   }
 
   async removeSource(url: string): Promise<void> {
+    // r692子任务C C-H13、C-H14：等待初始化，加载失败不删除规则源。
+    if (!this.loaded && this.initPromise) {
+      await this.initPromise;
+    }
+    if (!this.loaded) {
+      return;
+    }
     this.sources = this.sources.filter((s) => s.url !== url);
     await this.save();
     AdBlocker.getInstance().rebuildEngine();
@@ -177,6 +249,13 @@ export class FilterSourceStore {
 
   /** 更新全部规则源，返回新增的规则域名数 */
   async updateAllSources(): Promise<number> {
+    // r692子任务C C-H13、C-H14：等待初始化，加载失败不更新规则源。
+    if (!this.loaded && this.initPromise) {
+      await this.initPromise;
+    }
+    if (!this.loaded) {
+      return 0;
+    }
     let total = 0;
     for (const source of this.sources) {
       total += await this.updateSource(source);
@@ -310,6 +389,13 @@ export class FilterSourceStore {
   }
 
   async addManualRule(rule: string): Promise<boolean> {
+    // r692子任务C C-H13、C-H15：等待初始化，加载失败不添加手动规则。
+    if (!this.loaded && this.initPromise) {
+      await this.initPromise;
+    }
+    if (!this.loaded) {
+      return false;
+    }
     const r: string = rule.trim().toLowerCase();
     if (r.length === 0 || this.manualRules.has(r)) {
       return false;
@@ -324,12 +410,48 @@ export class FilterSourceStore {
   }
 
   async removeManualRule(rule: string): Promise<void> {
+    // r692子任务C C-H13、C-H15：等待初始化，加载失败不删除手动规则。
+    if (!this.loaded && this.initPromise) {
+      await this.initPromise;
+    }
+    if (!this.loaded) {
+      return;
+    }
     this.manualRules.delete(rule);
     await this.save();
     AdBlocker.getInstance().rebuildEngine();
   }
 
+  // 593修复第9批：批量同步删除手动规则，仅在实际删除后统一落盘并重建一次引擎。
+  async removeManualRules(rules: string[]): Promise<void> {
+    // r692子任务C C-H13、C-H15：等待初始化，加载失败不批量删除手动规则。
+    if (!this.loaded && this.initPromise) {
+      await this.initPromise;
+    }
+    if (!this.loaded) {
+      return;
+    }
+    let changed: boolean = false;
+    for (let i: number = 0; i < rules.length; i++) {
+      if (this.manualRules.delete(rules[i])) {
+        changed = true;
+      }
+    }
+    if (!changed) {
+      return;
+    }
+    await this.save();
+    AdBlocker.getInstance().rebuildEngine();
+  }
+
   async clearManualRules(): Promise<void> {
+    // r692子任务C C-H13、C-H15：等待初始化，加载失败不清空手动规则。
+    if (!this.loaded && this.initPromise) {
+      await this.initPromise;
+    }
+    if (!this.loaded) {
+      return;
+    }
     this.manualRules.clear();
     await this.save();
     AdBlocker.getInstance().rebuildEngine();
@@ -351,6 +473,13 @@ export class FilterSourceStore {
 
   /** Hosts 拦截：添加/删除一个域名 */
   async addHostsDomain(domain: string): Promise<void> {
+    // r692子任务C C-H13、C-H16：等待初始化，加载失败不添加 Hosts 域名。
+    if (!this.loaded && this.initPromise) {
+      await this.initPromise;
+    }
+    if (!this.loaded) {
+      return;
+    }
     const d: string = domain.trim().toLowerCase();
     if (d.length === 0) {
       return;
@@ -360,6 +489,13 @@ export class FilterSourceStore {
   }
 
   async removeHostsDomain(domain: string): Promise<void> {
+    // r692子任务C C-H13、C-H16：等待初始化，加载失败不删除 Hosts 域名。
+    if (!this.loaded && this.initPromise) {
+      await this.initPromise;
+    }
+    if (!this.loaded) {
+      return;
+    }
     this.hostsBlocked.delete(domain);
     await this.save();
   }
@@ -370,6 +506,9 @@ export class FilterSourceStore {
 
   /** 解析规则文本：支持“||域名^”和纯域名每行一条，返回域名列表 */
   private static parseRules(text: string): string[] {
+    // 593修复第3批C：Set 去重（旧口径 indexOf 逐条查，数万条规则 O(n²)
+    // 同步阻塞主线程）
+    const seen: Set<string> = new Set<string>();
     const domains: string[] = [];
     const lines: string[] = text.split('\n');
     for (const raw of lines) {
@@ -393,7 +532,8 @@ export class FilterSourceStore {
         }
       }
       domain = domain.toLowerCase().trim();
-      if (domain.length > 0 && !domain.includes('*') && domains.indexOf(domain) < 0) {
+      if (domain.length > 0 && !domain.includes('*') && !seen.has(domain)) {
+        seen.add(domain);
         domains.push(domain);
       }
     }

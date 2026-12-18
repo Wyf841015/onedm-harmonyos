@@ -41,6 +41,9 @@ export class PasswordStore {
   private prefs: preferences.Preferences | null = null;
   private entries: SavedPassword[] = [];
   private keyBytes: Uint8Array | null = null;
+  // r692子任务C C-H25：共享初始化任务，区分加载中与加载成功
+  private initPromise: Promise<void> | null = null;
+  private loaded: boolean = false;
 
   static getInstance(): PasswordStore {
     if (!PasswordStore.instance) {
@@ -50,41 +53,75 @@ export class PasswordStore {
   }
 
   async init(context: Context): Promise<void> {
-    if (this.prefs) {
+    if (this.loaded) {
       return;
     }
-    this.prefs = await preferences.getPreferences(context, PREFS_NAME);
-    // 读/生成加密密钥（16 字节，Base64 存）
-    const keyB64: string = (await this.prefs.get('enc_key', '')) as string;
-    if (keyB64.length > 0) {
-      try {
-        this.keyBytes = new Uint8Array(new util.Base64Helper().decodeSync(keyB64));
-      } catch (e) {
-        this.keyBytes = null;
-      }
+    // r692子任务C C-H25：并发调用等待同一任务，失败后允许重试
+    if (this.initPromise !== null) {
+      await this.initPromise;
+      return;
     }
-    if (!this.keyBytes || this.keyBytes.byteLength !== 16) {
-      const random: cryptoFramework.DataBlob =
-        await cryptoFramework.createRandom().generateRandom(16);
-      this.keyBytes = new Uint8Array(random.data);
-      await this.prefs.put('enc_key', new util.Base64Helper().encodeToStringSync(this.keyBytes));
-      await this.prefs.flush();
-    }
-    // 读已存的密码条目
+    this.initPromise = this.load(context);
     try {
-      const text: string = (await this.prefs.get('entries', '[]')) as string;
-      const arr = JSON.parse(text) as Array<Record<string, string>>;
-      this.entries = Array.isArray(arr)
-        ? arr.map((o) => new SavedPassword(o.host ?? '', o.username ?? '', o.passwordEnc ?? '', o.ivHex ?? ''))
-        : [];
+      await this.initPromise;
+    } finally {
+      this.initPromise = null;
+    }
+  }
+
+  // r692子任务C C-H26：密钥与密码条目全部读取校验成功后统一提交
+  private async load(context: Context): Promise<void> {
+    try {
+      const prefs: preferences.Preferences = await preferences.getPreferences(context, PREFS_NAME);
+      const keyB64: string = (await prefs.get('enc_key', '')) as string;
+      const text: string = (await prefs.get('entries', '[]')) as string;
+      if (typeof keyB64 !== 'string' || typeof text !== 'string') {
+        throw new Error('密码存储键类型异常');
+      }
+      const arr: Array<StoredPasswordEntry | null> = JSON.parse(text) as Array<StoredPasswordEntry | null>;
+      if (!Array.isArray(arr)) {
+        throw new Error('密码条目不是数组');
+      }
+      const entries: SavedPassword[] = [];
+      for (const o of arr) {
+        if (o === null || typeof o !== 'object' || Array.isArray(o) ||
+          typeof o.host !== 'string' || typeof o.username !== 'string' ||
+          typeof o.passwordEnc !== 'string' || typeof o.ivHex !== 'string') {
+          throw new Error('密码条目格式异常');
+        }
+        entries.push(new SavedPassword(o.host, o.username, o.passwordEnc, o.ivHex));
+      }
+
+      let keyBytes: Uint8Array;
+      if (keyB64.length > 0) {
+        keyBytes = new Uint8Array(new util.Base64Helper().decodeSync(keyB64));
+        if (keyBytes.byteLength !== 16) {
+          throw new Error('密码密钥长度异常');
+        }
+      } else {
+        if (entries.length > 0) {
+          throw new Error('已有密码条目但密钥缺失');
+        }
+        const random: cryptoFramework.DataBlob =
+          await cryptoFramework.createRandom().generateRandom(16);
+        keyBytes = new Uint8Array(random.data);
+        await prefs.put('enc_key', new util.Base64Helper().encodeToStringSync(keyBytes));
+        await prefs.flush();
+      }
+      this.entries = entries;
+      this.keyBytes = keyBytes;
+      this.prefs = prefs;
+      this.loaded = true;
     } catch (e) {
-      this.entries = [];
+      logWarn(`PasswordStore 初始化失败: ${(e as Error).message}`);
+      return;
     }
     logInfo(`PasswordStore 初始化完成，已存 ${this.entries.length} 条密码`);
   }
 
   private async saveEntries(): Promise<void> {
-    if (!this.prefs) {
+    // r692子任务C C-H26：读取失败时禁止覆盖存量密码
+    if (!this.loaded || !this.prefs) {
       return;
     }
     const arr: StoredPasswordEntry[] = [];
@@ -100,6 +137,13 @@ export class PasswordStore {
 
   /** 保存/更新一条密码 */
   async savePassword(host: string, username: string, password: string): Promise<void> {
+    // r692子任务C C-H25/C-H26：等待初始化成功后才允许修改密码
+    if (!this.loaded && this.initPromise !== null) {
+      await this.initPromise;
+    }
+    if (!this.loaded) {
+      return;
+    }
     if (!this.keyBytes) {
       return;
     }
@@ -126,6 +170,13 @@ export class PasswordStore {
 
   /** 取某站某账号的明文密码（没有返回空） */
   async getPassword(host: string, username: string): Promise<string> {
+    // r692子任务C C-H25/C-H26：等待初始化，未成功加载时不读取密码
+    if (!this.loaded && this.initPromise !== null) {
+      await this.initPromise;
+    }
+    if (!this.loaded) {
+      return '';
+    }
     const entry: SavedPassword | undefined =
       this.entries.find((e) => e.host === host && e.username === username);
     if (!entry || !this.keyBytes) {
@@ -158,6 +209,13 @@ export class PasswordStore {
   }
 
   async deletePassword(host: string, username: string): Promise<void> {
+    // r692子任务C C-H25/C-H26：等待初始化成功后才允许删除密码
+    if (!this.loaded && this.initPromise !== null) {
+      await this.initPromise;
+    }
+    if (!this.loaded) {
+      return;
+    }
     this.entries = this.entries.filter((e) => !(e.host === host && e.username === username));
     await this.saveEntries();
   }

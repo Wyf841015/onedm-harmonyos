@@ -21,6 +21,9 @@ export class ScheduledTask {
   /** 重复：once 一次，daily 每天 */
   repeat: string = 'once';
   enabled: boolean = true;
+  /** 593修复(3A)：到期已触发、下载任务尚未确认建成的待执行标记（落库）。
+   * 进程在建任务前退出时靠它下轮重试，不再先删队列丢一次性任务。 */
+  pending: boolean = false;
 
   constructor(url: string, fileName: string, runAt: number, repeat: string = 'once') {
     this.id = `${Date.now()}_${Math.floor(Math.random() * 100000)}`;
@@ -34,6 +37,9 @@ export class ScheduledTask {
 export class Scheduler {
   private static instance: Scheduler | null = null;
   private prefs: preferences.Preferences | null = null;
+  // r692子任务C C-H29/C-H30：共享初始化任务，区分加载成功与读取失败
+  private initPromise: Promise<void> | null = null;
+  private loaded: boolean = false;
   private tasks: ScheduledTask[] = [];
   private timerId: number = -1;
   /** 正在检查中的标志：setInterval 不等待上一轮，没这个锁会重复建任务重复下载 */
@@ -47,31 +53,65 @@ export class Scheduler {
   }
 
   async init(context: Context): Promise<void> {
-    if (this.prefs) {
+    // r692子任务C C-H29：并发调用等待同一任务，失败后允许重试
+    if (this.loaded) {
       return;
     }
-    this.prefs = await preferences.getPreferences(context, PREFS_NAME);
+    if (this.initPromise) {
+      await this.initPromise;
+      return;
+    }
+    this.initPromise = this.load(context);
     try {
-      const text: string = (await this.prefs.get('tasks', '[]')) as string;
-      const arr = JSON.parse(text) as Array<Record<string, string | number | boolean>>;
-      this.tasks = Array.isArray(arr)
-        ? arr.map((o) => {
-          const t: ScheduledTask = new ScheduledTask(
-            (o.url ?? '') as string, (o.fileName ?? '') as string,
-            (o.runAt ?? 0) as number, (o.repeat ?? 'once') as string);
-          t.id = (o.id ?? t.id) as string;
-          t.enabled = (o.enabled ?? true) as boolean;
-          return t;
-        })
-        : [];
+      await this.initPromise;
+    } finally {
+      this.initPromise = null;
+    }
+  }
+
+  // r692子任务C C-H30：全部读取、解析和校验成功后才提交内存
+  private async load(context: Context): Promise<void> {
+    try {
+      const prefs: preferences.Preferences = await preferences.getPreferences(context, PREFS_NAME);
+      const text: preferences.ValueType = await prefs.get('tasks', '[]');
+      if (typeof text !== 'string') {
+        throw new Error('定时任务存储类型异常');
+      }
+      const arr: ScheduledTask[] = JSON.parse(text) as ScheduledTask[];
+      if (!Array.isArray(arr)) {
+        throw new Error('定时任务不是数组');
+      }
+      const tasks: ScheduledTask[] = [];
+      for (const o of arr) {
+        if (o === null || typeof o !== 'object' || Array.isArray(o) ||
+          typeof o.url !== 'string' ||
+          !Number.isFinite(o.runAt) ||
+          (o.fileName !== undefined && typeof o.fileName !== 'string') ||
+          (o.repeat !== undefined && typeof o.repeat !== 'string') ||
+          (o.id !== undefined && typeof o.id !== 'string') ||
+          (o.enabled !== undefined && typeof o.enabled !== 'boolean') ||
+          (o.pending !== undefined && typeof o.pending !== 'boolean')) {
+          throw new Error('定时任务条目类型异常');
+        }
+        const t: ScheduledTask = new ScheduledTask(o.url, o.fileName ?? '', o.runAt, o.repeat ?? 'once');
+        t.id = o.id ?? t.id;
+        t.enabled = o.enabled ?? true;
+        t.pending = o.pending ?? false;
+        tasks.push(t);
+      }
+      this.tasks = tasks;
+      this.prefs = prefs;
+      this.loaded = true;
     } catch (e) {
-      this.tasks = [];
+      logWarn(`Scheduler 初始化失败，保留原有数据: ${(e as Error).message}`);
+      return;
     }
     logInfo(`Scheduler 初始化完成，${this.tasks.length} 条定时任务`);
   }
 
   private async save(): Promise<void> {
-    if (!this.prefs) {
+    // r692子任务C C-H30：未加载成功时禁止覆盖存量任务
+    if (!this.loaded || !this.prefs) {
       return;
     }
     await this.prefs.put('tasks', JSON.stringify(this.tasks));
@@ -80,18 +120,39 @@ export class Scheduler {
 
   /** 新建一条定时任务 */
   async addTask(url: string, fileName: string, runAt: number, repeat: string = 'once'): Promise<ScheduledTask> {
+    // r692子任务C C-H29/C-H30：等待初始化，读取失败时仅返回游离任务
+    if (!this.loaded && this.initPromise) {
+      await this.initPromise;
+    }
     const task: ScheduledTask = new ScheduledTask(url, fileName, runAt, repeat);
+    if (!this.loaded) {
+      return task;
+    }
     this.tasks.push(task);
     await this.save();
     return task;
   }
 
   async removeTask(id: string): Promise<void> {
+    // r692子任务C C-H29/C-H30：等待初始化，读取失败时不删除
+    if (!this.loaded && this.initPromise) {
+      await this.initPromise;
+    }
+    if (!this.loaded) {
+      return;
+    }
     this.tasks = this.tasks.filter((t) => t.id !== id);
     await this.save();
   }
 
   async setEnabled(id: string, enabled: boolean): Promise<void> {
+    // r692子任务C C-H29/C-H30：等待初始化，读取失败时不修改状态
+    if (!this.loaded && this.initPromise) {
+      await this.initPromise;
+    }
+    if (!this.loaded) {
+      return;
+    }
     const t: ScheduledTask | undefined = this.tasks.find((x) => x.id === id);
     if (t) {
       t.enabled = enabled;
@@ -137,42 +198,64 @@ export class Scheduler {
       const now: number = Date.now();
       const engine: DownloadEngine = DownloadEngine.getInstance();
       let started = 0;
-      const remaining: ScheduledTask[] = [];
+      // 593修复(3A)：到期任务先标 pending 落库再建下载任务，建成后才
+      // 确认移除（once）/推进周期（daily）。旧口径先从队列移除并推进
+      // daily 再建任务：进程中途退出丢一次性任务；daily 建失败又把原
+      // 任务 push 回来与已推进的下一周期同 ID 重复、重试持续累积。
+      // pending 残留（崩溃/建失败）下轮重试；addTask 成功与确认落库
+      // 之间崩溃可能重复建一条（引擎入队去重兜底），好过永久丢失。
       const dueNow: ScheduledTask[] = [];
       for (const task of this.tasks) {
-        if (!task.enabled || task.runAt > now) {
-          remaining.push(task);
-          continue;
-        }
-        dueNow.push(task);
-        // 每天重复的：推到明天同一时间；一次性的直接丢弃
-        if (task.repeat === 'daily') {
-          const next: ScheduledTask = new ScheduledTask(task.url, task.fileName,
-            task.runAt + 24 * 60 * 60 * 1000, task.repeat);
-          next.id = task.id;
-          next.enabled = task.enabled;
-          remaining.push(next);
+        if (task.enabled && (task.pending || task.runAt <= now)) {
+          dueNow.push(task);
         }
       }
-      // 先把“待执行集合”落库，再做网络/建任务动作：中途失败也不会重复触发
       if (dueNow.length > 0) {
-        this.tasks = remaining;
-        await this.save();
+        const snapshot: ScheduledTask[] = this.tasks;
+        for (const task of dueNow) {
+          task.pending = true;
+        }
+        try {
+          await this.save();
+        } catch (e) {
+          // 落库失败回滚内存标记，本轮不触发，下轮再试
+          for (const task of dueNow) {
+            task.pending = false;
+          }
+          this.tasks = snapshot;
+          throw e instanceof Error ? e : new Error(`${e}`);
+        }
       }
       for (const task of dueNow) {
         try {
           const dl = await engine.addTask(task.url, task.fileName);
-          // 不 await：startTask 会跑完整下载（可能几十分钟），这里只负责把它排进队列
           engine.startTask(dl.id).catch((e: Error) => {
             logWarn(`定时任务下载失败: ${e.message}`);
           });
           started++;
           logInfo(`定时任务已开始: ${task.url}`);
-        } catch (e) {
-          logWarn(`定时任务启动失败: ${(e as Error).message}`);
-          // 建任务失败就把这条放回去，下次再试
-          this.tasks.push(task);
+          // 建成后确认：once 移除；daily 推进到下一个未来时刻（过期
+          // 多天一次追平，不逐日补跑），清 pending 后落库
+          if (task.repeat === 'daily') {
+            let nextAt: number = task.runAt;
+            const dayMs: number = 24 * 60 * 60 * 1000;
+            while (nextAt <= now) {
+              nextAt += dayMs;
+            }
+            task.runAt = nextAt;
+            task.pending = false;
+          } else {
+            this.tasks = this.tasks.filter((t) => t.id !== task.id);
+          }
           await this.save();
+        } catch (e) {
+          // 建任务/确认落库失败：保留 pending，下轮重试同一条（不重复追加）；
+          // once 已从内存移除但落库失败时放回，避免本会话内丢失
+          task.pending = true;
+          if (!this.tasks.some((t) => t.id === task.id)) {
+            this.tasks.push(task);
+          }
+          logWarn(`定时任务启动失败（保留待执行，下轮重试）: ${(e as Error).message}`);
         }
       }
       return started;

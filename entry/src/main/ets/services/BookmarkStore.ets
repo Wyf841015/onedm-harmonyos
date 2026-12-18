@@ -41,6 +41,9 @@ export class Bookmarklet {
 export class BookmarkStore {
   private static instance: BookmarkStore | null = null;
   private prefs: preferences.Preferences | null = null;
+  // r692子任务C C-H2：共享初始化任务，区分加载中与加载成功
+  private initPromise: Promise<void> | null = null;
+  private loaded: boolean = false;
   private bookmarks: Bookmark[] = [];
   private bookmarklets: Bookmarklet[] = [];
 
@@ -52,39 +55,82 @@ export class BookmarkStore {
   }
 
   async init(context: Context): Promise<void> {
-    if (this.prefs) {
+    // r692子任务C C-H2：并发初始化等待同一任务，失败后允许重试
+    if (this.loaded) {
       return;
     }
-    this.prefs = await preferences.getPreferences(context, PREFS_NAME);
-    try {
-      const text: string = (await this.prefs.get('bookmarks', '[]')) as string;
-      const arr = JSON.parse(text) as Array<Record<string, string | number>>;
-      this.bookmarks = Array.isArray(arr)
-        ? arr.map((o) => {
-          const b: Bookmark = new Bookmark(
-            (o.title ?? '') as string, (o.url ?? '') as string, (o.folder ?? '') as string);
-          b.id = (o.id ?? b.id) as string;
-          b.createdAt = (o.createdAt ?? 0) as number;
-          return b;
-        })
-        : [];
-    } catch (e) {
-      this.bookmarks = [];
+    if (this.initPromise) {
+      await this.initPromise;
+      return;
     }
+    this.initPromise = this.load(context);
     try {
-      const text: string = (await this.prefs.get('bookmarklets', '[]')) as string;
-      const arr = JSON.parse(text) as Array<Record<string, string>>;
-      this.bookmarklets = Array.isArray(arr)
-        ? arr.map((o) => new Bookmarklet((o.name ?? '') as string, (o.script ?? '') as string))
-        : [];
+      await this.initPromise;
+    } finally {
+      this.initPromise = null;
+    }
+  }
+
+  private async load(context: Context): Promise<void> {
+    try {
+      const prefs: preferences.Preferences = await preferences.getPreferences(context, PREFS_NAME);
+      // r692子任务C C-H3：在局部集合中解析并校验书签
+      const text: preferences.ValueType = await prefs.get('bookmarks', '[]');
+      if (typeof text !== 'string') {
+        throw new Error('书签存储类型异常');
+      }
+      const arr: Bookmark[] = JSON.parse(text) as Bookmark[];
+      if (!Array.isArray(arr)) {
+        throw new Error('书签列表格式异常');
+      }
+      const bookmarks: Bookmark[] = [];
+      for (const o of arr) {
+        if (o === null || typeof o !== 'object' || Array.isArray(o) ||
+          typeof o.title !== 'string' || typeof o.url !== 'string' ||
+          (o.folder !== undefined && typeof o.folder !== 'string') ||
+          (o.id !== undefined && typeof o.id !== 'string') ||
+          (o.createdAt !== undefined && typeof o.createdAt !== 'number')) {
+          throw new Error('书签条目格式异常');
+        }
+        const b: Bookmark = new Bookmark(o.title, o.url, o.folder ?? '');
+        b.id = o.id ?? b.id;
+        b.createdAt = o.createdAt ?? 0;
+        bookmarks.push(b);
+      }
+
+      // r692子任务C C-H4：在局部集合中解析并校验书签小程序
+      const scriptText: preferences.ValueType = await prefs.get('bookmarklets', '[]');
+      if (typeof scriptText !== 'string') {
+        throw new Error('书签小程序存储类型异常');
+      }
+      const scripts: Bookmarklet[] = JSON.parse(scriptText) as Bookmarklet[];
+      if (!Array.isArray(scripts)) {
+        throw new Error('书签小程序列表格式异常');
+      }
+      const bookmarklets: Bookmarklet[] = [];
+      for (const o of scripts) {
+        if (o === null || typeof o !== 'object' || Array.isArray(o) ||
+          typeof o.name !== 'string' || typeof o.script !== 'string') {
+          throw new Error('书签小程序条目格式异常');
+        }
+        bookmarklets.push(new Bookmarklet(o.name, o.script));
+      }
+
+      // r692子任务C C-H3、C-H4：两个键全部读取成功后统一提交
+      this.bookmarks = bookmarks;
+      this.bookmarklets = bookmarklets;
+      this.prefs = prefs;
+      this.loaded = true;
     } catch (e) {
-      this.bookmarklets = [];
+      logInfo(`BookmarkStore 初始化失败，保留原有数据：${e}`);
+      return;
     }
     logInfo(`BookmarkStore 初始化完成，书签 ${this.bookmarks.length} 条，小程序 ${this.bookmarklets.length} 个`);
   }
 
   private async save(): Promise<void> {
-    if (!this.prefs) {
+    // r692子任务C C-H3、C-H4：任一键读取失败时禁止覆盖存量
+    if (!this.loaded || !this.prefs) {
       return;
     }
     await this.prefs.put('bookmarks', JSON.stringify(this.bookmarks));
@@ -94,6 +140,13 @@ export class BookmarkStore {
 
   /** 添加书签（同地址已存在时不重复） */
   async add(title: string, url: string, folder: string = ''): Promise<boolean> {
+    // r692子任务C C-H2、C-H3、C-H4：等待初始化成功后再添加
+    if (!this.loaded && this.initPromise) {
+      await this.initPromise;
+    }
+    if (!this.loaded) {
+      return false;
+    }
     if (this.bookmarks.some((b) => b.url === url)) {
       return false;
     }
@@ -103,6 +156,13 @@ export class BookmarkStore {
   }
 
   async update(id: string, title: string, url: string, folder: string): Promise<void> {
+    // r692子任务C C-H2、C-H3、C-H4：等待初始化成功后再更新
+    if (!this.loaded && this.initPromise) {
+      await this.initPromise;
+    }
+    if (!this.loaded) {
+      return;
+    }
     const b: Bookmark | undefined = this.bookmarks.find((x) => x.id === id);
     if (b) {
       b.title = title;
@@ -113,16 +173,37 @@ export class BookmarkStore {
   }
 
   async remove(id: string): Promise<void> {
+    // r692子任务C C-H2、C-H3、C-H4：等待初始化成功后再删除
+    if (!this.loaded && this.initPromise) {
+      await this.initPromise;
+    }
+    if (!this.loaded) {
+      return;
+    }
     this.bookmarks = this.bookmarks.filter((b) => b.id !== id);
     await this.save();
   }
 
   async removeFolder(folder: string): Promise<void> {
+    // r692子任务C C-H2、C-H3、C-H4：等待初始化成功后再删除文件夹
+    if (!this.loaded && this.initPromise) {
+      await this.initPromise;
+    }
+    if (!this.loaded) {
+      return;
+    }
     this.bookmarks = this.bookmarks.filter((b) => b.folder !== folder);
     await this.save();
   }
 
   async renameFolder(oldName: string, newName: string): Promise<void> {
+    // r692子任务C C-H2、C-H3、C-H4：等待初始化成功后再重命名
+    if (!this.loaded && this.initPromise) {
+      await this.initPromise;
+    }
+    if (!this.loaded) {
+      return;
+    }
     for (const b of this.bookmarks) {
       if (b.folder === oldName) {
         b.folder = newName;
@@ -158,29 +239,110 @@ export class BookmarkStore {
     return html;
   }
 
-  /** 从书签 HTML 导入，返回导入条数 */
+  /** 593修复第6批C：单次解码常用命名实体及十进制、十六进制数字实体，避免重复解码 */
+  private static decodeHtml(text: string): string {
+    return text.replace(/&(?:amp|lt|gt|quot|apos|nbsp|#[0-9]+|#[xX][0-9a-fA-F]+);/g,
+      (entity: string): string => {
+        switch (entity) {
+          case '&amp;':
+            return '&';
+          case '&lt;':
+            return '<';
+          case '&gt;':
+            return '>';
+          case '&quot;':
+            return '"';
+          case '&apos;':
+            return "'";
+          case '&nbsp;':
+            return '\u00A0';
+          default:
+            break;
+        }
+
+        const hex: boolean = entity.charAt(2) === 'x' || entity.charAt(2) === 'X';
+        const digits: string = entity.slice(hex ? 3 : 2, -1);
+        const code: number = parseInt(digits, hex ? 16 : 10);
+
+        // 593修复第6批C：非法码点保留原实体，避免污染书签内容
+        if (code <= 0 || code > 0x10FFFF || (code >= 0xD800 && code <= 0xDFFF)) {
+          return entity;
+        }
+        if (code <= 0xFFFF) {
+          return String.fromCharCode(code);
+        }
+
+        // 593修复第6批C：补充平面字符使用 UTF-16 代理对还原
+        const value: number = code - 0x10000;
+        return String.fromCharCode(0xD800 + (value >> 10), 0xDC00 + (value & 0x3FF));
+      });
+  }
+
+  /** 593修复第6批C：批量导入书签，解码实体、统一去重并仅保存一次 */
   async importHtml(html: string): Promise<number> {
+    // r692子任务C C-H2、C-H3、C-H4：等待初始化成功后再导入
+    if (!this.loaded && this.initPromise) {
+      await this.initPromise;
+    }
+    if (!this.loaded) {
+      return 0;
+    }
     const re: RegExp = /<A\s+HREF="([^"]+)"[^>]*>([^<]*)<\/A>/gi;
-    let count = 0;
+    const existing: Set<string> = new Set<string>();
+    for (const b of this.bookmarks) {
+      existing.add(b.url);
+    }
+
+    const imported: Bookmark[] = [];
     let m: RegExpExecArray | null;
     while ((m = re.exec(html)) !== null) {
-      const url: string = m[1];
-      const title: string = m[2].trim().length > 0 ? m[2].trim() : url;
-      if (await this.add(title, url)) {
-        count++;
+      const url: string = BookmarkStore.decodeHtml(m[1]);
+      if (existing.has(url)) {
+        continue;
       }
+
+      const decodedTitle: string = BookmarkStore.decodeHtml(m[2]).trim();
+      const title: string = decodedTitle.length > 0 ? decodedTitle : url;
+      existing.add(url);
+      imported.push(new Bookmark(title, url, ''));
     }
+
+    const count: number = imported.length;
+    if (count === 0) {
+      return 0;
+    }
+
+    // 593修复第6批C：反转后整体拼接，保持与逐条调用 add 的头插顺序一致
+    imported.reverse();
+    this.bookmarks = imported.concat(this.bookmarks);
+
+    // 593修复第6批C：统一持久化一次，保存失败直接向调用方抛出
+    await this.save();
     return count;
   }
 
   /** 添加书签小程序 */
   async addBookmarklet(name: string, script: string): Promise<void> {
+    // r692子任务C C-H2、C-H3、C-H4：等待初始化成功后再添加小程序
+    if (!this.loaded && this.initPromise) {
+      await this.initPromise;
+    }
+    if (!this.loaded) {
+      return;
+    }
     this.bookmarklets = this.bookmarklets.filter((b) => b.name !== name);
     this.bookmarklets.push(new Bookmarklet(name, script));
     await this.save();
   }
 
   async removeBookmarklet(name: string): Promise<void> {
+    // r692子任务C C-H2、C-H3、C-H4：等待初始化成功后再删除小程序
+    if (!this.loaded && this.initPromise) {
+      await this.initPromise;
+    }
+    if (!this.loaded) {
+      return;
+    }
     this.bookmarklets = this.bookmarklets.filter((b) => b.name !== name);
     await this.save();
   }

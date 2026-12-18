@@ -163,18 +163,44 @@ export class PlaybackProgressStore {
     this.persist();
   }
 
-  /** 清除一条（完播/接近结尾/无效记录）：路径与同名唯一兜底一并清 */
+  /** 593修复第6批C：优先精确匹配路径，仅在路径未命中且同名唯一时兜底删除 */
   clear(path: string): void {
     if (!this.loaded) {
       return;
     }
+
     const key: string = PlaybackProgressStore.normalizeKey(path);
     const name: string = PlaybackProgressStore.baseName(path);
-    const before: number = this.entries.length;
-    this.entries = this.entries.filter((e: PlaybackProgressEntry) => e.key !== key && e.name !== name);
-    if (this.entries.length !== before) {
-      this.persist();
+    let exactIndex: number = -1;
+    let nameIndex: number = -1;
+    let nameCount: number = 0;
+
+    for (let i: number = 0; i < this.entries.length; i++) {
+      const entry: PlaybackProgressEntry = this.entries[i];
+
+      // 593修复第6批C：精确路径命中优先，只删除命中的一条记录
+      if (entry.key === key) {
+        exactIndex = i;
+        break;
+      }
+
+      if (name.length > 0 && entry.name === name) {
+        nameIndex = i;
+        nameCount++;
+      }
     }
+
+    // 593修复第6批C：同名多条存在歧义，无精确命中时禁止删除
+    const removeIndex: number = exactIndex >= 0
+      ? exactIndex
+      : (nameCount === 1 ? nameIndex : -1);
+
+    if (removeIndex < 0) {
+      return;
+    }
+
+    this.entries.splice(removeIndex, 1);
+    this.persist();
   }
 
   private persist(): void {

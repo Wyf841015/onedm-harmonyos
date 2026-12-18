@@ -61,8 +61,24 @@ export class CapturedLinksStore {
     return CapturedLinksStore.instance;
   }
 
+  /** 已知签名/过期参数名（小写）：刷新签名时只变这些，删掉后同媒体同键。
+   * 身份/清晰度参数（id、quality、itag、v 等）不在此列、必须保留，
+   * 否则同路径不同 id/清晰度的媒体会互相覆盖（593 审查 CapturedLinks:73）。 */
+  private static readonly SIGN_PARAM_NAMES: Set<string> = new Set<string>([
+    'sig', 'signature', 'sign', 'expires', 'expire', 'exp', 'expiry',
+    'key-pair-id', 'policy', 'hdnts', 'hdnacl', 'acl', 'cksum', 'checksum',
+    'auth_key', 'authkey', 'wssecret', 'wstime', 'secref', 'hash', 'hmac',
+    'x-amz-signature', 'x-amz-expires', 'x-amz-date', 'x-amz-credential',
+    'x-amz-signedheaders', 'x-amz-security-token',
+    'x-goog-signature', 'x-goog-expires', 'x-goog-date', 'x-goog-credential',
+    'x-goog-signedheaders', 'goog-signature', 'q-signature', 'q-key-time',
+    'q-sign-time', 'q-sign-algorithm', 'q-ak', 'q-url-param-list',
+    'token', 'access_token', 'nonce'
+  ]);
+
   /**
-   * 归一化媒体键：host + 去 query 的 pathname。
+   * 归一化媒体键：host + pathname + 保留的身份 query（按参数名稳定排序，
+   * 原始编码不重写、同名多值保序）。只删已知签名/过期参数。
    * 只对“清单/单文件”有意义；分片路径（a0.ts 之类）返回空串，表示不去重。
    */
   static mediaKeyOf(url: string): string {
@@ -70,8 +86,9 @@ export class CapturedLinksStore {
     if (raw.length === 0) {
       return '';
     }
-    const noQuery: string = raw.split('?')[0].split('#')[0];
-    const lower: string = noQuery.toLowerCase();
+    const noFrag: string = raw.split('#')[0];
+    const qAt: number = noFrag.indexOf('?');
+    const noQuery: string = qAt >= 0 ? noFrag.substring(0, qAt) : noFrag;
     // 清单/单文件才做签名去重；分片（末尾纯编号或 /seg123.ts）不合并
     if (!/\.(m3u8|mpd|mp4|webm|mov)(\?|#|$)/i.test(noQuery)) {
       return '';
@@ -80,7 +97,35 @@ export class CapturedLinksStore {
     if (host.length === 0) {
       return '';
     }
-    return `${host}${noQuery.substring(noQuery.indexOf(host) + host.length)}`;
+    const pathPart: string =
+      noQuery.substring(noQuery.indexOf(host) + host.length);
+    if (qAt < 0 || qAt === noFrag.length - 1) {
+      return `${host}${pathPart}`;
+    }
+    const kept: string[] = [];
+    for (const pair of noFrag.substring(qAt + 1).split('&')) {
+      if (pair.length === 0) {
+        continue;
+      }
+      const eq: number = pair.indexOf('=');
+      const name: string = (eq >= 0 ? pair.substring(0, eq) : pair).toLowerCase();
+      if (!CapturedLinksStore.SIGN_PARAM_NAMES.has(name)) {
+        kept.push(pair);
+      }
+    }
+    if (kept.length === 0) {
+      return `${host}${pathPart}`;
+    }
+    // 按参数名稳定排序（同名多值保持原相对顺序），参数顺序不同也同键
+    const names: string[] = kept.map((pair: string): string => {
+      const eq: number = pair.indexOf('=');
+      return (eq >= 0 ? pair.substring(0, eq) : pair).toLowerCase();
+    });
+    const order: number[] = kept.map((pair: string, idx: number): number => idx);
+    order.sort((a: number, b: number): number =>
+      names[a] === names[b] ? a - b : (names[a] < names[b] ? -1 : 1));
+    const sorted: string[] = order.map((idx: number): string => kept[idx]);
+    return `${host}${pathPart}?${sorted.join('&')}`;
   }
 
   async init(context: Context): Promise<void> {
@@ -97,7 +142,9 @@ export class CapturedLinksStore {
             (o.url ?? '') as string, (o.pageUrl ?? '') as string, (o.type ?? '') as string,
             (o.headersJson ?? '') as string, (o.playlistText ?? '') as string);
           l.capturedAt = (o.capturedAt ?? 0) as number;
-          l.mediaKey = (o.mediaKey ?? CapturedLinksStore.mediaKeyOf(l.url)) as string;
+          // 593修复第3批C：存量 mediaKey 按新口径重算（旧键删了全部
+          // query，与新捕获的键对不上会失去签名去重/误合并）
+          l.mediaKey = CapturedLinksStore.mediaKeyOf(l.url);
           l.lastSuccessAt = (o.lastSuccessAt ?? 0) as number;
           l.failureCount = (o.failureCount ?? 0) as number;
           return l;
