@@ -49,6 +49,36 @@ export class Theme {
   /** 应用上下文（EntryAbility 启动时注入；未注入时传播自动跳过） */
   private static appContext: common.ApplicationContext | null = null;
 
+  // r751（审查表 Theme:91 ✅）：系统当前是否深色（EntryAbility 启动时以
+  // context.config.colorMode 初始化、onConfigurationUpdate 时更新）。
+  // themeMode='system' 时 isDark() 读它，不再恒按浅色画自绘层。
+  private static systemDark: boolean = false;
+  /** setSystemDark 通知进行中：applyColorMode 据此跳过，避免系统模式
+   * 变化 → notify → setColorMode(NOT_SET) → 再次配置变更的回环 */
+  private static updatingSystemDark: boolean = false;
+
+  /**
+   * r751：登记系统深浅。值未变直接返回；notify=false 只登记不通知
+   * （启动初始化用）；仅 themeMode='system' 时才通知各页面重画
+   * （dark/light 是应用内定死模式，系统变化不影响自绘层）。
+   */
+  static setSystemDark(dark: boolean, notify: boolean = true): void {
+    if (Theme.systemDark === dark) {
+      return;
+    }
+    Theme.systemDark = dark;
+    if (!notify || Theme.updatingSystemDark ||
+      SettingsStore.getInstance().themeMode !== 'system') {
+      return;
+    }
+    Theme.updatingSystemDark = true;
+    try {
+      Theme.notifyThemeChanged();
+    } finally {
+      Theme.updatingSystemDark = false;
+    }
+  }
+
   // r375：上次实际下发到窗口的颜色模式（null = 还没下发过）。notifyThemeChanged
   // 是每次设置保存的尾链都会走的漏斗，旧实现无条件 setColorMode——每次拨
   // 开关都触发一次窗口级配置变更，疑似令 UI 重播种、开关 onChange 二次触发
@@ -64,6 +94,9 @@ export class Theme {
 
   /** 按当前 SettingsStore.themeMode 设置应用级颜色模式（与上次下发同值时跳过，不重复触发窗口配置变更） */
   static applyColorMode(): void {
+    if (Theme.updatingSystemDark) {
+      return;
+    }
     const ctx: common.ApplicationContext | null = Theme.appContext;
     if (ctx === null) {
       return;
@@ -86,9 +119,16 @@ export class Theme {
     }
   }
 
-  /** 当前是不是深色主题 */
+  /** 当前是不是深色主题（r751：'system' 跟随系统登记值 systemDark） */
   static isDark(): boolean {
-    return SettingsStore.getInstance().themeMode === 'dark';
+    const mode: string = SettingsStore.getInstance().themeMode;
+    if (mode === 'dark') {
+      return true;
+    }
+    if (mode === 'light') {
+      return false;
+    }
+    return Theme.systemDark;
   }
 
   /**

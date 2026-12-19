@@ -98,7 +98,8 @@
  */
 import http from '@ohos.net.http';
 import webview from '@ohos.web.webview';
-import { logInfo, logWarn } from '../utils/Logger';
+import { logInfo, logWarn, redactLogText, redactUrlForLog } from '../utils/Logger';
+import { hostMatchesAny, hostnameOf, isSensitiveHeaderName } from '../utils/UrlUtils';
 import { ShareResolverRegistry, ShareResolver } from './ShareResolverRegistry';
 import { HashUtil } from './HashUtil';
 
@@ -129,6 +130,10 @@ export class ShareCandidate {
   twGroup: number = -1;
   /** r511：是否为本组最高档（组内第一个；单变体组也为 true——★ 标签只在多变体时才打印，选最高档不能只认标签）。推特解析直下最高画质靠 twGroup / twTop 选档 */
   twTop: boolean = false;
+  /** 文件大小（字节，0=未知，弹窗打开后直链探测补）；推特变体按码率×时长估算 */
+  sizeBytes: number = 0;
+  /** true=sizeBytes 是估算值，展示带「约」 */
+  sizeEstimated: boolean = false;
 }
 
 /** r340：YouTube 字幕轨道（来自 player 响应的 captions 段；抖音/小红书不用） */
@@ -405,6 +410,27 @@ interface YoutubePlayerOutcome {
   errorMsg: string;
 }
 
+/** r751：挑中的一条 YouTube 视频轨（合并流带 ext，分离流只认 url/itag/mime） */
+interface YoutubeProgressivePick {
+  url: string;
+  ext: string;
+  itag: number;
+  mime: string;
+}
+
+/** r751：挑中的一条 YouTube 分离轨（视频或音频） */
+interface YoutubeTrackPick {
+  url: string;
+  itag: number;
+  mime: string;
+}
+
+/** r751：manifest 兜底挑中项——类型由来源字段定（hlsManifestUrl / dashManifestUrl），不靠扩展名猜 */
+interface YoutubeManifestPick {
+  url: string;
+  isDash: boolean;
+}
+
 /** r595：逐格式数组里是否存在可直接请求的明文 url */
 function formatsHaveUrl(sd: Record<string, Object> | null): boolean {
   if (!sd) {
@@ -422,9 +448,7 @@ function formatsHaveUrl(sd: Record<string, Object> | null): boolean {
   return false;
 }
 
-/** r601：streamingData.formats 里是否有「声画同文件」的 progressive 直链。
- *  formats 数组本就是合并流（video+audio 同 mp4，itag 18=360p / 22=720p），
- *  只要其中一项带明文 url，下到的就是有声文件，无需拉音频合并。 */
+/** r601/r751：streamingData.formats 里是否有经真实元数据确认的「声画同文件」progressive 直链 */
 function formatsHaveProgressive(sd: Record<string, Object> | null): boolean {
   if (!sd) {
     return false;
@@ -432,18 +456,40 @@ function formatsHaveProgressive(sd: Record<string, Object> | null): boolean {
   const fmts: Object[] = arrOf(sd['formats']) ?? [];
   for (const node of fmts) {
     const f: Record<string, Object> | null = recOf(node);
-    if (!f || strOf(f['url']).length === 0) {
-      continue;
-    }
-    const itag: number = numOf(f['itag']);
-    const mime: string = strOf(f['mimeType']);
-    // 真 progressive：itag 18/22，或 mimeType 是 video/ 且不是明确的纯视频流标记
-    // （formats 数组本身就是合并流，这里再认 itag 兜底，避免个别客户端把它塞进 adaptiveFormats）
-    if (itag === 18 || itag === 22 || mime.indexOf('video/') === 0) {
+    if (f && isConfirmedProgressive(f)) {
       return true;
     }
   }
   return false;
+}
+
+/**
+ * r751（审查 :2274）：一条格式是否可确认是声画同文件的合并流——必须有明文 url、
+ * mimeType 是 video/ 开头，且满足任一音频证据：itag 18/22（YouTube 已知合并档）、
+ * mimeType 的 codecs 里带音频编码（mp4a/opus/vorbis/ac-3/ec-3）、或带
+ * audioQuality / audioChannels / audioSampleRate 元数据。证据不足一律不确认，
+ * 宁可落分离流/manifest，也不把纯音频/无声视频伪装成有声 MP4。
+ */
+function isConfirmedProgressive(f: Record<string, Object>): boolean {
+  if (strOf(f['url']).length === 0) {
+    return false;
+  }
+  const mime: string = strOf(f['mimeType']).toLowerCase();
+  if (mime.indexOf('video/') !== 0) {
+    return false;
+  }
+  const itag: number = numOf(f['itag']);
+  if (itag === 18 || itag === 22) {
+    return true;
+  }
+  const audioCodecs: string[] = ['mp4a', 'opus', 'vorbis', 'ac-3', 'ec-3'];
+  for (const codec of audioCodecs) {
+    if (mime.indexOf(codec) >= 0) {
+      return true;
+    }
+  }
+  return strOf(f['audioQuality']).length > 0 || numOf(f['audioChannels']) > 0 ||
+    numOf(f['audioSampleRate']) > 0 || strOf(f['audioSampleRate']).length > 0;
 }
 
 /** JSON 值 → 对象（不是对象时返回 null） */
@@ -504,16 +550,13 @@ export class ShareParser {
     throw new Error('暂不支持该链接，目前支持抖音 / 小红书 / YouTube / 推特');
   }
 
-  /** 从任意粘贴文本里抠出第一个 http(s) 链接（分享文案前后都混着文字） */
+  /** 从任意粘贴文本里抠出第一个 http(s) 链接（分享文案前后都混着文字；scheme 大小写不敏感） */
   static extractShareUrl(text: string): string {
-    let start: number = text.indexOf('https://');
-    const alt: number = text.indexOf('http://');
-    if (alt >= 0 && (start < 0 || alt < start)) {
-      start = alt;
-    }
-    if (start < 0) {
+    const m: RegExpExecArray | null = /https?:\/\//i.exec(text);
+    if (m === null) {
       return '';
     }
+    const start: number = m.index;
     let end: number = start;
     while (end < text.length) {
       const ch: string = text.charAt(end);
@@ -521,16 +564,39 @@ export class ShareParser {
         ch === '<' || ch === '>' || ch === '　') {
         break;
       }
-      // r497：链接后紧贴中文时也在这里停（URL 本身不会含原始中文字符），
-      // 免得把后面的文案吞进链接；覆盖汉字、CJK 标点与全角符号三段
       const code: number = text.charCodeAt(end);
-      if ((code >= 0x3400 && code <= 0x4DBF) || (code >= 0x4E00 && code <= 0x9FFF) ||
-        (code >= 0x3000 && code <= 0x303F) || (code >= 0xFF00 && code <= 0xFFEF)) {
+      const isHan: boolean = (code >= 0x3400 && code <= 0x4DBF) ||
+        (code >= 0x4E00 && code <= 0x9FFF);
+      if (isHan) {
+        // r751：汉字段后紧跟 URL 结构字符（/?&=#%）时，汉字是路径/查询的一部分
+        // （中文路径链接），整段收进来；否则是文案粘连，在汉字前停。
+        let hanEnd: number = end;
+        while (hanEnd < text.length) {
+          const hc: number = text.charCodeAt(hanEnd);
+          if (!((hc >= 0x3400 && hc <= 0x4DBF) || (hc >= 0x4E00 && hc <= 0x9FFF))) {
+            break;
+          }
+          hanEnd++;
+        }
+        const next: string = hanEnd < text.length ? text.charAt(hanEnd) : '';
+        if (next.length === 0 || '/?&=#%'.indexOf(next) < 0) {
+          break;
+        }
+        end = hanEnd;
+        continue;
+      }
+      // CJK 标点与全角符号一律停（r497 口径）
+      if ((code >= 0x3000 && code <= 0x303F) || (code >= 0xFF00 && code <= 0xFFEF)) {
         break;
       }
       end++;
     }
     let url: string = text.substring(start, end);
+    // scheme 统一小写（HTTPS:// 形态后续 startsWith 判定才认）
+    const schemeEnd: number = url.indexOf('://');
+    if (schemeEnd > 0) {
+      url = url.substring(0, schemeEnd).toLowerCase() + url.substring(schemeEnd);
+    }
     // 文案里链接尾巴常粘上中文标点或右括号，逐个剥掉
     const badTail: string = '，。！？；：、）】」』…·';
     while (url.length > 0) {
@@ -544,48 +610,94 @@ export class ShareParser {
     return url;
   }
 
-  /** 按域名认平台：'douyin' | 'xhs' | 'youtube' | ''（不认识） */
+  /**
+   * 按域名认平台：'douyin' | 'xhs' | 'youtube' | 'twitter' | ''（不认识）。
+   * r751（审查 :550）：只认解析后的 hostname 与目标根域名相等或为其合法子域，
+   * 路径/查询里含平台域名字样不再命中，也不会把不可信页面交给隐藏 Web。
+   */
   static detectPlatform(url: string): string {
-    const u: string = url.toLowerCase();
-    if (u.indexOf('douyin.com') >= 0 || u.indexOf('iesdouyin.com') >= 0) {
+    const host: string = ShareParser.hostOf(url);
+    if (hostMatchesAny(host, ['douyin.com', 'iesdouyin.com'])) {
       return 'douyin';
     }
-    // 小红书：主站 xiaohongshu.com（含 /discovery/item/、/explore/ 等路径）与
-    // 官方短链 xhslink.com / xhslink.cn（r497 补 .cn，含 /o/ 短链路径）；
-    // r498 补海外落点 rednote.com（短链跟跳的实际落点，长链直贴也要能认）
-    if (u.indexOf('xiaohongshu.com') >= 0 || u.indexOf('xhslink.com') >= 0 ||
-      u.indexOf('xhslink.cn') >= 0 || u.indexOf('rednote.com') >= 0) {
+    // 小红书：主站、官方短链 xhslink.com / .cn（r497）、海外落点 rednote.com（r498）
+    if (hostMatchesAny(host, ['xiaohongshu.com', 'xhslink.com', 'xhslink.cn', 'rednote.com'])) {
       return 'xhs';
     }
-    if (u.indexOf('youtube.com') >= 0 || u.indexOf('youtu.be') >= 0) {
+    if (hostMatchesAny(host, ['youtube.com', 'youtu.be'])) {
       return 'youtube';
     }
-    // r504：推特 / X——x.com 太短，整串子串匹配会误伤 max.com 之类域名，
-    // 改按 host 精确认：x.com / twitter.com 本体及其任意子域
-    const host: string = ShareParser.hostOf(url);
-    if (host === 'x.com' || host.endsWith('.x.com') ||
-      host === 'twitter.com' || host.endsWith('.twitter.com')) {
+    if (hostMatchesAny(host, ['x.com', 'twitter.com'])) {
       return 'twitter';
     }
     return '';
   }
 
-  /** 从链接里抠出小写域名（去掉 scheme、路径与端口），只供日志定性用 */
+  /**
+   * r751：链接是否指向可解析的「内容页」（作品/笔记/视频/推文或官方短链），
+   * 而非平台首页/搜索/频道等普通页面。ShareRoute 据此决定 URL 输入框里
+   * 粘贴的平台链接要不要转分享解析；普通平台页仍按浏览器导航打开。
+   */
+  static isContentUrl(url: string): boolean {
+    const platform: string = ShareParser.detectPlatform(url);
+    if (platform.length === 0) {
+      return false;
+    }
+    const host: string = ShareParser.hostOf(url);
+    const schemeEnd: number = url.indexOf('://');
+    if (schemeEnd < 0) {
+      return false;
+    }
+    const rest: string = url.substring(schemeEnd + 3);
+    const slash: number = rest.indexOf('/');
+    const tail: string = slash >= 0 ? rest.substring(slash) : '/';
+    const path: string = tail.split('#')[0].split('?')[0];
+    const query: string = tail.indexOf('?') >= 0 ? tail.split('#')[0].split('?')[1] : '';
+    const segs: string[] = path.split('/').filter((s: string): boolean => s.length > 0);
+    if (platform === 'douyin') {
+      if (host === 'v.douyin.com') {
+        return segs.length >= 1;
+      }
+      if (segs.length >= 2 && (segs[0] === 'video' || segs[0] === 'note') &&
+        /^[0-9]+$/.test(segs[1])) {
+        return true;
+      }
+      return segs.length >= 3 && segs[0] === 'share' &&
+        (segs[1] === 'video' || segs[1] === 'note') && /^[0-9]+$/.test(segs[2]);
+    }
+    if (platform === 'xhs') {
+      if (hostMatchesAny(host, ['xhslink.com', 'xhslink.cn'])) {
+        return segs.length >= 1;
+      }
+      if (segs.length >= 2 && segs[0] === 'explore') {
+        return true;
+      }
+      if (segs.length >= 3 && segs[0] === 'discovery' && segs[1] === 'item') {
+        return true;
+      }
+      return segs.length >= 4 && segs[0] === 'user' && segs[1] === 'profile';
+    }
+    if (platform === 'youtube') {
+      if (hostMatchesAny(host, ['youtu.be'])) {
+        return segs.length >= 1;
+      }
+      if (segs.length >= 1 && segs[0] === 'watch') {
+        return /(^|&)v=[^&]+/.test(query);
+      }
+      return segs.length >= 2 &&
+        (segs[0] === 'shorts' || segs[0] === 'live' || segs[0] === 'embed');
+    }
+    // twitter
+    if (segs.length >= 3 && segs[1] === 'status' && /^[0-9]+$/.test(segs[2])) {
+      return true;
+    }
+    return segs.length >= 4 && segs[0] === 'i' && segs[1] === 'web' &&
+      segs[2] === 'status' && /^[0-9]+$/.test(segs[3]);
+  }
+
+  /** 从链接里抠出小写 hostname（严格解析，非法/非 http(s) 返回空串） */
   private static hostOf(url: string): string {
-    let s: string = url;
-    const scheme: number = s.indexOf('://');
-    if (scheme >= 0) {
-      s = s.substring(scheme + 3);
-    }
-    const slash: number = s.indexOf('/');
-    if (slash >= 0) {
-      s = s.substring(0, slash);
-    }
-    const colon: number = s.indexOf(':');
-    if (colon >= 0) {
-      s = s.substring(0, colon);
-    }
-    return s.toLowerCase();
+    return hostnameOf(url);
   }
 
   /** GET 拉文本（手动跟最多 5 跳重定向；网络栈若已自动跟随、直接返回 200 也兼容） */
@@ -600,15 +712,19 @@ export class ShareParser {
   }
 
   /**
-   * 底层请求：header 里塞 UA 与附加头；3xx 且还有跳数时按 Location 相对解析后重发 GET。
-   * r313：改成循环式跟跳并记录 finalUrl（抖音短链跟跳只需要最终地址、正文丢弃，
-   * 递归版拿不到落点）；对外行为与旧递归版一致（跟跳都用 GET、不带 body、透传附加头）。
+   * 底层请求：header 里塞 UA 与附加头；3xx 且还有跳数时按 Location 解析后跟跳。
+   * r751（审查 :663/:697）：每跳校验目标——HTTPS 降级到 HTTP 一律不跟（返回
+   * 当前 3xx 响应、finalUrl 停在降级前地址）；跨源（或任一 origin 无法确认）
+   * 时剥掉敏感头（Cookie/Authorization 等，isSensitiveHeaderName 口径），
+   * 降级形态下另剥 Referer/Origin 并去掉目标 userinfo 后才判定。
+   * 方法语义：303 转 GET（HEAD 除外）、301/302 仅 POST 转 GET、307/308 保方法与 body。
+   * 审查 :656：异常日志只记脱敏地址与脱敏后的异常消息，不落完整 URL/签名参数。
    */
   private static async requestText(url: string, method: http.RequestMethod, ua: string,
     extraHeaders: Record<string, string> | null, body: string | null,
     redirectsLeft: number, forceIPv4: boolean = false,
-    timeoutMs: number = 15000): Promise<HttpTextResult> {
-    const header: Record<string, string> = { 'User-Agent': ua };
+    timeoutMs: number = 10000): Promise<HttpTextResult> {
+    let header: Record<string, string> = { 'User-Agent': ua };
     if (extraHeaders) {
       for (const k of Object.keys(extraHeaders)) {
         header[k] = extraHeaders[k];
@@ -626,9 +742,7 @@ export class ShareParser {
         connectTimeout: timeoutMs,
         readTimeout: timeoutMs
       };
-      // r599：YouTube 整条链路（visitorData + player API）强制 IPv4——
-      // 用户 IPv6 出口段被 googlevideo 网络层封禁，且 URL 里的 ip= 参数
-      // 必须与下载出口同族，故解析也必须 IPv4（对齐 yt-dlp --force-ipv4）。
+      // r599：YouTube 整条链路强制 IPv4（理由见 parseYoutube）
       if (forceIPv4) {
         options.addressFamily = http.AddressFamily.ONLY_V4;
       }
@@ -651,18 +765,64 @@ export class ShareParser {
           }
         }
       } catch (e) {
-        // r613：把被吞掉的真实网络错误（超时 / DNS / TLS）打出来——此前调用方只拿到
-        // 硬编码的 http=0，日志完全看不出是「网络不通」还是「服务端拒绝」。
-        logWarn(`ShareParse HTTP异常 url=${current} ipv4=${forceIPv4} msg=${(e as Error).message}`);
+        logWarn(`ShareParse HTTP异常 url=${redactUrlForLog(current)} ipv4=${forceIPv4} ` +
+          `msg=${redactLogText((e as Error).message ?? '')}`);
         throw e as Error;
       } finally {
         request.destroy();
       }
       if (hopsLeft > 0 && loc.length > 0 &&
         (code === 301 || code === 302 || code === 303 || code === 307 || code === 308)) {
-        current = ShareParser.resolveRedirect(current, loc);
-        currentMethod = http.RequestMethod.GET;
-        currentBody = null;
+        let next: string = ShareParser.resolveRedirect(current, loc);
+        const curOrigin: string = ShareParser.originOf(current);
+        const nextOrigin: string = ShareParser.originOf(next);
+        const downgrade: boolean = current.toLowerCase().startsWith('https://') &&
+          next.toLowerCase().startsWith('http://');
+        if (downgrade) {
+          // 审查 :663 残余补完：禁止 HTTPS 降级跟跳（r751 只剥头仍跟跳）。
+          // 不跟、不抛：把当前 3xx 原样交回，调用方按非 200 / finalUrl 未落点处理，
+          // 凭证与正文都不会被送到明文地址。
+          logWarn(`ShareParse 拒绝 HTTPS 降级重定向 from=${redactUrlForLog(current)} ` +
+            `to=${redactUrlForLog(next)}`);
+          const out: HttpTextResult = new HttpTextResult();
+          out.code = code;
+          out.body = respBody;
+          out.finalUrl = current;
+          return out;
+        }
+        if (nextOrigin.length === 0) {
+          // 目标不是合法 http(s) 地址（或主机/端口不合法）：不跟跳，原样交回
+          logWarn(`ShareParse 拒绝非法重定向目标 from=${redactUrlForLog(current)}`);
+          const out: HttpTextResult = new HttpTextResult();
+          out.code = code;
+          out.body = respBody;
+          out.finalUrl = current;
+          return out;
+        }
+        const crossOrigin: boolean = curOrigin.length === 0 || curOrigin !== nextOrigin;
+        if (crossOrigin) {
+          const stripped: Record<string, string> = {};
+          for (const k of Object.keys(header)) {
+            if (isSensitiveHeaderName(k)) {
+              continue;
+            }
+            stripped[k] = header[k];
+          }
+          header = stripped;
+          // 跨源目标里的 userinfo 不透传（防凭证嵌进下一跳地址）
+          next = ShareParser.stripUrlUserinfo(next);
+        }
+        current = next;
+        if (code === 303) {
+          if (currentMethod !== http.RequestMethod.HEAD) {
+            currentMethod = http.RequestMethod.GET;
+            currentBody = null;
+          }
+        } else if ((code === 301 || code === 302) &&
+          currentMethod === http.RequestMethod.POST) {
+          currentMethod = http.RequestMethod.GET;
+          currentBody = null;
+        }
         hopsLeft--;
         continue;
       }
@@ -674,41 +834,221 @@ export class ShareParser {
     }
   }
 
-  /** 把 Location 相对地址拼回绝对地址（绝对 / 协议相对 / 根相对 / 同目录相对） */
-  private static resolveRedirect(base: string, loc: string): string {
-    if (loc.startsWith('http://') || loc.startsWith('https://')) {
-      return loc;
+  /**
+   * r751：严格解析 http(s) 地址的 origin（scheme://host[:port]，默认端口省略、
+   * host 小写、userinfo 剥掉）；协议/主机/端口任一不合法返回空串。
+   * IPv6 字面量逐组校验（:: 压缩至多一处、组数与内嵌 IPv4 都核），
+   * 普通主机名逐 label 校验——重定向跨源判定靠它，不靠字符串前缀猜。
+   */
+  private static originOf(url: string): string {
+    const m: RegExpExecArray | null = /^(https?):\/\/([^/?#]+)/i.exec(url);
+    if (m === null) {
+      return '';
     }
-    const schemeEnd: number = base.indexOf('://');
-    if (loc.startsWith('//')) {
-      return (schemeEnd > 0 ? base.substring(0, schemeEnd) : 'https') + ':' + loc;
+    const scheme: string = m[1].toLowerCase();
+    const authority: string = m[2];
+    if (/[\s\\\x00-\x1f\x7f]/.test(authority)) {
+      return '';
     }
-    if (loc.startsWith('/')) {
-      if (schemeEnd > 0) {
-        const hostEnd: number = base.indexOf('/', schemeEnd + 3);
-        const origin: string = hostEnd > 0 ? base.substring(0, hostEnd) : base;
-        return origin + loc;
+    const at: number = authority.lastIndexOf('@');
+    const hostPort: string = at >= 0 ? authority.substring(at + 1) : authority;
+    if (hostPort.length === 0) {
+      return '';
+    }
+    let host: string = '';
+    let portText: string = '';
+    if (hostPort.startsWith('[')) {
+      const close: number = hostPort.indexOf(']');
+      if (close <= 1) {
+        return '';
       }
-      return loc;
+      let inner: string = hostPort.substring(1, close).toLowerCase();
+      if (!/^[0-9a-f:.]+$/.test(inner) || inner.indexOf(':') < 0) {
+        return '';
+      }
+      if (inner.indexOf('.') >= 0) {
+        // 内嵌 IPv4 尾段：四段十进制、每段 0-255 且无前导零
+        const lastColon: number = inner.lastIndexOf(':');
+        const v4: string[] = inner.substring(lastColon + 1).split('.');
+        if (v4.length !== 4) {
+          return '';
+        }
+        for (const part of v4) {
+          if (!/^(0|[1-9][0-9]{0,2})$/.test(part) || Number(part) > 255) {
+            return '';
+          }
+        }
+        inner = `${inner.substring(0, lastColon + 1)}0:0`;
+      }
+      const halves: string[] = inner.split('::');
+      if (halves.length > 2) {
+        return '';
+      }
+      let groups: number = 0;
+      for (const half of halves) {
+        if (half.length === 0) {
+          continue;
+        }
+        for (const g of half.split(':')) {
+          if (!/^[0-9a-f]{1,4}$/.test(g)) {
+            return '';
+          }
+          groups++;
+        }
+      }
+      if ((halves.length === 1 && groups !== 8) ||
+        (halves.length === 2 && groups >= 8)) {
+        return '';
+      }
+      host = `[${hostPort.substring(1, close).toLowerCase()}]`;
+      const rest: string = hostPort.substring(close + 1);
+      if (rest.length > 0) {
+        if (!/^:[0-9]+$/.test(rest)) {
+          return '';
+        }
+        portText = rest.substring(1);
+      }
+    } else {
+      const colon: number = hostPort.lastIndexOf(':');
+      if (colon >= 0) {
+        if (hostPort.indexOf(':') !== colon) {
+          return '';
+        }
+        host = hostPort.substring(0, colon);
+        portText = hostPort.substring(colon + 1);
+        if (!/^[0-9]+$/.test(portText)) {
+          return '';
+        }
+      } else {
+        host = hostPort;
+      }
+      host = host.toLowerCase();
+      if (host.endsWith('.')) {
+        host = host.substring(0, host.length - 1);
+      }
+      if (host.length === 0 || host.length > 253) {
+        return '';
+      }
+      for (const label of host.split('.')) {
+        if (!/^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/.test(label)) {
+          return '';
+        }
+      }
     }
-    const q: number = base.indexOf('?');
-    const clean: string = q > 0 ? base.substring(0, q) : base;
-    const slash: number = clean.lastIndexOf('/');
-    return (slash > 0 ? clean.substring(0, slash + 1) : clean + '/') + loc;
+    let portPart: string = '';
+    if (portText.length > 0) {
+      const port: number = Number(portText);
+      if (!Number.isInteger(port) || port < 0 || port > 65535) {
+        return '';
+      }
+      const isDefault: boolean = (scheme === 'https' && port === 443) ||
+        (scheme === 'http' && port === 80);
+      if (!isDefault) {
+        portPart = `:${port.toString()}`;
+      }
+    }
+    return `${scheme}://${host}${portPart}`;
   }
 
-  /** 文件名基底：标题截断 50 字，空了用平台兜底名（引擎建任务时还会再 sanitize 一遍） */
-  private static fileBase(title: string, fallback: string): string {
-    let t: string = title.trim();
-    if (t.length > 50) {
-      t = t.substring(0, 50);
+  /** r751：剥掉 http(s) 地址 authority 里的 userinfo（user:pass@），其余原样 */
+  private static stripUrlUserinfo(url: string): string {
+    const m: RegExpExecArray | null = /^(https?:\/\/)([^/?#\\]*)/i.exec(url);
+    if (m === null) {
+      return url;
     }
+    const at: number = m[2].lastIndexOf('@');
+    if (at < 0) {
+      return url;
+    }
+    return m[1] + m[2].substring(at + 1) + url.substring(m[0].length);
+  }
+
+  /**
+   * 把 Location 解析成绝对地址（审查 :697）：绝对 http(s) / 协议相对 /
+   * 根相对 / 同目录相对 / 仅查询串 / 上级目录引用（.. 与 . 逐段归一）都按
+   * 标准基地址语义处理；锚点一律丢弃；非 http(s) 的绝对地址原样交回
+   * （由调用方的 origin 校验决定跟不跟）；基地址本身不合法时原样交回 Location。
+   */
+  private static resolveRedirect(base: string, loc: string): string {
+    const baseClean: string = base.split('#')[0];
+    const locClean: string = loc.split('#')[0];
+    const baseMatch: RegExpExecArray | null =
+      /^(https?):\/\/([^/?]*)([^?]*)(\?.*)?$/i.exec(baseClean);
+    const baseScheme: string = baseMatch ? baseMatch[1] : 'https';
+    const joined: string = locClean.startsWith('//') ? `${baseScheme}:${locClean}` : locClean;
+    const absMatch: RegExpExecArray | null =
+      /^(https?):\/\/([^/?]*)([^?]*)(\?.*)?$/i.exec(joined);
+    let prefix: string = '';
+    let path: string = '';
+    let query: string = '';
+    if (absMatch) {
+      prefix = `${absMatch[1]}://${absMatch[2]}`;
+      path = absMatch[3];
+      query = absMatch[4] ?? '';
+    } else {
+      if (!baseMatch || /^[A-Za-z][A-Za-z0-9+.-]*:/.test(locClean)) {
+        return locClean;
+      }
+      prefix = `${baseMatch[1]}://${baseMatch[2]}`;
+      const basePath: string = baseMatch[3];
+      const q: number = locClean.indexOf('?');
+      const locPath: string = q >= 0 ? locClean.substring(0, q) : locClean;
+      query = q >= 0 ? locClean.substring(q) : '';
+      if (locPath.length === 0) {
+        return prefix + basePath + (q >= 0 ? query : (baseMatch[4] ?? ''));
+      }
+      if (locPath.startsWith('/')) {
+        path = locPath;
+      } else {
+        const slash: number = basePath.lastIndexOf('/');
+        const dir: string = slash >= 0 ? basePath.substring(0, slash + 1) : '/';
+        path = dir + locPath;
+      }
+    }
+    if (path.length === 0) {
+      return prefix + query;
+    }
+    // 点段归一：.. 弹一级（不越根）、. 丢弃、尾部 ./.. 保留尾斜杠
+    const segs: string[] = path.split('/');
+    const out: string[] = [];
+    for (let i: number = 1; i < segs.length; i++) {
+      const seg: string = segs[i];
+      if (seg === '..') {
+        if (out.length > 0) {
+          out.pop();
+        }
+      } else if (seg !== '.') {
+        out.push(seg);
+      }
+      if (i === segs.length - 1 && (seg === '.' || seg === '..')) {
+        out.push('');
+      }
+    }
+    return `${prefix}/${out.join('/')}${query}`;
+  }
+
+  /** r751：截断到 max 字且不劈开代理对（末字是高代理时再退一格） */
+  private static truncateSafe(text: string, max: number): string {
+    if (text.length <= max) {
+      return text;
+    }
+    let end: number = max;
+    const code: number = text.charCodeAt(end - 1);
+    if (code >= 0xD800 && code <= 0xDBFF) {
+      end--;
+    }
+    return text.substring(0, end);
+  }
+
+  /** 文件名基底：标题截断 50 字（不劈代理对），空了用平台兜底名 */
+  private static fileBase(title: string, fallback: string): string {
+    const t: string = ShareParser.truncateSafe(title.trim(), 50);
     return t.length > 0 ? t : fallback;
   }
 
-  /** 从图片直链猜扩展名（认不出来按 jpg） */
+  /** 从图片直链猜扩展名（认不出来按 jpg；查询串与锚点先剥掉） */
   private static imageExt(url: string): string {
-    const path: string = url.split('?')[0].toLowerCase();
+    const path: string = url.split(/[?#]/)[0].toLowerCase();
     const dot: number = path.lastIndexOf('.');
     if (dot >= 0) {
       const ext: string = path.substring(dot + 1);
@@ -725,13 +1065,9 @@ export class ShareParser {
   // ---------------- 抖音（r313 两段式：跟跳 + 隐藏 Web 提取） ----------------
 
   /**
-   * 第一段：把抖音链接落成最终分享地址。
-   * 输入本身带 /video/数字 或 /note/数字 的（完整分享地址）直接用，不发请求；
-   * 短链（v.douyin.com）用 GET 跟跳到底（正文丢弃，只取落点地址）。
-   * 作品 id 能从最终地址里抠出来就一并带回（抠不到也不算失败，Web 提取不依赖它）。
-   * r496：落点定案后落一行 resolved 日志；跟跳请求失败不再抛错——原样把
-   * 输入链接当落点带回，隐藏 Web 加载它时自己会跟跳（旧口径一抛错就全盘
-   * 失败，真机实证 HTTP 层回过「Internal error」、连页面都没见着就报了失败）。
+   * 第一段：把抖音链接落成最终分享地址。带 /video/数字 或 /note/数字 的直接用；
+   * 短链 GET 跟跳到底（正文只在抠不到 id 时看 canonical）；跟跳失败不抛错，
+   * 原样把输入交给隐藏 Web（r496 口径）。
    */
   static async douyinShareTarget(inputUrl: string): Promise<DouyinShareTarget> {
     const out: DouyinShareTarget = new DouyinShareTarget();
@@ -746,39 +1082,48 @@ export class ShareParser {
     try {
       r = await ShareParser.requestText(inputUrl, http.RequestMethod.GET, IPHONE_UA, null, null, 5);
     } catch (e) {
-      logWarn(`ShareParse douyin resolve failed msg=${(e as Error).message} fallback=raw-url`);
+      logWarn(`ShareParse douyin resolve failed msg=${redactLogText((e as Error).message ?? '')} fallback=raw-url`);
       out.finalUrl = inputUrl;
       out.itemId = '';
       return out;
     }
     out.finalUrl = r.finalUrl.length > 0 ? r.finalUrl : inputUrl;
     out.itemId = ShareParser.extractDouyinId(out.finalUrl);
+    if (out.itemId.length === 0 && r.body.length > 0) {
+      // r751：落点地址里抠不到 id 时看页面 canonical / og:url——短链落点常是
+      // 带作品 id 的规范地址，抠到就一并把 finalUrl 换成它
+      const canonical: string = ShareParser.canonicalUrlOf(r.body);
+      out.itemId = ShareParser.extractDouyinId(canonical);
+      if (out.itemId.length > 0 && canonical.length > 0) {
+        out.finalUrl = canonical;
+      }
+    }
     logInfo(`ShareParse douyin resolved id=${out.itemId.length > 0 ? out.itemId : '-'}`);
     return out;
   }
 
-  /** 从 /video/数字 或 /note/数字 里抠作品 id（至少 6 位数字才认） */
-  private static extractDouyinId(url: string): string {
-    const markers: string[] = ['/video/', '/note/'];
-    for (const m of markers) {
-      const idx: number = url.indexOf(m);
-      if (idx < 0) {
-        continue;
-      }
-      let id: string = '';
-      for (let i: number = idx + m.length; i < url.length; i++) {
-        const ch: string = url.charAt(i);
-        if (ch >= '0' && ch <= '9') {
-          id += ch;
-        } else {
-          break;
-        }
-      }
-      if (id.length >= 6) {
-        return id;
+  /** r751：从页面 HTML 里抠 canonical / og:url（两种属性顺序都认，&amp; 还原） */
+  private static canonicalUrlOf(html: string): string {
+    const patterns: RegExp[] = [
+      /<link[^>]+rel=["']canonical["'][^>]+href=["']([^"']+)["']/i,
+      /<link[^>]+href=["']([^"']+)["'][^>]+rel=["']canonical["']/i,
+      /<meta[^>]+property=["']og:url["'][^>]+content=["']([^"']+)["']/i,
+      /<meta[^>]+content=["']([^"']+)["'][^>]+property=["']og:url["']/i
+    ];
+    for (const pattern of patterns) {
+      const m: RegExpExecArray | null = pattern.exec(html);
+      if (m && m[1] && m[1].startsWith('http')) {
+        return m[1].replace(/&amp;/g, '&');
       }
     }
     return '';
+  }
+
+  /** 从 /video/数字 或 /note/数字 里抠作品 id（至少 6 位；查询串/锚点里的同名段不算） */
+  private static extractDouyinId(url: string): string {
+    const path: string = url.split(/[?#]/)[0];
+    const m: RegExpExecArray | null = /\/(?:video|note)\/([0-9]{6,})/.exec(path);
+    return m && m[1] ? m[1] : '';
   }
 
   /** 把隐藏 Web 轮询脚本返回的 JSON 文本解成 DouyinWebData（解不开返回 null，当作还没数据） */
@@ -824,19 +1169,17 @@ export class ShareParser {
     // r496：页面可见文本（老脚本没带时为空串，不影响原有判定）
     d.pageText = strOf(obj['text']);
     // r621：桌面页路由数据图集（老脚本没带时为空数组）
+    // r751（审查 :831）：routerImages 与 routerLive 按原始下标同步过滤——
+    // 无效静图整对丢弃，后续实况视频不再与静图错配
     const rimgs: Object[] | null = arrOf(obj['rimgs']);
+    const rlive: Object[] | null = arrOf(obj['rlive']);
     if (rimgs) {
-      for (const n of rimgs) {
-        const u: string = strOf(n);
+      for (let i: number = 0; i < rimgs.length; i++) {
+        const u: string = strOf(rimgs[i]);
         if (u.startsWith('http')) {
           d.routerImages.push(u);
+          d.routerLive.push(rlive && i < rlive.length ? strOf(rlive[i]) : '');
         }
-      }
-    }
-    const rlive: Object[] | null = arrOf(obj['rlive']);
-    if (rlive) {
-      for (const n of rlive) {
-        d.routerLive.push(strOf(n));
       }
     }
     d.routerMusic = strOf(obj['rmusic']);
@@ -878,18 +1221,45 @@ export class ShareParser {
     return 'mp3';
   }
 
-  /** r624：两条抖音媒体地址是否同一资源（忽略签名 query/fragment） */
+  /**
+   * r624/r751：两条抖音媒体地址是否同一资源——比较键保留资源标识参数
+   * （video_id/id/vid/aweme_id/item_id），只丢签名/有效期等其余参数
+   * （审查 :886：同一播放接口下仅 video_id 不同的是两个资源，不能误判同一）。
+   */
   static sameDouyinMediaUrl(a: string, b: string): boolean {
     if (a.length === 0 || b.length === 0) {
       return false;
     }
-    return a.split('?')[0].split('#')[0] === b.split('?')[0].split('#')[0];
+    return ShareParser.douyinMediaCompareKey(a) === ShareParser.douyinMediaCompareKey(b);
+  }
+
+  /** r751：抖音媒体比较键 = 去锚点的基地址 + 排序后的资源标识参数 */
+  private static douyinMediaCompareKey(url: string): string {
+    const noFrag: string = url.split('#')[0];
+    const q: number = noFrag.indexOf('?');
+    if (q < 0) {
+      return noFrag;
+    }
+    const base: string = noFrag.substring(0, q);
+    const pairs: string[] = noFrag.substring(q + 1).split('&');
+    const kept: string[] = [];
+    for (const pair of pairs) {
+      const eq: number = pair.indexOf('=');
+      const key: string = eq >= 0 ? pair.substring(0, eq) : pair;
+      if (key === 'video_id' || key === 'id' || key === 'vid' ||
+        key === 'aweme_id' || key === 'item_id') {
+        kept.push(pair);
+      }
+    }
+    kept.sort();
+    return kept.length > 0 ? `${base}?${kept.join('&')}` : base;
   }
 
   /**
-   * r622：畸形 play URL 净化——video_id 参数里嵌了完整 http(s) 地址时严禁原样
-   * 交付：内层是音频返回空（调用方归 audio/继续等），内层是真视频直链则解包
-   * 取内层；正常 video_id=<id> 原样返回。
+   * r622/r751：畸形 play URL 净化——video_id 参数里嵌了完整 http(s) 地址时
+   * 严禁原样交付：内层是音频返回空（调用方归 audio/继续等），内层是真视频
+   * 直链则解包取内层；内层自带查询串时剥掉外层播放参数
+   * （ratio/line/codec_type）防污染内层地址；正常 video_id=<id> 原样返回。
    */
   static sanitizeDouyinPlayUrl(url: string): string {
     const marker: string = 'video_id=';
@@ -898,9 +1268,22 @@ export class ShareParser {
       return ShareParser.isDouyinAudioUrl(url) ? '' : url;
     }
     let inner: string = url.substring(at + marker.length);
-    const amp: number = inner.indexOf('&');
-    if (amp >= 0) {
-      inner = inner.substring(0, amp);
+    if ((inner.startsWith('http://') || inner.startsWith('https://')) &&
+      inner.indexOf('?') >= 0) {
+      const parts: string[] = inner.split('&');
+      const kept: string[] = [parts[0]];
+      for (let i: number = 1; i < parts.length; i++) {
+        const key: string = parts[i].split('=')[0].toLowerCase();
+        if (key !== 'ratio' && key !== 'line' && key !== 'codec_type') {
+          kept.push(parts[i]);
+        }
+      }
+      inner = kept.join('&');
+    } else {
+      const amp: number = inner.indexOf('&');
+      if (amp >= 0) {
+        inner = inner.substring(0, amp);
+      }
     }
     try {
       inner = decodeURIComponent(inner);
@@ -939,25 +1322,21 @@ export class ShareParser {
   }
 
   /**
-   * 图文版结果：图片先按抖音 CDN 域名过滤（byteimg / snssdk / douyinpic / bytecdn），
-   * 去重保序后全量组装（r329 起不再按仓库丢弃，多仓库只落观察日志）；一张都没有返回 null。
-   * 页面里有 video 元素时不要调这个方法——
-   * 那是视频作品还没给出地址，封面图混进来会误报（调用方负责判断）。
+   * 图文版结果：图片只认 http(s) 且 hostname 命中抖音图片 CDN 白名单
+   * （byteimg.com / snssdk.com / douyinpic.com / douyincdn.com / bytecdn.cn，
+   * 审查 :955：整串子串匹配会放行路径含关键词的外域图），去重保序全量组装；
+   * 一张都没有返回 null。页面里有 video 元素时不要调这个方法（调用方负责判断）。
    */
   static douyinImageResultFromWeb(data: DouyinWebData): ShareParseResult | null {
-    const hosts: string[] = ['byteimg', 'snssdk', 'douyinpic', 'bytecdn'];
+    const hosts: string[] = ['byteimg.com', 'snssdk.com', 'douyinpic.com', 'douyincdn.com', 'bytecdn.cn'];
     const seen: Set<string> = new Set<string>();
     const urls: string[] = [];
-    for (const u of data.images) {
-      const low: string = u.toLowerCase();
-      let ok: boolean = false;
-      for (const h of hosts) {
-        if (low.indexOf(h) >= 0) {
-          ok = true;
-          break;
-        }
+    for (let i: number = 0; i < data.images.length; i++) {
+      const u: string = data.images[i].trim();
+      if (!/^https?:\/\//i.test(u)) {
+        continue;
       }
-      if (!ok || seen.has(u)) {
+      if (!hostMatchesAny(hostnameOf(u), hosts) || seen.has(u)) {
         continue;
       }
       seen.add(u);
@@ -966,9 +1345,7 @@ export class ShareParser {
     if (urls.length === 0) {
       return null;
     }
-    // r329：r324 的仓库分组丢弃已删除——它误丢过异仓库正片（slides 五图只剩四图，
-    // 20:24 与 20:57 两次实证）；表情混入改由 r328 的 scriptids 成员资格在页面侧分离。
-    // 这里全量保留，跨仓库时只落一行 buckets 观察日志，不改变结果。
+    // r329：全量保留，跨仓库时只落一行 buckets 观察日志，不改变结果
     ShareParser.logImageBuckets(urls);
     const result: ShareParseResult = ShareParser.douyinWebBaseResult(data);
     const base: string = ShareParser.fileBase(result.title, '抖音作品');
@@ -982,7 +1359,7 @@ export class ShareParser {
       c.fileName = `${base}_${idx}.${ShareParser.imageExt(u)}`;
       c.platform = result.platform;
       c.referer = result.referer;
-    c.headers = ShareParser.DOUYIN_DL_HEADERS;
+      c.headers = ShareParser.DOUYIN_DL_HEADERS;
       result.candidates.push(c);
     }
     return result;
@@ -1113,41 +1490,90 @@ export class ShareParser {
   // ---------------- 小红书 ----------------
 
   /**
-   * 小红书：分享页 HTML 里有 window.__INITIAL_STATE__，笔记在 note.noteDetailMap
-   * 第一个条目的 note 里。状态块里有裸的 undefined 值，JSON.parse 前先换成 null。
+   * 小红书 HTTP 路线：分享页 HTML 里有 window.__INITIAL_STATE__。
+   * r751（审查 :1139/:1173）：先从落点/输入/canonical 定目标笔记 ID，
+   * noteDetailMap 只认 ID 精确命中的条目（键或 note.id/noteId），多条又对不上
+   * 就报未找到目标笔记，绝不固定取首个下错笔记；无目标 ID 且只有一条时才取它，
+   * 无 map 时才递归兜底。视频遍历 h264/h265 全部变体找 masterUrl；
+   * 图文条目自带 stream 时一并出实况视频候选。
    */
   /** r585：public 供 ShareResolverRegistry 插件委托调用（行为不变） */
   static async parseXiaohongshu(shareUrl: string): Promise<ShareParseResult> {
-    let html: string;
+    let html: string = '';
+    let finalUrl: string = '';
     try {
-      html = await ShareParser.fetchText(shareUrl, DESKTOP_UA);
+      const resp: HttpTextResult = await ShareParser.requestText(
+        shareUrl, http.RequestMethod.GET, DESKTOP_UA, null, null, 5, false);
+      if (resp.code !== 200) {
+        throw new Error(`网络请求失败（HTTP ${resp.code}）`);
+      }
+      html = resp.body;
+      finalUrl = resp.finalUrl;
     } catch (e) {
-      throw new Error(`小红书解析失败：${(e as Error).message}`);
+      throw new Error(`小红书解析失败：${redactLogText((e as Error).message ?? '')}`);
+    }
+    const idPattern: RegExp = /\/(?:explore|discovery\/item|note)\/([a-fA-F0-9]+)(?:\/|$)/;
+    const finalMatch: RegExpExecArray | null =
+      idPattern.exec(finalUrl.split('#')[0].split('?')[0]);
+    const inputMatch: RegExpExecArray | null =
+      idPattern.exec(shareUrl.split('#')[0].split('?')[0]);
+    let targetId: string = finalMatch && finalMatch[1] ? finalMatch[1] :
+      (inputMatch && inputMatch[1] ? inputMatch[1] : '');
+    if (targetId.length === 0) {
+      const canonical: string = ShareParser.canonicalUrlOf(html);
+      const canonicalMatch: RegExpExecArray | null =
+        idPattern.exec(canonical.split('#')[0].split('?')[0]);
+      if (canonicalMatch && canonicalMatch[1]) {
+        targetId = canonicalMatch[1];
+      }
     }
     const data: Record<string, Object> | null = ShareParser.sliceJson(
       html, 'window.__INITIAL_STATE__', '小红书');
     if (!data) {
-      throw new Error('小红书解析失败：未找到笔记数据');
+      throw new Error(targetId.length > 0 ?
+        '小红书解析失败：未找到目标笔记' : '小红书解析失败：未找到笔记数据');
     }
     let note: Record<string, Object> | null = null;
     const noteStore: Record<string, Object> | null = recOf(data['note']);
-    if (noteStore) {
-      const map: Record<string, Object> | null = recOf(noteStore['noteDetailMap']);
-      if (map) {
-        const keys: string[] = Object.keys(map);
-        if (keys.length > 0) {
-          const entry: Record<string, Object> | null = recOf(map[keys[0]]);
+    const map: Record<string, Object> | null =
+      noteStore ? recOf(noteStore['noteDetailMap']) : null;
+    if (map) {
+      const keys: string[] = Object.keys(map);
+      if (targetId.length > 0) {
+        if (keys.indexOf(targetId) >= 0) {
+          const entry: Record<string, Object> | null = recOf(map[targetId]);
           if (entry) {
             note = recOf(entry['note']);
           }
         }
+        if (!note) {
+          for (const key of keys) {
+            const entry: Record<string, Object> | null = recOf(map[key]);
+            if (!entry) {
+              continue;
+            }
+            const candidate: Record<string, Object> | null = recOf(entry['note']);
+            if (candidate &&
+              (strOf(candidate['id']) === targetId || strOf(candidate['noteId']) === targetId)) {
+              note = candidate;
+              break;
+            }
+          }
+        }
+      } else if (keys.length === 1) {
+        const entry: Record<string, Object> | null = recOf(map[keys[0]]);
+        if (entry) {
+          note = recOf(entry['note']);
+        }
+      } else if (keys.length > 1) {
+        throw new Error('小红书解析失败：未找到目标笔记');
       }
-    }
-    if (!note) {
+    } else if (targetId.length === 0) {
       note = ShareParser.findXhsNote(data, 0);
     }
     if (!note) {
-      throw new Error('小红书解析失败：未找到笔记数据');
+      throw new Error((targetId.length > 0 || map !== null) ?
+        '小红书解析失败：未找到目标笔记' : '小红书解析失败：未找到笔记数据');
     }
     const result: ShareParseResult = new ShareParseResult();
     result.platform = '小红书';
@@ -1161,43 +1587,48 @@ export class ShareParser {
     }
     result.title = title.length > 0 ? title : '小红书笔记';
     const base: string = ShareParser.fileBase(result.title, '小红书笔记');
-
+    const noteType: string = strOf(note['type']);
     const videoRec: Record<string, Object> | null = recOf(note['video']);
-    if (videoRec) {
-      let vUrl: string = '';
-      const media: Record<string, Object> | null = recOf(videoRec['media']);
-      const stream: Record<string, Object> | null = media ? recOf(media['stream']) : null;
-      if (stream) {
-        const h264: Object[] | null = arrOf(stream['h264']);
-        if (h264 && h264.length > 0) {
-          const first: Record<string, Object> | null = recOf(h264[0]);
-          vUrl = first ? strOf(first['masterUrl']) : '';
+    const media: Record<string, Object> | null = videoRec ? recOf(videoRec['media']) : null;
+    const stream: Record<string, Object> | null = media ? recOf(media['stream']) : null;
+    let vUrl: string = '';
+    if (videoRec && stream) {
+      const codecs: string[] = ['h264', 'h265'];
+      for (const codec of codecs) {
+        if (vUrl.length > 0) {
+          break;
         }
-        if (vUrl.length === 0) {
-          const h265: Object[] | null = arrOf(stream['h265']);
-          if (h265 && h265.length > 0) {
-            const first: Record<string, Object> | null = recOf(h265[0]);
-            vUrl = first ? strOf(first['masterUrl']) : '';
-          }
+        const variants: Object[] | null = arrOf(stream[codec]);
+        if (!variants) {
+          continue;
+        }
+        for (let i: number = 0; i < variants.length && vUrl.length === 0; i++) {
+          const variant: Record<string, Object> | null = recOf(variants[i]);
+          vUrl = variant ? strOf(variant['masterUrl']) : '';
         }
       }
-      if (vUrl.length === 0) {
-        vUrl = strOf(videoRec['url']);
-      }
-      if (vUrl.length > 0) {
-        const c: ShareCandidate = new ShareCandidate();
-        c.kind = 'video';
-        c.url = vUrl;
-        c.label = '视频';
-        c.fileName = `${base}.mp4`;
-        c.platform = result.platform;
-        c.referer = result.referer;
-        result.candidates.push(c);
-      }
+    }
+    if (videoRec && vUrl.length === 0) {
+      vUrl = strOf(videoRec['url']);
+    }
+    if (vUrl.length > 0) {
+      const c: ShareCandidate = new ShareCandidate();
+      c.kind = 'video';
+      c.url = vUrl;
+      c.label = '视频';
+      c.fileName = `${base}.mp4`;
+      c.platform = result.platform;
+      c.referer = result.referer;
+      result.candidates.push(c);
+    }
+    if (vUrl.length === 0 &&
+      (noteType === 'video' || (noteType.length === 0 && stream !== null))) {
+      throw new Error('小红书解析失败：视频笔记未找到可下载的视频地址');
     }
     const imageList: Object[] | null = arrOf(note['imageList']);
     if (imageList) {
       let imgIdx: number = 0;
+      const seenLive: Set<string> = new Set<string>();
       for (const imgNode of imageList) {
         const imgRec: Record<string, Object> | null = recOf(imgNode);
         if (!imgRec) {
@@ -1210,18 +1641,61 @@ export class ShareParser {
         if (iUrl.length === 0) {
           iUrl = strOf(imgRec['url']);
         }
-        if (iUrl.length === 0) {
+        // 实况：条目自带 stream 时抠实况视频地址（h264/h265 全变体 masterUrl/url）
+        let liveUrl: string = '';
+        const imgStream: Record<string, Object> | null = recOf(imgRec['stream']);
+        if (imgStream) {
+          const codecs: string[] = ['h264', 'h265'];
+          for (const codec of codecs) {
+            if (liveUrl.length > 0) {
+              break;
+            }
+            const variants: Object[] | null = arrOf(imgStream[codec]);
+            if (!variants) {
+              continue;
+            }
+            for (let i: number = 0; i < variants.length && liveUrl.length === 0; i++) {
+              const variant: Record<string, Object> | null = recOf(variants[i]);
+              if (variant) {
+                liveUrl = strOf(variant['masterUrl']);
+                if (liveUrl.length === 0) {
+                  liveUrl = strOf(variant['url']);
+                }
+              }
+            }
+          }
+          if (liveUrl.length === 0) {
+            liveUrl = strOf(imgStream['masterUrl']);
+          }
+          if (liveUrl.length === 0) {
+            liveUrl = strOf(imgStream['url']);
+          }
+        }
+        if (iUrl.length === 0 && liveUrl.length === 0) {
           continue;
         }
         imgIdx++;
-        const c: ShareCandidate = new ShareCandidate();
-        c.kind = 'image';
-        c.url = iUrl;
-        c.label = `图片 ${imgIdx}`;
-        c.fileName = `${base}_${imgIdx}.${ShareParser.imageExt(iUrl)}`;
-        c.platform = result.platform;
-        c.referer = result.referer;
-        result.candidates.push(c);
+        if (iUrl.length > 0) {
+          const c: ShareCandidate = new ShareCandidate();
+          c.kind = 'image';
+          c.url = iUrl;
+          c.label = `图片 ${imgIdx}`;
+          c.fileName = `${base}_${imgIdx}.${ShareParser.imageExt(iUrl)}`;
+          c.platform = result.platform;
+          c.referer = result.referer;
+          result.candidates.push(c);
+        }
+        if (liveUrl.length > 0 && !seenLive.has(liveUrl)) {
+          seenLive.add(liveUrl);
+          const c: ShareCandidate = new ShareCandidate();
+          c.kind = 'video';
+          c.url = liveUrl;
+          c.label = `实况视频 ${imgIdx}`;
+          c.fileName = `${base}_${imgIdx}_live.mp4`;
+          c.platform = result.platform;
+          c.referer = result.referer;
+          result.candidates.push(c);
+        }
       }
     }
     if (result.candidates.length === 0) {
@@ -1231,7 +1705,7 @@ export class ShareParser {
     return result;
   }
 
-  /** 结构路径没命中时的兜底：找带 imageList、或带 video 且有标题的对象 */
+  /** 结构路径没命中时的兜底：递归找带真实媒体地址的笔记对象（深度上限 14） */
   private static findXhsNote(node: Object | undefined, depth: number): Record<string, Object> | null {
     if (node === undefined || node === null || depth > 14) {
       return null;
@@ -1250,8 +1724,7 @@ export class ShareParser {
     if (!rec) {
       return null;
     }
-    if (rec['imageList'] !== undefined ||
-      (rec['video'] !== undefined && (rec['title'] !== undefined || rec['desc'] !== undefined))) {
+    if (ShareParser.xhsNoteHasMedia(rec)) {
       return rec;
     }
     for (const k of Object.keys(rec)) {
@@ -1261,6 +1734,57 @@ export class ShareParser {
       }
     }
     return null;
+  }
+
+  /**
+   * r751：对象是否像一篇带可下载媒体的笔记——imageList 里有 http(s)/协议相对
+   * 图片地址，或 video 带标题/正文且有 http 视频地址（url 或 stream 变体
+   * masterUrl）。只带字段名、地址全空的壳对象不算，防递归兜底认错对象。
+   */
+  private static xhsNoteHasMedia(rec: Record<string, Object>): boolean {
+    const imageList: Object[] | null = arrOf(rec['imageList']);
+    if (imageList) {
+      for (const node of imageList) {
+        const img: Record<string, Object> | null = recOf(node);
+        if (!img) {
+          continue;
+        }
+        let u: string = strOf(img['urlDefault']);
+        if (u.length === 0) {
+          u = strOf(img['urlPre']);
+        }
+        if (u.length === 0) {
+          u = strOf(img['url']);
+        }
+        if (u.startsWith('http') || u.startsWith('//')) {
+          return true;
+        }
+      }
+    }
+    const video: Record<string, Object> | null = recOf(rec['video']);
+    if (video && (rec['title'] !== undefined || rec['desc'] !== undefined)) {
+      if (strOf(video['url']).startsWith('http')) {
+        return true;
+      }
+      const media: Record<string, Object> | null = recOf(video['media']);
+      const stream: Record<string, Object> | null = media ? recOf(media['stream']) : null;
+      if (stream) {
+        const codecs: string[] = ['h264', 'h265'];
+        for (const codec of codecs) {
+          const variants: Object[] | null = arrOf(stream[codec]);
+          if (!variants) {
+            continue;
+          }
+          for (const node of variants) {
+            const variant: Record<string, Object> | null = recOf(node);
+            if (variant && strOf(variant['masterUrl']).startsWith('http')) {
+              return true;
+            }
+          }
+        }
+      }
+    }
+    return false;
   }
 
   // ---------------- 小红书 Web 渲染提取（r498 两段式主路） ----------------
@@ -1277,7 +1801,7 @@ export class ShareParser {
       logInfo('ShareParse xhs hit=http-state');
       return r;
     } catch (e) {
-      logInfo(`ShareParse xhs http miss msg=${(e as Error).message}`);
+      logInfo(`ShareParse xhs http miss msg=${redactLogText((e as Error).message ?? '')}`);
       return null;
     }
   }
@@ -1296,9 +1820,16 @@ export class ShareParser {
     try {
       const r: HttpTextResult = await ShareParser.requestText(
         inputUrl, http.RequestMethod.GET, DESKTOP_UA, null, null, 5);
+      if (r.finalUrl === inputUrl && r.body.length > 0) {
+        // r751：没跟出落点时看页面 canonical / og:url，常是带笔记 id 的规范地址
+        const canonical: string = ShareParser.canonicalUrlOf(r.body);
+        if (canonical.length > 0) {
+          return canonical;
+        }
+      }
       return r.finalUrl.length > 0 ? r.finalUrl : inputUrl;
     } catch (e) {
-      logWarn(`ShareParse xhs resolve failed msg=${(e as Error).message} fallback=raw-url`);
+      logWarn(`ShareParse xhs resolve failed msg=${redactLogText((e as Error).message ?? '')} fallback=raw-url`);
       return inputUrl;
     }
   }
@@ -1391,8 +1922,8 @@ export class ShareParser {
   }
 
   /**
-   * r498：图文候选过滤——域名认小红书 / rednote 系图片 CDN（sns-webpic、
-   * sns-img、ci.xiaohongshu.com、rednotecdn、xhscdn），剔除头像 / 静态
+   * r498：图文候选过滤——域名认小红书 / rednote 系图片 CDN（xhscdn.com、
+   * rednotecdn.com、ci.xiaohongshu.com，hostname 边界匹配），剔除头像 / 静态
    * 资源 / 二维码；已加载的小图（宽或高不足 200）剔除，未加载的（natural
    * 尺寸为 0）靠地址保留；同一照片的不同尺寸变体按去掉查询串与 ! 格式
    * 后缀的基地址去重保序；至多 30 张。轮询日志的 kept 数与组装共用本口径。
@@ -1405,40 +1936,35 @@ export class ShareParser {
   }
 
   /**
-   * r500：带路径围栏与统计的过滤——r499 真机厦门实况笔记本体只有 3 张
-   * 照片却出了 11 张图，多出来的是评论区图（路径形如 …/comment/1040g2h…）
-   * 等杂图：它们同 CDN、尺寸也够大、又没被别的笔记链接包住，r498 的
-   * 内容过滤拦不住。围栏两层（与预选叠加）：
-   * 一、硬剔评论区：路径带 /comment/ 段的一律不要（任何模式下都剔）。
-   * 二、本体白名单：路径任一段是 notes / note 或以 notes_ / note_ 开头
-   * 才算笔记本体图（真机样本：本体是 notes_pre_post / notes_uhdr 段，
-   * 评论图是 comment 段，作者头像等杂图也没有 notes 段）。
-   * 白名单一张都没剩下时不把整页打死：退回「预选减评论图」交付（页面
-   * 图路径哪天换了格式不至于全灭），fenced=false 标明这次没围住。
-   * dropped 是围栏相对预选剔掉的张数，轮询日志据此核对。
-   * 注意：本函数只被 Web 轨调用；HTTP 首试（parseXiaohongshu）的结构化
-   * 数据本来就是笔记本体，不经这里、不套围栏。
+   * r500/r751：带路径围栏与统计的过滤（审查 :1434/:1456）：
+   * 预选只认 hostname 命中图片 CDN 白名单（xhscdn.com / rednotecdn.com /
+   * ci.xiaohongshu.com，按合法域名边界匹配，不看完整 URL 子串）、剔头像/
+   * 二维码/静态资源/小图、评论图先剔并计数、按基地址去重；扫描硬上限
+   * 2000 张防异常页面拖死。数量上限 30 只在最后施加：有本体图时取
+   * 首张到末张本体图的窗口（窗口内杂图保留、窗口外全剔）再截 30，
+   * 无本体图时退回预选截 30（fenced=false）。中间不设会让杂图占满配额的
+   * 截断——r751 的预选 300 上限已按残余要求去掉，2000 扫描上限即总界。
+   * dropped = 评论图数 + 窗口外剔除数。只被 Web 轨调用，HTTP 结构化数据不经这里。
    */
   static xhsFilterImages(data: XhsWebData): XhsFilterResult {
-    const hosts: string[] = ['sns-webpic', 'sns-img', 'ci.xiaohongshu.com', 'rednotecdn', 'xhscdn'];
+    const hosts: string[] = ['xhscdn.com', 'rednotecdn.com', 'ci.xiaohongshu.com'];
     const seen: Set<string> = new Set<string>();
     const pre: XhsWebImage[] = [];
+    let droppedComment: number = 0;
+    let scanned: number = 0;
     for (const img of data.images) {
+      scanned++;
+      if (scanned > 2000) {
+        break;
+      }
       const u: string = img.url;
       if (!u.startsWith('http')) {
         continue;
       }
-      const low: string = u.toLowerCase();
-      let ok: boolean = false;
-      for (const h of hosts) {
-        if (low.indexOf(h) >= 0) {
-          ok = true;
-          break;
-        }
-      }
-      if (!ok) {
+      if (!hostMatchesAny(hostnameOf(u), hosts)) {
         continue;
       }
+      const low: string = u.toLowerCase();
       if (low.indexOf('avatar') >= 0 || low.indexOf('qrcode') >= 0 ||
         low.indexOf('qr_code') >= 0 || low.indexOf('picasso-static') >= 0 ||
         low.indexOf('fe-platform') >= 0) {
@@ -1447,35 +1973,41 @@ export class ShareParser {
       if ((img.width > 0 || img.height > 0) && (img.width < 200 || img.height < 200)) {
         continue;
       }
+      if (ShareParser.xhsIsCommentImage(u)) {
+        droppedComment++;
+        continue;
+      }
       const key: string = ShareParser.xhsImageBaseKey(u);
       if (seen.has(key)) {
         continue;
       }
       seen.add(key);
       pre.push(img);
-      if (pre.length >= 30) {
-        break;
-      }
     }
     const result: XhsFilterResult = new XhsFilterResult();
-    const noComment: XhsWebImage[] = [];
     const body: XhsWebImage[] = [];
-    for (const img of pre) {
-      if (ShareParser.xhsIsCommentImage(img.url)) {
-        continue;
-      }
-      noComment.push(img);
-      if (ShareParser.xhsIsNoteBodyImage(img.url)) {
-        body.push(img);
+    let firstBody: number = -1;
+    let lastBody: number = -1;
+    for (let i: number = 0; i < pre.length; i++) {
+      if (ShareParser.xhsIsNoteBodyImage(pre[i].url)) {
+        body.push(pre[i]);
+        if (firstBody < 0) {
+          firstBody = i;
+        }
+        lastBody = i;
       }
     }
     if (body.length > 0) {
-      result.kept = body;
-      result.dropped = pre.length - body.length;
+      const window: XhsWebImage[] = [];
+      for (let i: number = firstBody; i <= lastBody; i++) {
+        window.push(pre[i]);
+      }
+      result.kept = window.slice(0, 30);
+      result.dropped = droppedComment + pre.length - window.length;
       result.fenced = true;
     } else {
-      result.kept = noComment;
-      result.dropped = pre.length - noComment.length;
+      result.kept = pre.slice(0, 30);
+      result.dropped = droppedComment;
       result.fenced = false;
     }
     return result;
@@ -1540,12 +2072,18 @@ export class ShareParser {
     result.candidates.push(c);
   }
 
-  /** 静图候选按页面顺序全量压进结果（图文 / 混合共用），返回压入张数 */
-  private static pushXhsImageCandidates(result: ShareParseResult, kept: XhsWebImage[]): number {
+  /**
+   * 静图候选按页面顺序全量压进结果（图文 / 混合共用），返回末张序号。
+   * r751：ordinals 给出时按原图在 DOM 中的序号编号（混合实况里静图与
+   * 视频序号对应），缺失/非正时顺延编号。
+   */
+  private static pushXhsImageCandidates(result: ShareParseResult, kept: XhsWebImage[],
+    ordinals?: number[]): number {
     const base: string = ShareParser.fileBase(result.title, '小红书笔记');
     let idx: number = 0;
-    for (const img of kept) {
-      idx++;
+    for (let i: number = 0; i < kept.length; i++) {
+      const img: XhsWebImage = kept[i];
+      idx = ordinals && i < ordinals.length && ordinals[i] > 0 ? ordinals[i] : idx + 1;
       const c: ShareCandidate = new ShareCandidate();
       c.kind = 'image';
       c.url = img.url;
@@ -1604,7 +2142,21 @@ export class ShareParser {
     for (let i: number = 0; i < videoUrls.length; i++) {
       ShareParser.pushXhsVideoCandidate(result, videoUrls[i], videoUrls.length, i);
     }
-    ShareParser.pushXhsImageCandidates(result, kept);
+    // r751：静图按其在 DOM 全量图中的原始序号编号，与实况视频序号对应
+    const ordinals: number[] = [];
+    const usedIdx: Set<number> = new Set<number>();
+    for (const img of kept) {
+      let ordinal: number = 0;
+      for (let j: number = 0; j < data.images.length; j++) {
+        if (!usedIdx.has(j) && data.images[j] === img) {
+          ordinal = j + 1;
+          usedIdx.add(j);
+          break;
+        }
+      }
+      ordinals.push(ordinal);
+    }
+    ShareParser.pushXhsImageCandidates(result, kept, ordinals);
     return result;
   }
 
@@ -1654,6 +2206,11 @@ export class ShareParser {
    * r503：年龄受限视频改为专用提示收尾（isYoutubeAgeGate 结构化判定后
    * 抛「该视频需要年龄认证，无法解析」），其余不可播放状态仍按接口给
    * 的原因报解析失败，逐字不变。账号 / 会话路线不复活（用户已定案）。
+   * r751（审查 :1686/:1762/:1780/:1792）：首页取 visitorData 失败不再
+   * 中止解析（继续无 visitorData 的 player 请求）；status=OK 无逐格式直链
+   * 但有有效 manifest 的响应保留作兜底；分离流兜底逐组试、优先带音频的组；
+   * 全失败时按网络/HTTP/损坏/无直链/被挡状态分类计数，报错与真实原因对应，
+   * 不再把一切失败都报成 SABR。
    */
   /** r585：public 供 ShareResolverRegistry 插件委托调用（行为不变） */
   static async parseYoutube(pageUrl: string): Promise<ShareParseResult> {
@@ -1665,26 +2222,20 @@ export class ShareParser {
     // 下线，且如今不带 visitorData 的请求会被以 FAILED_PRECONDITION 拒掉
     // （HTTP 400，本地与真机都实测中招——这正是 r312 起 YouTube 解析全灭的原因；
     // 配方照 yt-dlp 现行客户端定义：版本 21.26.364 + 首页抠 visitorData）。
-    // 取不到就照常发（不带），并落一行日志标记。
+    // r751：首页失败（网络/非 200）都只是拿不到 visitorData，继续发 player
+    // 请求，不再提前判死刑——player 接口本身通不通由下面的分类计数说话。
     let visitorData: string = '';
-    // r613：区分「网络不通」与「页面里没匹配到 visitorData」——只有前者才快速失败。
-    // 之前两者都被吞成 visitorData=missing，然后 8 个客户端各空等 15s（共 2 分钟）
-    // 再误报「需要登录」，用户白等还被误导去登录。
-    let homeNetFailed: boolean = false;
     try {
       const home: string = await ShareParser.fetchText('https://www.youtube.com/', DESKTOP_UA, undefined, true);
       const m: RegExpExecArray | null = /"visitorData":"([^"]+)"/.exec(home);
       if (m && m[1]) {
         visitorData = m[1];
+        logInfo('ShareParse youtube 首页请求成功 visitorData=ok');
+      } else {
+        logWarn('ShareParse youtube 首页请求成功但未匹配 visitorData，继续无 visitorData 的 player 请求');
       }
     } catch (e) {
-      visitorData = '';
-      homeNetFailed = true;
-      logWarn(`ShareParse youtube 首页不可达，判定为网络问题 msg=${(e as Error).message}`);
-    }
-    logInfo(`ShareParse youtube visitorData=${visitorData.length > 0 ? 'ok' : 'missing'} homeNetFailed=${homeNetFailed}`);
-    if (homeNetFailed) {
-      throw new Error('无法连接 YouTube 服务器（网络超时或被阻断），请检查网络/代理/VPN 后重试，与账号登录无关');
+      logWarn(`ShareParse youtube 首页请求失败，继续无 visitorData 的 player 请求 msg=${redactLogText((e as Error).message ?? '')}`);
     }
 
     // r608：读 WebView 里的 YouTube 登录 Cookie（用户已在浏览页登录满龄账号），
@@ -1727,23 +2278,50 @@ export class ShareParser {
     let sawAgeGate: boolean = false;
     let sawBotGate: boolean = false;
     // 两阶段：阶段 1 只要 progressive 有声直链；阶段 2 退回任意直链（分离流）。
-    // 收集所有 status=OK 且有直链的结果，阶段 1 无 progressive 时逐个退回。
+    // 收集所有 status=OK 且有直链的结果，阶段 1 无 progressive 时逐组退回。
     const fallbackDatas: Record<string, Object>[] = [];
     const fallbackProfiles: string[] = [];
+    // r751：manifest-only 响应保留首个作最后兜底（:1762）
+    let manifestData: Record<string, Object> | null = null;
+    let manifestProfile: string = '';
+    // r751：失败分类计数（:1792），报错时与真实原因对应
+    let networkCount: number = 0;
+    let httpCount: number = 0;
+    let brokenCount: number = 0;
+    let okNoUrlCount: number = 0;
+    let firstHttp: number = 0;
+    let firstStatus: string = '';
     for (const profile of profiles) {
       const outcome: YoutubePlayerOutcome = await ShareParser.youtubePlayerRequest(
         profile, videoId, visitorData, sessionCookie, authHeader);
-      if (outcome.httpCode !== 200 || !outcome.data) {
-        logWarn(`ShareParse youtube[${profile}] 请求失败 http=${outcome.httpCode} msg=${outcome.errorMsg}`);
+      if (outcome.httpCode === 0) {
+        networkCount++;
+        logWarn(`ShareParse youtube[${profile}] player 网络异常 msg=${redactLogText(outcome.errorMsg)}`);
         continue;
       }
-      const data: Record<string, Object> = outcome.data as Record<string, Object>;
+      if (outcome.httpCode !== 200) {
+        httpCount++;
+        if (firstHttp === 0) {
+          firstHttp = outcome.httpCode;
+        }
+        logWarn(`ShareParse youtube[${profile}] player HTTP 请求失败 http=${outcome.httpCode}`);
+        continue;
+      }
+      if (!outcome.data || outcome.status.trim().length === 0) {
+        brokenCount++;
+        logWarn(`ShareParse youtube[${profile}] player 响应损坏 http=200 data=${outcome.data !== null} status=${outcome.status}`);
+        continue;
+      }
+      const data: Record<string, Object> = outcome.data;
       const ps: Record<string, Object> | null = recOf(data['playabilityStatus']);
-      const status: string = ps ? strOf(ps['status']) : '';
+      const status: string = outcome.status;
       const reason: string = ps ? strOf(ps['reason']) : '';
       // r596：不可播放不再立即抛错退出——记录信号后继续试下一个客户端，
       // 否则 TV 的 bot 验证会中断 IOS/WEB 的回退机会。
       if (status !== 'OK') {
+        if (firstStatus.length === 0) {
+          firstStatus = status;
+        }
         // 只打 status + reason，避免把整个 errorScreen 刷屏
         logWarn(`ShareParse youtube[${profile}] playability status=${status} reason=${reason}`);
         if (firstReason.length === 0 && reason.length > 0) {
@@ -1758,12 +2336,34 @@ export class ShareParser {
         }
         continue;
       }
-      // status=OK 但全无直链 → SABR-only，换下一个客户端
+      // status=OK 但全无逐格式直链：有有效 manifest 就保留兜底（:1762），
+      // 缺 streamingData 算响应损坏，其余才算真无直链（疑似 SABR）
       if (!outcome.hasUrl) {
-        ShareParser.logYoutubeNoUrlDiagnostic(recOf(data['streamingData']));
-        logWarn(`ShareParse youtube[${profile}] status=OK 但无直链（疑似 SABR），换下一个客户端`);
+        const sd: Record<string, Object> | null = recOf(data['streamingData']);
+        if (!sd) {
+          brokenCount++;
+          logWarn(`ShareParse youtube[${profile}] status=OK 但缺少 streamingData，换下一个客户端`);
+          continue;
+        }
+        const manifest: YoutubeManifestPick = ShareParser.pickYoutubeManifest(sd);
+        if (manifest.url.length > 0) {
+          if (!manifestData) {
+            manifestData = data;
+            manifestProfile = profile;
+          }
+          logInfo(`ShareParse youtube[${profile}] 无逐格式直链但存在有效 ${manifest.isDash ? 'DASH' : 'HLS'} manifest，保留兜底并继续尝试`);
+          continue;
+        }
+        okNoUrlCount++;
+        ShareParser.logYoutubeNoUrlDiagnostic(sd);
+        logWarn(`ShareParse youtube[${profile}] status=OK 但无直链及有效 manifest，换下一个客户端`);
         continue;
       }
+      const sd: Record<string, Object> | null = recOf(data['streamingData']);
+      const fmtArr: Object[] | null = sd ? arrOf(sd['formats']) : null;
+      const adpArr: Object[] | null = sd ? arrOf(sd['adaptiveFormats']) : null;
+      logInfo(`[YT]客户端 profile=${profile} formats=${fmtArr ? fmtArr.length : 0} ` +
+        `adaptive=${adpArr ? adpArr.length : 0} hasProgressive=${outcome.hasProgressive}`);
       // r601：有 progressive 有声直链 → 立刻采用（声画同文件，无需合并）
       if (outcome.hasProgressive) {
         logInfo(`ShareParse youtube[${profile}] 拿到有声 progressive 直链，采用该客户端`);
@@ -1774,12 +2374,55 @@ export class ShareParser {
       fallbackDatas.push(data);
       fallbackProfiles.push(profile);
     }
-    // 阶段 2：所有客户端都无 progressive，退回第一个有直链的（现状行为，VISIONOS 优先）
+    // 阶段 2：所有客户端都无 progressive，逐组试分离流（:1780）——
+    // 带音频的组优先，组装失败/候选为空继续下一组，全无声才退回首个无声组
     if (fallbackDatas.length > 0) {
       logWarn(`ShareParse youtube 无客户端返回有声 progressive，退回分离流合并: ${fallbackProfiles.join(',')}`);
-      return ShareParser.youtubeResultFromData(fallbackDatas[0]);
+      let silentResult: ShareParseResult | null = null;
+      let silentProfile: string = '';
+      for (let i: number = 0; i < fallbackDatas.length; i++) {
+        try {
+          const result: ShareParseResult = ShareParser.youtubeResultFromData(fallbackDatas[i]);
+          if (result.candidates.length > 0) {
+            let hasAudio: boolean = false;
+            for (const cand of result.candidates) {
+              if (cand.audioUrl.length > 0) {
+                hasAudio = true;
+                break;
+              }
+            }
+            if (hasAudio) {
+              logWarn(`ShareParse youtube[${fallbackProfiles[i]}] 分离流兜底成功（带音频），候选 ${result.candidates.length} 条`);
+              return result;
+            }
+            if (!silentResult) {
+              silentResult = result;
+              silentProfile = fallbackProfiles[i];
+            }
+            logWarn(`ShareParse youtube[${fallbackProfiles[i]}] 分离流无音频，暂存继续找有声组`);
+          } else {
+            logWarn(`ShareParse youtube[${fallbackProfiles[i]}] 分离流候选为空，继续尝试`);
+          }
+        } catch (e) {
+          logWarn(`ShareParse youtube[${fallbackProfiles[i]}] 分离流组装失败: ${redactLogText((e as Error).message ?? '')}`);
+        }
+      }
+      if (silentResult) {
+        logWarn(`ShareParse youtube[${silentProfile}] 无有声组，退回首个无声分离流`);
+        return silentResult;
+      }
+      logWarn(`ShareParse youtube 分离流兜底全部失败，共 ${fallbackDatas.length} 组，继续检查 manifest`);
     }
-    // r596：四个客户端都试完才统一决策报错类型
+    // r751：manifest-only 兜底（:1762）
+    if (manifestData) {
+      logWarn(`ShareParse youtube 无 progressive 及分离流直链，退回 manifest: ${manifestProfile}`);
+      return ShareParser.youtubeResultFromData(manifestData);
+    }
+    // r751：全部失败分类报错（:1792）——年龄门/bot/接口原因优先，
+    // 其次真无直链才报 SABR，被挡状态报状态，网络/HTTP/损坏按计数报
+    logWarn(`ShareParse youtube 全部客户端失败 total=${profiles.length} network=${networkCount} ` +
+      `http=${httpCount} firstHttp=${firstHttp} broken=${brokenCount} ` +
+      `okNoUrl=${okNoUrlCount} blockedStatus=${firstStatus}`);
     if (sawAgeGate) {
       throw new Error('该视频需要年龄认证，无法解析');
     }
@@ -1789,7 +2432,35 @@ export class ShareParser {
     if (firstReason.length > 0) {
       throw new Error(`YouTube 解析失败：${firstReason}`);
     }
-    throw new Error('YouTube 未返回可直接下载的地址（该视频已启用 SABR 流，客户端暂不支持）');
+    if (okNoUrlCount > 0) {
+      throw new Error('YouTube 未返回可直接下载的地址（可能使用了 SABR 流或其他暂不支持的传输方式）');
+    }
+    if (firstStatus.length > 0) {
+      throw new Error(`YouTube 解析失败：视频暂不可播放（状态：${firstStatus}）`);
+    }
+    if (networkCount === profiles.length) {
+      throw new Error('无法连接 YouTube 播放服务器（网络超时或连接失败），请检查网络/代理/VPN 后重试');
+    }
+    if (httpCount === profiles.length) {
+      throw new Error(`YouTube 播放接口请求失败（HTTP ${firstHttp}），请稍后重试`);
+    }
+    if (brokenCount === profiles.length) {
+      throw new Error('YouTube 播放接口返回的数据损坏或格式异常，请稍后重试');
+    }
+    const parts: string[] = [];
+    if (networkCount > 0) {
+      parts.push(`网络异常 ${networkCount} 次`);
+    }
+    if (httpCount > 0) {
+      parts.push(`HTTP 失败 ${httpCount} 次（首个状态码 ${firstHttp}）`);
+    }
+    if (brokenCount > 0) {
+      parts.push(`响应数据异常 ${brokenCount} 次`);
+    }
+    if (parts.length > 0) {
+      throw new Error(`YouTube 播放接口请求失败：${parts.join('，')}，请稍后重试`);
+    }
+    throw new Error('YouTube 解析失败：未获取到有效的播放响应，请稍后重试');
   }
 
   /** r609：只列 Cookie 键名用于诊断（绝不打值），确认 SAPISID 是否被取到 */
@@ -2220,25 +2891,37 @@ export class ShareParser {
   }
 
   /**
-   * r594：逐格式 URL 全空时，尝试 streamingData 自带的 HLS/DASH manifest 兜底。
-   * YouTube 对部分客户端只给 hlsManifestUrl / dashManifestUrl 而不给逐格式 url，
+   * r594/r751：逐格式 URL 全空时，尝试 streamingData 自带的 HLS/DASH manifest 兜底
+   * （审查 :2333）：类型由来源字段决定（hlsManifestUrl=HLS、dashManifestUrl=DASH），
+   * 不看 URL 里有没有 .mpd 子串；地址先 trim 并严格校验 http(s) 主机形态，
+   * HLS 优先。YouTube 对部分客户端只给 manifest 而不给逐格式 url，
    * 这条分支原本必然失败，兜底成功是纯增益，不影响正常逐格式解析。
    */
-  private static pickYoutubeManifest(sd: Record<string, Object> | null): string {
+  private static pickYoutubeManifest(sd: Record<string, Object> | null): YoutubeManifestPick {
+    const empty: YoutubeManifestPick = { url: '', isDash: false };
     if (!sd) {
-      return '';
+      return empty;
     }
-    const hls: string = strOf(sd['hlsManifestUrl']);
-    if (hls.length > 0) {
-      return hls;
+    const valid: RegExp = /^https?:\/\/[a-z0-9-]+(?:\.[a-z0-9-]+)*(?::[0-9]+)?(?:[/?#][^\s]*)?$/i;
+    const hls: string = strOf(sd['hlsManifestUrl']).trim();
+    if (valid.test(hls)) {
+      const pick: YoutubeManifestPick = { url: hls, isDash: false };
+      return pick;
     }
-    return strOf(sd['dashManifestUrl']);
+    const dash: string = strOf(sd['dashManifestUrl']).trim();
+    if (valid.test(dash)) {
+      const pick: YoutubeManifestPick = { url: dash, isDash: true };
+      return pick;
+    }
+    return empty;
   }
 
   /**
    * r605：YouTube 播放页 WebView 登录态抠流——页面脚本读 window.ytInitialPlayerResponse
    * （用户已在浏览器登录且账号满龄时它含完整 streamingData），把 JSON 交给既有组装逻辑。
    * 供解析弹窗的 YouTube Web 轨调用，复用 progressive / 分离流 / 合并全套，口径与 HTTP 轨一致。
+   * r751（审查 :2256）：LOGIN_REQUIRED 不再一律报年龄验证——先用结构化状态判定
+   * 区分年龄门 / 机器人门 / 普通登录墙，文案与真实原因对应。
    */
   static youtubeWebResultFromJson(jsonText: string): ShareParseResult {
     if (jsonText.length === 0) {
@@ -2253,17 +2936,70 @@ export class ShareParser {
     const ps: Record<string, Object> | null = recOf(data['playabilityStatus']);
     const status: string = ps ? strOf(ps['status']) : '';
     if (status.length > 0 && status !== 'OK') {
-      throw new Error(status === 'LOGIN_REQUIRED'
-        ? '该视频需要登录 YouTube 且账号已通过年龄验证，请先在浏览器登录后再解析'
-        : `YouTube 网页端不可播放（${status}）`);
+      if (status === 'LOGIN_REQUIRED' && ps) {
+        if (ShareParser.isYoutubeAgeGate(ps)) {
+          throw new Error('该视频需要登录 YouTube 且账号已通过年龄验证，请先在浏览器登录后再解析');
+        }
+        if (ShareParser.isYoutubeBotGate(ps)) {
+          throw new Error('YouTube 要求确认您不是机器人，请先在浏览器完成验证后再解析');
+        }
+        throw new Error('该视频需要登录 YouTube，请先在浏览器登录后再解析');
+      }
+      throw new Error(`YouTube 网页端不可播放（${status}）`);
     }
     return ShareParser.youtubeResultFromData(data);
   }
 
-  /** r605：页面 <video>/performance 抓到的 decipher 后明文直链兜底组装（pr 无直链时用） */
+  /**
+   * r605/r751：页面 <video>/performance 抓到的 decipher 后明文直链兜底组装
+   * （pr 无直链时用）。审查 :2274：不再把任何 videoplayback 伪装成 itag 18
+   * 有声 MP4——按 URL 真实元数据（itag / mime / range）区分：
+   * 合并流 itag（18/22/37/38/43-46）才进 formats；纯视频 itag 进
+   * adaptiveFormats（无音频时标题标无声）；纯音频 itag 或 mime 为 audio/、
+   * 未知 itag 一律拒绝组装；带 range 分段参数的不是完整文件，拒绝。
+   * 容器按 mime 或 itag 推断（webm 系 itag 给 video/webm），不写死 mp4。
+   */
   static youtubeWebDirectResult(url: string, titleText: string): ShareParseResult {
     if (url.indexOf('videoplayback') < 0 || url.indexOf('http') !== 0) {
       throw new Error('YouTube 网页端未给出可下载地址');
+    }
+    let itag: number = 0;
+    let mime: string = '';
+    let hasRange: boolean = false;
+    const qIdx: number = url.indexOf('?');
+    if (qIdx >= 0) {
+      const pairs: string[] = url.substring(qIdx + 1).split('#')[0].split('&');
+      for (const pair of pairs) {
+        const eq: number = pair.indexOf('=');
+        if (eq <= 0) {
+          continue;
+        }
+        const key: string = pair.substring(0, eq);
+        const value: string = pair.substring(eq + 1);
+        if (key === 'itag') {
+          const parsed: number = parseInt(value, 10);
+          itag = parsed ? parsed : 0;
+        } else if (key === 'mime') {
+          mime = value.split('%2F').join('/').split('%2f').join('/').toLowerCase();
+        } else if (key === 'range' || key === 'sq') {
+          // sq 为分段序号（残余补完：与 range 同属分段请求，非完整文件）
+          hasRange = true;
+        }
+      }
+    }
+    if (hasRange) {
+      throw new Error('YouTube 网页端直链为分段请求，不作完整文件');
+    }
+    const mergedItags: number[] = [18, 22, 37, 38, 43, 44, 45, 46];
+    const audioItags: number[] = [139, 140, 141, 171, 172, 249, 250, 251, 256, 258, 325, 328];
+    const videoOnlyItags: number[] = [133, 134, 135, 136, 137, 138, 160, 242, 243, 244, 245,
+      246, 247, 248, 271, 272, 278, 298, 299, 302, 303, 308, 313, 315, 394, 395, 396, 397,
+      398, 399];
+    const isMerged: boolean = mergedItags.includes(itag);
+    const isAudio: boolean = audioItags.includes(itag) || mime.indexOf('audio/') === 0;
+    const isVideoOnly: boolean = videoOnlyItags.includes(itag);
+    if (isAudio || (!isMerged && !isVideoOnly)) {
+      throw new Error(`YouTube 网页端直链非合并流（itag=${itag}），不作有声视频`);
     }
     // ArkTS 禁裸对象字面量：逐层用显式 Record 变量赋值（不用内联字面量）
     const safeTitle: string = titleText.length > 0 ? titleText : 'YouTube 视频';
@@ -2271,11 +3007,16 @@ export class ShareParser {
     detailsRec['title'] = safeTitle;
     const fmtRec: Record<string, Object> = {};
     fmtRec['url'] = url;
-    fmtRec['itag'] = 18;
-    fmtRec['mimeType'] = 'video/mp4';
+    fmtRec['itag'] = itag;
+    const webmVideoItags: number[] = [43, 44, 45, 46, 242, 243, 244, 245, 246, 247, 248, 271,
+      272, 278, 302, 303, 308, 313, 315];
+    const webmAudioItags: number[] = [171, 172, 249, 250, 251];
+    fmtRec['mimeType'] = mime.length > 0 ? mime :
+      (webmVideoItags.includes(itag) ? 'video/webm' :
+        (webmAudioItags.includes(itag) ? 'audio/webm' : 'video/mp4'));
     const formatsArr: Object[] = [fmtRec];
     const sdRec: Record<string, Object> = {};
-    sdRec['formats'] = formatsArr;
+    sdRec[isMerged ? 'formats' : 'adaptiveFormats'] = formatsArr;
     const data: Record<string, Object> = {};
     data['videoDetails'] = detailsRec;
     data['streamingData'] = sdRec;
@@ -2308,34 +3049,55 @@ export class ShareParser {
     }
     const sd: Record<string, Object> | null = recOf(data['streamingData']);
     let chosenUrl: string = '';
-    let videoOnly: boolean = false;
+    let chosenExt: string = 'mp4';
+    let videoItag: number = 0;
+    let videoMime: string = '';
     let audioUrl: string = '';
+    let audioItag: number = 0;
+    let audioMime: string = '';
+    let videoOnly: boolean = false;
     if (sd) {
-      chosenUrl = ShareParser.pickProgressive(arrOf(sd['formats']));
+      const progressive: YoutubeProgressivePick =
+        ShareParser.pickProgressive(arrOf(sd['formats']));
+      chosenUrl = progressive.url;
+      chosenExt = progressive.ext;
+      videoItag = progressive.itag;
+      videoMime = progressive.mime;
       if (chosenUrl.length === 0) {
-        chosenUrl = ShareParser.pickAdaptiveVideo(arrOf(sd['adaptiveFormats']));
+        const adaptive: YoutubeTrackPick =
+          ShareParser.pickAdaptiveVideo(arrOf(sd['adaptiveFormats']));
+        chosenUrl = adaptive.url;
+        videoItag = adaptive.itag;
+        videoMime = adaptive.mime;
+        chosenExt = adaptive.mime.toLowerCase().indexOf('webm') >= 0 ? 'webm' : 'mp4';
         videoOnly = chosenUrl.length > 0;
         // r598：分离流同时挑一条音频（audio/mp4，itag 140 优先），下完视频后引擎拉它合并
         if (videoOnly) {
-          audioUrl = ShareParser.pickAdaptiveAudio(arrOf(sd['adaptiveFormats']));
+          const audio: YoutubeTrackPick =
+            ShareParser.pickAdaptiveAudio(arrOf(sd['adaptiveFormats']));
+          audioUrl = audio.url;
+          audioItag = audio.itag;
+          audioMime = audio.mime;
         }
       }
+      logInfo(`[YT]选轨 mode=${videoOnly ? 'adaptive' : 'progressive'} videoItag=${videoItag} ` +
+        `videoMime=${videoMime} audioItag=${audioItag} audioMime=${audioMime} ` +
+        `hasAudioUrl=${audioUrl.length > 0}`);
     }
     if (chosenUrl.length === 0) {
-      // r594：先尝试 streamingData 自带的 HLS/DASH manifest 兜底
-      const manifestUrl: string = ShareParser.pickYoutubeManifest(sd);
-      if (manifestUrl.length > 0) {
-        logWarn(`ShareParse youtube 逐格式无直链，改用 manifest 兜底: ${manifestUrl.substring(0, 120)}`);
+      // r594/r751：streamingData 自带 HLS/DASH manifest 兜底，类型看来源字段（:2333）
+      const manifest: YoutubeManifestPick = ShareParser.pickYoutubeManifest(sd);
+      if (manifest.url.length > 0) {
+        logWarn(`ShareParse youtube 逐格式无直链，改用 manifest 兜底: ${redactUrlForLog(manifest.url)}`);
         const mResult: ShareParseResult = new ShareParseResult();
         mResult.platform = 'YouTube';
         mResult.referer = 'https://www.youtube.com/';
         mResult.title = title;
-        const mIsDash: boolean = manifestUrl.indexOf('.mpd') >= 0;
         const mCand: ShareCandidate = new ShareCandidate();
         mCand.kind = 'video';
-        mCand.url = manifestUrl;
-        mCand.label = mIsDash ? 'DASH 流' : 'HLS 流';
-        mCand.fileName = `${ShareParser.fileBase(title, 'YouTube视频')}.${mIsDash ? 'mpd' : 'm3u8'}`;
+        mCand.url = manifest.url;
+        mCand.label = manifest.isDash ? 'DASH 流' : 'HLS 流';
+        mCand.fileName = `${ShareParser.fileBase(title, 'YouTube视频')}.${manifest.isDash ? 'mpd' : 'm3u8'}`;
         mCand.platform = mResult.platform;
         mCand.referer = mResult.referer;
         mResult.candidates.push(mCand);
@@ -2362,7 +3124,7 @@ export class ShareParser {
     // r598：音频流地址随候选下传，派发时写进任务的 audioUrl
     c.audioUrl = audioUrl;
     c.label = '视频';
-    c.fileName = `${ShareParser.fileBase(title, 'YouTube视频')}.mp4`;
+    c.fileName = `${ShareParser.fileBase(title, 'YouTube视频')}.${chosenExt}`;
     c.platform = result.platform;
     c.referer = result.referer;
     result.candidates.push(c);
@@ -2418,30 +3180,43 @@ export class ShareParser {
     return out;
   }
 
-  /** 合并流（带声音）里挑：itag 22 优先，其次 18，再其次画质最高且带直链的 */
-  private static pickProgressive(formats: Object[] | null): string {
+  /**
+   * 合并流（formats）里挑：只认 isConfirmedProgressive 确认带音频的
+   * （审查 :2274——纯视频格式混进 formats 不再冒充有声合并流），
+   * 优先 itag 22（720p mp4）> 18（360p mp4）> 最高 height/bitrate。
+   * 扩展名按真实 mime/itag 定（webm 系给 .webm），不写死 mp4。
+   */
+  private static pickProgressive(formats: Object[] | null): YoutubeProgressivePick {
+    const pick: YoutubeProgressivePick = { url: '', ext: 'mp4', itag: 0, mime: '' };
     if (!formats) {
-      return '';
+      return pick;
     }
     let url22: string = '';
+    let mime22: string = '';
     let url18: string = '';
+    let mime18: string = '';
     let bestUrl: string = '';
+    let bestItag: number = 0;
+    let bestMime: string = '';
     let bestHeight: number = -1;
     let bestBitrate: number = -1;
-    for (const node of formats) {
-      const f: Record<string, Object> | null = recOf(node);
+    for (let i: number = 0; i < formats.length; i++) {
+      const f: Record<string, Object> | null = recOf(formats[i]);
       if (!f) {
         continue;
       }
       const u: string = strOf(f['url']);
-      if (u.length === 0) {
-        continue; // 没直链的是加密签名格式，解不了，跳过
+      if (u.length === 0 || !isConfirmedProgressive(f)) {
+        continue; // 没直链的是加密签名格式；未确认带音频的不算合并流
       }
       const itag: number = numOf(f['itag']);
+      const mime: string = strOf(f['mimeType']).toLowerCase();
       if (itag === 22) {
         url22 = u;
+        mime22 = mime;
       } else if (itag === 18) {
         url18 = u;
+        mime18 = mime;
       }
       const h: number = numOf(f['height']);
       const b: number = numOf(f['bitrate']);
@@ -2449,24 +3224,48 @@ export class ShareParser {
         bestHeight = h;
         bestBitrate = b;
         bestUrl = u;
+        bestItag = itag;
+        bestMime = mime;
       }
     }
     if (url22.length > 0) {
-      return url22;
+      pick.url = url22;
+      pick.itag = 22;
+      pick.mime = mime22.length > 0 ? mime22 : 'video/mp4';
+      pick.ext = pick.mime.indexOf('webm') >= 0 ? 'webm' : 'mp4';
+      return pick;
     }
     if (url18.length > 0) {
-      return url18;
+      pick.url = url18;
+      pick.itag = 18;
+      pick.mime = mime18.length > 0 ? mime18 : 'video/mp4';
+      pick.ext = pick.mime.indexOf('webm') >= 0 ? 'webm' : 'mp4';
+      return pick;
     }
-    return bestUrl;
+    pick.url = bestUrl;
+    pick.itag = bestItag;
+    pick.mime = bestMime;
+    if ((bestItag >= 43 && bestItag <= 46) || bestMime.indexOf('webm') >= 0) {
+      pick.ext = 'webm';
+    }
+    return pick;
   }
 
-  /** 分离流里挑视频：只要 video/mp4 且带直链的，取码率最高（下回来是无声的） */
-  private static pickAdaptiveVideo(formats: Object[] | null): string {
+  /**
+   * 分离流里挑视频：video/mp4 优先、其次 video/webm（r751），各取码率最高
+   * （下回来是无声的，靠音频轨合并）。mime 须以 video/mp4|video/webm 开头。
+   */
+  private static pickAdaptiveVideo(formats: Object[] | null): YoutubeTrackPick {
+    const pick: YoutubeTrackPick = { url: '', itag: 0, mime: '' };
     if (!formats) {
-      return '';
+      return pick;
     }
-    let bestUrl: string = '';
-    let bestBitrate: number = -1;
+    let mp4Url: string = '';
+    let mp4Bitrate: number = -1;
+    let webmUrl: string = '';
+    let webmBitrate: number = -1;
+    let webmItag: number = 0;
+    let webmMime: string = '';
     for (const node of formats) {
       const f: Record<string, Object> | null = recOf(node);
       if (!f) {
@@ -2476,27 +3275,68 @@ export class ShareParser {
       if (u.length === 0) {
         continue;
       }
-      if (strOf(f['mimeType']).indexOf('video/mp4') < 0) {
-        continue;
-      }
+      const mime: string = strOf(f['mimeType']).toLowerCase();
       const b: number = numOf(f['bitrate']);
-      if (b > bestBitrate) {
-        bestBitrate = b;
-        bestUrl = u;
+      if (mime.indexOf('video/mp4') === 0) {
+        if (b > mp4Bitrate) {
+          mp4Bitrate = b;
+          mp4Url = u;
+          pick.itag = numOf(f['itag']);
+          pick.mime = strOf(f['mimeType']);
+        }
+      } else if (mime.indexOf('video/webm') === 0) {
+        if (b > webmBitrate) {
+          webmBitrate = b;
+          webmUrl = u;
+          webmItag = numOf(f['itag']);
+          webmMime = strOf(f['mimeType']);
+        }
       }
     }
-    return bestUrl;
+    if (mp4Url.length > 0) {
+      pick.url = mp4Url;
+      return pick;
+    }
+    pick.url = webmUrl;
+    pick.itag = webmItag;
+    pick.mime = webmMime;
+    return pick;
   }
 
   /**
-   * r598：分离流里挑音频（audio/mp4，带直链）。优先 itag 140（m4a 128k，兼容性最好），
-   * 否则取 audio/ 里码率最高的一条。视频流下完后引擎拉这条音频做流复制合并，产出有声 mp4。
+   * r598/r751：分离流里挑音频（只认 audio/mp4 带直链，合并产物是 mp4）。
+   * 多音轨时只认默认音轨：audioTrack.audioIsDefault=true 的 id 集合优先，
+   * 有默认集时非默认轨全跳过；有音轨信息但无默认集时跳过明确标非默认的。
+   * 合格轨里优先 itag 140（m4a 128k，兼容性最好），否则码率最高。
    */
-  private static pickAdaptiveAudio(formats: Object[] | null): string {
+  private static pickAdaptiveAudio(formats: Object[] | null): YoutubeTrackPick {
+    const pick: YoutubeTrackPick = { url: '', itag: 0, mime: '' };
     if (!formats) {
-      return '';
+      return pick;
+    }
+    const defaultIds: Set<string> = new Set<string>();
+    let hasTrackInfo: boolean = false;
+    for (const node of formats) {
+      const f: Record<string, Object> | null = recOf(node);
+      if (!f) {
+        continue;
+      }
+      const track: Record<string, Object> | null = recOf(f['audioTrack']);
+      if (!track) {
+        continue;
+      }
+      hasTrackInfo = true;
+      const isDefault: Object | undefined = track['audioIsDefault'];
+      if (typeof isDefault === 'boolean' && isDefault) {
+        const id: string = strOf(track['id']);
+        if (id.length > 0) {
+          defaultIds.add(id);
+        }
+      }
     }
     let fallbackUrl: string = '';
+    let fallbackItag: number = 0;
+    let fallbackMime: string = '';
     let fallbackBitrate: number = -1;
     for (const node of formats) {
       const f: Record<string, Object> | null = recOf(node);
@@ -2507,55 +3347,98 @@ export class ShareParser {
       if (u.length === 0) {
         continue;
       }
-      const mime: string = strOf(f['mimeType']);
-      if (mime.indexOf('audio/') < 0) {
+      const mime: string = strOf(f['mimeType']).toLowerCase();
+      if (mime.indexOf('audio/mp4') !== 0) {
+        continue;
+      }
+      const track: Record<string, Object> | null = recOf(f['audioTrack']);
+      const flag: Object | undefined = track ? track['audioIsDefault'] : undefined;
+      const isDefault: boolean = typeof flag === 'boolean' ? flag : false;
+      const isNonDefault: boolean = typeof flag === 'boolean' ? !flag : false;
+      const trackId: string = track ? strOf(track['id']) : '';
+      const matchesDefault: boolean =
+        isDefault || (trackId.length > 0 && defaultIds.has(trackId));
+      if (defaultIds.size > 0 && !matchesDefault) {
+        continue;
+      }
+      if (hasTrackInfo && defaultIds.size === 0 && isNonDefault) {
         continue;
       }
       if (numOf(f['itag']) === 140) {
-        return u; // itag 140 = m4a 128k，首选
+        pick.url = u;
+        pick.itag = 140;
+        pick.mime = mime;
+        return pick;
       }
       const b: number = numOf(f['bitrate']);
       if (b > fallbackBitrate) {
         fallbackBitrate = b;
         fallbackUrl = u;
+        fallbackItag = numOf(f['itag']);
+        fallbackMime = mime;
       }
     }
-    return fallbackUrl;
+    pick.url = fallbackUrl;
+    pick.itag = fallbackItag;
+    pick.mime = fallbackMime;
+    return pick;
   }
 
-  /** 从 watch / youtu.be / shorts / live / embed 各种链接形态里抠视频 ID */
+  /**
+   * 从 watch / youtu.be / shorts / live / embed / v 各种链接形态里抠视频 ID
+   * （审查 :2530）：host/path/query 分开解析，只认 youtube 系域名（或子域），
+   * ID 必须整段恰好 11 位 [A-Za-z0-9_-]，路径/查询里混进的关键词不再误认。
+   */
   private static extractYoutubeId(url: string): string {
-    const markers: string[] = ['youtu.be/', 'shorts/', 'live/', 'embed/', 'v/'];
-    for (const m of markers) {
-      const idx: number = url.indexOf(m);
-      if (idx >= 0) {
-        return ShareParser.takeId(url, idx + m.length);
+    const m: RegExpExecArray | null =
+      /^(?:https?:\/\/)?([a-z0-9.-]+)(?::[0-9]+)?(\/[^?#]*)?(?:\?([^#]*))?(?:#.*)?$/i
+        .exec(url.trim());
+    if (!m) {
+      return '';
+    }
+    const host: string = m[1].toLowerCase();
+    const path: string = m[2] ? m[2] : '/';
+    const query: string = m[3] ? m[3] : '';
+    const isShortHost: boolean = host === 'youtu.be' || host.endsWith('.youtu.be');
+    const isYoutubeHost: boolean = host === 'youtube.com' || host.endsWith('.youtube.com') ||
+      host === 'youtube-nocookie.com' || host.endsWith('.youtube-nocookie.com');
+    if (!isShortHost && !isYoutubeHost) {
+      return '';
+    }
+    const segs: string[] = path.split('/');
+    if (isShortHost) {
+      return segs.length > 1 ? ShareParser.takeId(segs[1], 0) : '';
+    }
+    if (path === '/watch' || path === '/watch/') {
+      const pairs: string[] = query.split('&');
+      for (let i: number = 0; i < pairs.length; i++) {
+        const pair: string = pairs[i];
+        const eq: number = pair.indexOf('=');
+        if (eq < 0 || pair.substring(0, eq) !== 'v') {
+          continue;
+        }
+        try {
+          return ShareParser.takeId(decodeURIComponent(pair.substring(eq + 1)), 0);
+        } catch (e) {
+          return '';
+        }
       }
+      return '';
     }
-    const q: number = url.indexOf('?v=');
-    if (q >= 0) {
-      return ShareParser.takeId(url, q + 3);
-    }
-    const a: number = url.indexOf('&v=');
-    if (a >= 0) {
-      return ShareParser.takeId(url, a + 3);
+    if (segs.length >= 3 &&
+      (segs[1] === 'shorts' || segs[1] === 'live' || segs[1] === 'embed' || segs[1] === 'v')) {
+      return ShareParser.takeId(segs[2], 0);
     }
     return '';
   }
 
-  /** 从 start 起连取 ID 合法字符（字母数字与 - _），最长 20 */
+  /** 从 start 处取 ID：剩余整段必须恰好 11 位合法字符，否则返回 ''（:2530） */
   private static takeId(url: string, start: number): string {
-    let out: string = '';
-    for (let i: number = start; i < url.length && out.length < 20; i++) {
-      const ch: string = url.charAt(i);
-      const ok: boolean = (ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') ||
-        (ch >= '0' && ch <= '9') || ch === '-' || ch === '_';
-      if (!ok) {
-        break;
-      }
-      out += ch;
+    if (start < 0 || start >= url.length) {
+      return '';
     }
-    return out;
+    const s: string = url.substring(start);
+    return /^[A-Za-z0-9_-]{11}$/.test(s) ? s : '';
   }
 
   // ---------------- 推特 / X（r504：syndication 免登录通道） ----------------
@@ -2589,9 +3472,9 @@ export class ShareParser {
       // 会抛底层 Internal error）+ 8s 短超时（失败快返，不干等满 15s）
       resp = await ShareParser.requestText(apiUrl, http.RequestMethod.GET, DESKTOP_UA, null, null, 5, true, 8000);
     } catch (e) {
-      logWarn(`ShareParse tw miss reason=network id=${tweetId} msg=${(e as Error).message}`);
+      logWarn(`ShareParse tw miss reason=network id=${tweetId} msg=${redactLogText((e as Error).message ?? '')}`);
       outcome.miss = 'network';
-      outcome.errorMessage = `推特解析失败：${(e as Error).message}`;
+      outcome.errorMessage = `推特解析失败：${redactLogText((e as Error).message ?? '')}`;
       return outcome;
     }
     if (resp.code === 404) {
@@ -2659,7 +3542,9 @@ export class ShareParser {
     // r635：补兜底——旧代码 syndication 一失败（哪怕只是底层网络抖动）就直接抛，
     // 用户看到"一会行一会不行"。现与解析弹窗主链路一致：墓碑 / 404 / 网络抖动
     // 转 fx+gql 并发竞速命中收工、终局报错；其余确定性 miss 保持 syndication 原文案。
-    if (outcome.miss === 'tombstone' || outcome.miss === 'not-found' || outcome.miss === 'network') {
+    // 2026-12-19 真机实证 syndication 接口恒返 HTTP 403（curl 复现），http-*/限流/结构类 miss
+    // 同样转 fx+gql 竞速，不再直接抛错；仅 no-id/no-media 是确定性结论不兜底
+    if (outcome.miss !== 'no-id' && outcome.miss !== 'no-media') {
       const race: TwGqlOutcome = await ShareParser.twitterFallbackRace(shareUrl);
       if (race.result !== null) {
         return race.result;
@@ -2705,17 +3590,20 @@ export class ShareParser {
     // 标题：推文正文去掉 t.co 短链、合并换行与多余空格，截断 100 字；纯媒体推文正文为空时兜底
     let title: string = strOf(data['text']).replace(/https:\/\/t\.co\/[A-Za-z0-9]+/g, ' ');
     title = title.replace(/[\r\n]+/g, ' ').replace(/ +/g, ' ').trim();
-    if (title.length > 100) {
-      title = title.substring(0, 100);
-    }
+    title = ShareParser.truncateSafe(title, 100);
     result.title = title.length > 0 ? title : '推特推文';
     const base: string = ShareParser.fileBase(result.title, '推特推文');
 
-    // 先数带 MP4 变体的视频媒体个数：多于一个时标签与文件名要带序号防撞
+    // r751（审查 :2718）：变体只算一遍并按媒体缓存，计数与组装共用，
+    // 不再每个媒体算两次。先数带 MP4 变体的视频媒体个数：多于一个时
+    // 标签与文件名要带序号防撞（非视频媒体缓存空数组占位对齐下标）
+    const variantsCache: TwMp4Variant[][] = [];
     let videoMediaTotal: number = 0;
     for (const node of mediaDetails) {
       const m: Record<string, Object> | null = recOf(node);
-      if (m && ShareParser.twitterMp4Variants(m).length > 0) {
+      const cached: TwMp4Variant[] = m ? ShareParser.twitterMp4Variants(m) : [];
+      variantsCache.push(cached);
+      if (cached.length > 0) {
         videoMediaTotal++;
       }
     }
@@ -2726,8 +3614,8 @@ export class ShareParser {
     let imgIdx: number = 0;
     let videoIdx: number = 0;
     let durationMs: number = 0;
-    for (const node of mediaDetails) {
-      const m: Record<string, Object> | null = recOf(node);
+    for (let mediaIdx: number = 0; mediaIdx < mediaDetails.length; mediaIdx++) {
+      const m: Record<string, Object> | null = recOf(mediaDetails[mediaIdx]);
       if (!m) {
         continue;
       }
@@ -2748,14 +3636,15 @@ export class ShareParser {
         c.referer = result.referer;
         imageCands.push(c);
       } else if (type === 'video' || type === 'animated_gif') {
-        const variants: TwMp4Variant[] = ShareParser.twitterMp4Variants(m);
+        const variants: TwMp4Variant[] = variantsCache[mediaIdx];
         if (variants.length === 0) {
           continue;
         }
         videoIdx++;
         const vi: Record<string, Object> | null = recOf(m['video_info']);
-        if (vi && durationMs === 0) {
-          durationMs = numOf(vi['duration_millis']);
+        const mediaDurMs: number = vi ? numOf(vi['duration_millis']) : 0;
+        if (mediaDurMs > 0 && durationMs === 0) {
+          durationMs = mediaDurMs;
         }
         for (let k: number = 0; k < variants.length; k++) {
           const v: TwMp4Variant = variants[k];
@@ -2788,6 +3677,10 @@ export class ShareParser {
           // r511：组标记——同媒体变体同组（videoIdx 即组号），组首（码率最高）标 twTop，供直下选档
           c.twGroup = videoIdx;
           c.twTop = isTop;
+          if (v.bitrate > 0 && mediaDurMs > 0) {
+            c.sizeBytes = Math.round(v.bitrate * mediaDurMs / 8000);
+            c.sizeEstimated = true;
+          }
           videoCands.push(c);
         }
       }
@@ -2815,7 +3708,7 @@ export class ShareParser {
     } else {
       logInfo(`${hitTag}=images n=${imageCands.length} id=${tweetId}`);
     }
-    logWarn(`推特解析成功: ${result.title}，${result.candidates.length} 个媒体`);
+    logWarn(`推特解析成功: ${result.title}，${result.candidates.length} 个候选`);
     return result;
   }
 
@@ -2882,22 +3775,34 @@ export class ShareParser {
     return candidate;
   }
 
-  /** 从 /<user>/status/<id> 路径里抠推文 ID（纯数字，至少 6 位才认；/i/web/status/ 同样命中） */
+  /**
+   * 从 /<user>/status/<id> 路径里抠推文 ID（/i/web/status/ 同样命中）。
+   * r751：只看去查询串/锚点的路径；数字后紧跟字母/下划线/连字符说明
+   * 这串数字只是更长 token 的前缀，不是推文 ID，整串拒绝。
+   */
   private static extractTweetId(url: string): string {
-    const idx: number = url.indexOf('/status/');
+    const path: string = url.split(/[?#]/)[0];
+    const idx: number = path.indexOf('/status/');
     if (idx < 0) {
       return '';
     }
     let id: string = '';
-    for (let i: number = idx + 8; i < url.length; i++) {
-      const ch: string = url.charAt(i);
+    for (let i: number = idx + 8; i < path.length; i++) {
+      const ch: string = path.charAt(i);
       if (ch >= '0' && ch <= '9') {
         id += ch;
       } else {
         break;
       }
     }
-    return id.length >= 6 ? id : '';
+    if (id.length > 0 && idx + 8 + id.length < path.length) {
+      const next: string = path.charAt(idx + 8 + id.length);
+      if ((next >= 'a' && next <= 'z') || (next >= 'A' && next <= 'Z') ||
+        next === '_' || next === '-') {
+        return '';
+      }
+    }
+    return id;
   }
 
   /**
@@ -2969,25 +3874,46 @@ export class ShareParser {
         user = seg;
       }
     }
-    if (user.length === 0 || tweetId.length === 0) {
-      logWarn(`ShareParse tw fx miss reason=no-user id=${tweetId}`);
-      outcome.miss = 'no-user';
+    if (tweetId.length === 0) {
+      logWarn(`ShareParse tw fx miss reason=no-id id=${tweetId}`);
+      outcome.miss = 'no-id';
       return outcome;
     }
-    const apiUrl: string = `https://api.fxtwitter.com/${user}/status/${tweetId}`;
+    // 2026-12-19 实测 api.fxtwitter.com/status/<id> 无用户名也可达（/i/web/status 形态不再 miss）
+    const apiUrl: string = user.length > 0 ?
+      `https://api.fxtwitter.com/${user}/status/${tweetId}` :
+      `https://api.fxtwitter.com/status/${tweetId}`;
     const headers: Record<string, string> = { 'Accept': 'application/json' };
-    let resp: HttpTextResult;
-    try {
-      // r635：与前段一致——强制 IPv4 + 8s 短超时，避免抖动时干等满超时
-      resp = await ShareParser.requestText(apiUrl, http.RequestMethod.GET, DESKTOP_UA, headers, null, 5, true, 8000);
-    } catch (e) {
-      logWarn(`ShareParse tw fx miss reason=network id=${tweetId} msg=${(e as Error).message}`);
-      outcome.miss = 'network';
-      return outcome;
-    }
-    if (resp.code !== 200) {
+    let resp: HttpTextResult | null = null;
+    // 网络抖动 / 限流 / 5xx 重试一次（真机实证：fx 首枪 network miss 后
+    // 第二轮同链接即 hit，旧链路不重试直接落浏览器嗅探）
+    for (let attempt: number = 0; attempt < 2; attempt++) {
+      try {
+        // r635：与前段一致——强制 IPv4 + 8s 短超时，避免抖动时干等满超时
+        resp = await ShareParser.requestText(apiUrl, http.RequestMethod.GET, DESKTOP_UA, headers, null, 5, true, 8000);
+      } catch (e) {
+        if (attempt === 0) {
+          logWarn(`ShareParse tw fx retry reason=network id=${tweetId}`);
+          continue;
+        }
+        logWarn(`ShareParse tw fx miss reason=network id=${tweetId} msg=${redactLogText((e as Error).message ?? '')}`);
+        outcome.miss = 'network';
+        return outcome;
+      }
+      if (resp.code === 200) {
+        break;
+      }
+      if (attempt === 0 && (resp.code === 429 || resp.code >= 500)) {
+        logWarn(`ShareParse tw fx retry reason=http-${resp.code} id=${tweetId}`);
+        resp = null;
+        continue;
+      }
       logWarn(`ShareParse tw fx miss reason=http-${resp.code} id=${tweetId}`);
       outcome.miss = `http-${resp.code}`;
+      return outcome;
+    }
+    if (resp === null) {
+      outcome.miss = 'network';
       return outcome;
     }
     let root: Record<string, Object> | null = null;
@@ -3100,8 +4026,16 @@ export class ShareParser {
         if (done >= 2 && !settled) {
           settled = true;
           const out: TwGqlOutcome = new TwGqlOutcome();
+          const gqlMiss: string = gqlOut !== null ? gqlOut.miss : '';
           if (gqlOut !== null && gqlOut.terminalMessage.length > 0) {
             out.terminalMessage = gqlOut.terminalMessage;
+          } else if (fxMiss === 'no-media' && gqlMiss === 'no-media') {
+            // 两路都确认无媒体才终局；任一路 no-media 不终局，落隐藏 Web 兜底
+            out.terminalMessage = '推特解析失败：这条推文没有可下载的视频或图片';
+          } else if (fxMiss === 'http-404' && gqlMiss !== 'no-media') {
+            out.terminalMessage = '推特解析失败：推文不存在、已删除或账号不可见';
+          } else if (fxMiss === 'http-429') {
+            out.terminalMessage = '推特解析失败：接口限流，请稍后再试';
           } else {
             out.miss = gqlOut !== null && gqlOut.miss.length > 0 ? gqlOut.miss : fxMiss;
           }
@@ -3222,7 +4156,7 @@ export class ShareParser {
       // r635：与前段一致——强制 IPv4 + 8s 短超时；gql 不跟跳（带凭证）保持 redirectsLeft=0
       resp = await ShareParser.requestText(apiUrl, http.RequestMethod.GET, DESKTOP_UA, headers, null, 0, true, 8000);
     } catch (e) {
-      logWarn(`ShareParse tw gql miss reason=network id=${tweetId} msg=${(e as Error).message}`);
+      logWarn(`ShareParse tw gql miss reason=network id=${tweetId} msg=${redactLogText((e as Error).message ?? '')}`);
       outcome.miss = 'network';
       return outcome;
     }
@@ -3432,8 +4366,8 @@ export class ShareParser {
       if (!u.startsWith('http')) {
         continue;
       }
-      const low: string = u.toLowerCase();
-      if (low.indexOf('pbs.twimg.com') < 0) {
+      // r751（审查 :3436）：hostname 精确等于 pbs.twimg.com，不看完整 URL 子串
+      if (hostnameOf(u) !== 'pbs.twimg.com') {
         continue;
       }
       const path: string = u.split('?')[0];
@@ -3443,10 +4377,13 @@ export class ShareParser {
       if ((img.width > 0 || img.height > 0) && (img.width < 200 || img.height < 200)) {
         continue;
       }
-      if (seen.has(path)) {
+      // r751（审查 :3399）：去重键剥掉图片扩展名——同图 jpg/png 变体算一张，
+      // 且尺寸过滤在去重之前，小缩略图被剔后状态原图不会被它挡住
+      const dedupeKey: string = path.replace(/\.(jpe?g|png|webp)$/i, '');
+      if (seen.has(dedupeKey)) {
         continue;
       }
-      seen.add(path);
+      seen.add(dedupeKey);
       const item: TwWebImage = new TwWebImage();
       item.width = img.width;
       item.height = img.height;
@@ -3493,7 +4430,8 @@ export class ShareParser {
     if (!url.startsWith('http')) {
       return false;
     }
-    return ShareParser.hostOf(url).indexOf('video.twimg.com') >= 0;
+    // r751（审查 :3436）：hostname 精确匹配，子串伪装域名不认
+    return ShareParser.hostOf(url) === 'video.twimg.com';
   }
 
   /**
@@ -3510,6 +4448,11 @@ export class ShareParser {
     // segs[0] 是域名，segs[1] 起是路径段
     if (segs.length >= 3 && (segs[1] === 'ext_tw_video' || segs[1] === 'amplify_video')) {
       return `${segs[0]}/${segs[1]}/${segs[2]}`;
+    }
+    // r751（审查 :3504）：tweet_video（GIF）没有媒体 id 目录段，多个 GIF
+    // 同目录会串组——用去查询串的完整路径作组键，一文件一组
+    if (segs.length >= 2 && segs[1] === 'tweet_video') {
+      return path.split('?')[0];
     }
     const slash: number = rest.lastIndexOf('/');
     return slash > 0 ? rest.substring(0, slash) : rest;
@@ -3529,9 +4472,9 @@ export class ShareParser {
    * MP4 来源按可靠度：video 元素直链 → perf 条目 → 页面脚本扫描到的地址；
    * 按媒体分组、同组按分辨率降序（组内第一即该视频的最高档），单组时
    * ★ 档文件名用纯标题、多组时带序号防撞（口径同 twitterResultFromData）。
-   * 一条 MP4 都没有时才收 HLS：perf / 脚本扫描里的 .m3u8 取 master（路
-   * 径不带分辨率段的优先），文件名 .m3u8（引擎按地址后缀认 HLS、落盘
-   * 时自动换成媒体后缀）。图片走 twKeptImages 的原图口径。
+   * HLS 按媒体分组兜底（:3639）：已有 MP4 的组跳过，其余每组取一条
+   * master（路径不带分辨率段的优先），文件名 .m3u8（引擎按地址后缀认
+   * HLS、落盘时自动换成媒体后缀）。图片走 twKeptImages 的原图口径。
    * 什么都没有返回 null（继续等）。
    */
   static twitterWebResult(data: TwWebData): ShareParseResult | null {
@@ -3549,7 +4492,16 @@ export class ShareParser {
         return;
       }
       const path: string = ShareParser.twPathOf(u);
-      if (!path.toLowerCase().endsWith('.mp4')) {
+      const low: string = path.toLowerCase();
+      if (!low.endsWith('.mp4')) {
+        return;
+      }
+      // r751：HLS 分片目录 /pu/pl/ 与 init/segment 等分段文件不是完整 MP4，不收
+      if (low.includes('/pu/pl/')) {
+        return;
+      }
+      const baseName: string = low.substring(low.lastIndexOf('/') + 1);
+      if (/^(init|segment|seg|chunk|part|fragment|frag)[-_.]?[0-9]*\.mp4$/.test(baseName)) {
         return;
       }
       if (seenMp4.has(path)) {
@@ -3635,49 +4587,83 @@ export class ShareParser {
       }
     }
 
-    // ---- HLS 兜底：一条 MP4 都没有才收 master 播放列表 ----
-    if (mp4s.length === 0) {
-      let master: string = '';
-      let firstM3u8: string = '';
-      const scanHls = (u: string): void => {
-        if (!ShareParser.twIsTwimgVideo(u)) {
-          return;
-        }
-        const path: string = ShareParser.twPathOf(u);
-        if (!path.toLowerCase().endsWith('.m3u8')) {
-          return;
-        }
-        if (firstM3u8.length === 0) {
-          firstM3u8 = u;
-        }
-        // master 清单的路径不带分辨率段；变体清单带 /<宽>x<高>/ 段
-        if (master.length === 0 && !/\/\d{3,4}x\d{3,4}\//.test(path)) {
-          master = u;
-        }
-      };
-      for (const p of data.perfVideos) {
-        scanHls(p);
+    // ---- HLS 兜底（审查 :3639）：按媒体分组分别选，不再以整条推文有无
+    // MP4 为条件、也不再最多 1 个。已有 MP4 的组跳过（MP4 更可靠），
+    // 其余每组取一条（master 优先：路径不带分辨率段的替换带段的）；
+    // 音频播放列表（/aud/、/audio/、文件名带 audio 段）不收。
+    // 文件名 .m3u8（引擎按地址后缀认 HLS、落盘时自动换成媒体后缀）。
+    const mp4GroupKeys: Set<string> = new Set<string>();
+    for (const cand of result.candidates) {
+      if (cand.kind === 'video') {
+        mp4GroupKeys.add(ShareParser.twMp4GroupKey(cand.url));
       }
-      if (data.perf.length > 0) {
-        scanHls(data.perf);
+    }
+    const hlsByGroup: Map<string, string> = new Map<string, string>();
+    const hlsGroupKeys: string[] = [];
+    const scanHls = (u: string): void => {
+      if (!ShareParser.twIsTwimgVideo(u)) {
+        return;
       }
-      for (const s of data.stateVideoUrls) {
-        scanHls(s);
+      const path: string = ShareParser.twPathOf(u);
+      const low: string = path.toLowerCase();
+      if (!low.endsWith('.m3u8')) {
+        return;
       }
-      const hlsUrl: string = master.length > 0 ? master : firstM3u8;
-      if (hlsUrl.length > 0) {
-        const c: ShareCandidate = new ShareCandidate();
-        c.kind = 'video';
-        c.url = hlsUrl;
-        c.label = '视频';
-        c.fileName = `${base}.m3u8`;
-        c.platform = result.platform;
-        c.referer = result.referer;
-        // r511：HLS 兜底只有这一条候选，自成一组且即最高档（组号 0 与 MP4 组不撞——有 MP4 时不进这支）
-        c.twGroup = 0;
-        c.twTop = true;
-        result.candidates.push(c);
+      const baseName: string = low.substring(low.lastIndexOf('/') + 1);
+      if (low.includes('/aud/') || low.includes('/audio/') ||
+        /(^|[-_.])audio([-_.]|$)/.test(baseName)) {
+        return;
       }
+      const key: string = ShareParser.twMp4GroupKey(u);
+      if (mp4GroupKeys.has(key)) {
+        return;
+      }
+      const existing: string | undefined = hlsByGroup.get(key);
+      if (existing === undefined) {
+        hlsGroupKeys.push(key);
+        hlsByGroup.set(key, u);
+        return;
+      }
+      // master 清单的路径不带分辨率段；已存的是变体清单、新来的是 master 时替换
+      if (/\/\d{3,4}x\d{3,4}\//.test(ShareParser.twPathOf(existing)) &&
+        !/\/\d{3,4}x\d{3,4}\//.test(low)) {
+        hlsByGroup.set(key, u);
+      }
+    };
+    for (const rec of data.videos) {
+      scanHls(rec.url);
+    }
+    if (data.video.length > 0) {
+      scanHls(data.video);
+    }
+    for (const p of data.perfVideos) {
+      scanHls(p);
+    }
+    if (data.perf.length > 0) {
+      scanHls(data.perf);
+    }
+    for (const s of data.stateVideoUrls) {
+      scanHls(s);
+    }
+    const totalGroups: number = mp4GroupKeys.size + hlsGroupKeys.length;
+    for (let i: number = 0; i < hlsGroupKeys.length; i++) {
+      const hlsUrl: string | undefined = hlsByGroup.get(hlsGroupKeys[i]);
+      if (hlsUrl === undefined) {
+        continue;
+      }
+      const groupNo: number = mp4GroupKeys.size + i + 1;
+      const c: ShareCandidate = new ShareCandidate();
+      c.kind = 'video';
+      c.url = hlsUrl;
+      c.label = totalGroups === 1 ? '视频' : `视频 ${groupNo}`;
+      c.fileName = ShareParser.dedupeFileName(
+        totalGroups === 1 ? `${base}.m3u8` : `${base}_hls_${groupNo}.m3u8`, usedNames);
+      c.platform = result.platform;
+      c.referer = result.referer;
+      // r511/r751：HLS 组号接在 MP4 组之后不撞号，自组即最高档
+      c.twGroup = groupNo;
+      c.twTop = true;
+      result.candidates.push(c);
     }
 
     // ---- 图片（原图口径） ----
@@ -3710,9 +4696,7 @@ export class ShareParser {
   private static twWebTitle(data: TwWebData): string {
     let t: string = data.desc.replace(/https:\/\/t\.co\/[A-Za-z0-9]+/g, ' ');
     t = t.replace(/[\r\n]+/g, ' ').replace(/ +/g, ' ').trim();
-    if (t.length > 100) {
-      t = t.substring(0, 100);
-    }
+    t = ShareParser.truncateSafe(t, 100);
     // r625：gate 在场时 desc 可能是敏感警告文案本身（r506 假成功标题），不拿它当标题/文件名
     const tLow: string = t.toLowerCase();
     const warnLike: boolean =
@@ -3736,9 +4720,7 @@ export class ShareParser {
         raw = raw.substring(1, raw.length - 1).trim();
       }
     }
-    if (raw.length > 100) {
-      raw = raw.substring(0, 100);
-    }
+    raw = ShareParser.truncateSafe(raw, 100);
     const rawLow: string = raw.toLowerCase();
     const rawWarn: boolean = rawLow.indexOf('sensitive content') >= 0 ||
       rawLow.indexOf('age-restricted') >= 0 || rawLow.indexOf('adult content') >= 0 ||
@@ -3749,31 +4731,128 @@ export class ShareParser {
   // ---------------- 共享工具 ----------------
 
   /**
-   * 从 HTML 里切出 `marker = {…}` 的 JSON 并解析：从等号后取到紧跟的 script 闭合标签前。
-   * 小红书的状态块有裸 undefined，解析前先整体换成 null。
+   * r751（审查 :3770）：只把字符串外的裸 undefined 换成 null。扫描时跟踪
+   * 字符串/转义状态，字符串内容里的 undefined 原样保留；标识符边界
+   * （前后是 [a-zA-Z0-9_$]）的也不动（如 myundefined、undefinedX）。
+   */
+  private static replaceBareUndefined(text: string): string {
+    const word: string = 'undefined';
+    const ident: RegExp = /[a-zA-Z0-9_$]/;
+    let inString: boolean = false;
+    let escaped: boolean = false;
+    let lastCut: number = 0;
+    const parts: string[] = [];
+    for (let i: number = 0; i < text.length; i++) {
+      const ch: string = text.charAt(i);
+      if (inString) {
+        if (escaped) {
+          escaped = false;
+        } else if (ch === '\\') {
+          escaped = true;
+        } else if (ch === '"') {
+          inString = false;
+        }
+        continue;
+      }
+      if (ch === '"') {
+        inString = true;
+        continue;
+      }
+      if (ch !== 'u' || !text.startsWith(word, i)) {
+        continue;
+      }
+      const end: number = i + word.length;
+      const prevBad: boolean = i > 0 && ident.test(text.charAt(i - 1));
+      const nextBad: boolean = end < text.length && ident.test(text.charAt(end));
+      if (prevBad || nextBad) {
+        continue;
+      }
+      parts.push(text.substring(lastCut, i));
+      parts.push('null');
+      lastCut = end;
+      i = end - 1;
+    }
+    if (lastCut === 0) {
+      return text;
+    }
+    parts.push(text.substring(lastCut));
+    return parts.join('');
+  }
+
+  /**
+   * 从 HTML 里切出 `marker = {…}` 的 JSON 并解析（r751）：逐个找 marker
+   * 出现处，要求其后（跳空白）是单个 =（不是 == / =>）、再跳空白是 {，
+   * 然后按括号配平（认字符串/转义）切出完整对象，不再取到 script 闭合
+   * 标签为止；解析失败落日志并继续找下一处 marker。小红书的状态块有裸
+   * undefined，解析前用 replaceBareUndefined 只换字符串外的。
    */
   private static sliceJson(html: string, marker: string, platformName: string): Record<string, Object> | null {
-    const mIdx: number = html.indexOf(marker);
-    if (mIdx < 0) {
-      return null;
+    let searchFrom: number = 0;
+    while (searchFrom < html.length) {
+      const mIdx: number = html.indexOf(marker, searchFrom);
+      if (mIdx < 0) {
+        return null;
+      }
+      searchFrom = mIdx + marker.length;
+      let i: number = searchFrom;
+      while (i < html.length && /\s/.test(html.charAt(i))) {
+        i++;
+      }
+      if (html.charAt(i) !== '=' || html.charAt(i + 1) === '=' || html.charAt(i + 1) === '>') {
+        continue;
+      }
+      i++;
+      while (i < html.length && /\s/.test(html.charAt(i))) {
+        i++;
+      }
+      if (html.charAt(i) !== '{') {
+        continue;
+      }
+      const start: number = i;
+      let depth: number = 0;
+      let inString: boolean = false;
+      let escaped: boolean = false;
+      let end: number = -1;
+      for (let j: number = start; j < html.length; j++) {
+        const ch: string = html.charAt(j);
+        if (inString) {
+          if (escaped) {
+            escaped = false;
+          } else if (ch === '\\') {
+            escaped = true;
+          } else if (ch === '"') {
+            inString = false;
+          }
+          continue;
+        }
+        if (ch === '"') {
+          inString = true;
+        } else if (ch === '{') {
+          depth++;
+        } else if (ch === '}') {
+          depth--;
+          if (depth === 0) {
+            end = j;
+            break;
+          }
+        }
+      }
+      if (end < 0) {
+        continue;
+      }
+      let jsonText: string = html.substring(start, end + 1);
+      if (platformName === '小红书') {
+        jsonText = ShareParser.replaceBareUndefined(jsonText);
+      }
+      try {
+        const parsed: Record<string, Object> | null = recOf(JSON.parse(jsonText));
+        if (parsed !== null) {
+          return parsed;
+        }
+      } catch (e) {
+        logWarn(`${platformName} 状态 JSON 解析失败: ${redactLogText((e as Error).message ?? '')}`);
+      }
     }
-    const eq: number = html.indexOf('=', mIdx);
-    const endTag: number = eq > 0 ? html.indexOf('</script>', eq) : -1;
-    if (eq < 0 || endTag < 0) {
-      return null;
-    }
-    let jsonText: string = html.substring(eq + 1, endTag).trim();
-    if (jsonText.endsWith(';')) {
-      jsonText = jsonText.substring(0, jsonText.length - 1);
-    }
-    if (platformName === '小红书') {
-      jsonText = jsonText.split('undefined').join('null');
-    }
-    try {
-      return recOf(JSON.parse(jsonText));
-    } catch (e) {
-      logWarn(`${platformName} 状态 JSON 解析失败: ${(e as Error).message}`);
-      return null;
-    }
+    return null;
   }
 }

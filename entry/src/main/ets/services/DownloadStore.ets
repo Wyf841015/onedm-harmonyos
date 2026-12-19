@@ -28,7 +28,9 @@ const CREATE_TASK_TABLE: string =
   'etag TEXT, last_modified TEXT, hls_done_segments INTEGER, ' +
   'hls_playlist_key TEXT, hls_bytes_done INTEGER, hls_total_segments INTEGER, ' +
   'speed_limit_kb INTEGER, scheduled_at INTEGER, audio_url TEXT, ' +
-  "mirror_urls TEXT DEFAULT '[]', priority INTEGER DEFAULT 0)";
+  "mirror_urls TEXT DEFAULT '[]', priority INTEGER DEFAULT 0, " +
+  "artifact_paths TEXT DEFAULT '[]', quality_key TEXT DEFAULT '', " +
+  'quality_bandwidth INTEGER DEFAULT 0, quality_height INTEGER DEFAULT 0)';
 
 const CREATE_SEGMENT_TABLE: string =
   'CREATE TABLE IF NOT EXISTS segments (' +
@@ -54,18 +56,26 @@ const TASK_COLUMNS: string[] = ['id', 'url', 'file_name', 'file_path', 'total_si
   'cookies', 'additional_headers', 'transcode_error', 'etag', 'last_modified',
   'hls_done_segments', 'hls_playlist_key', 'hls_bytes_done', 'playlist_text',
   'hls_total_segments', 'speed_limit_kb', 'scheduled_at', 'audio_url',
-  'mirror_urls', 'priority'];
+  'mirror_urls', 'priority', 'artifact_paths', 'quality_key',
+  'quality_bandwidth', 'quality_height'];
 
 const TASK_COLUMNS_LITE: string[] = ['id', 'url', 'file_name', 'file_path', 'total_size',
   'downloaded_size', 'status', 'speed', 'created_at', 'error_message',
   'is_m3u8', 'is_m3u8_encrypted', 'm3u8_key_hex', 'm3u8_iv_hex', 'fail_count', 'referer',
   'cookies', 'additional_headers', 'transcode_error', 'etag', 'last_modified',
   'hls_done_segments', 'hls_playlist_key', 'hls_bytes_done', 'hls_total_segments',
-  'speed_limit_kb', 'scheduled_at', 'audio_url', 'mirror_urls', 'priority'];
+  'speed_limit_kb', 'scheduled_at', 'audio_url', 'mirror_urls', 'priority',
+  'artifact_paths', 'quality_key', 'quality_bandwidth', 'quality_height'];
 
 export class DownloadStore {
   private static instance: DownloadStore | null = null;
   private rdbStore: relationalStore.RdbStore | null = null;
+  /** 正在进行的初始化（并发 init 共用同一个；成功/失败后都清空，失败可重试） */
+  private initPromise: Promise<void> | undefined = undefined;
+  /** 每个任务的写队列尾：同一任务的落库严格按调用顺序执行，旧进度不会盖掉新状态 */
+  private taskWriteTails: Map<string, Promise<void>> = new Map<string, Promise<void>>();
+  /** 全局写队列尾：所有任务的写也串行，避免事务互相嵌套/交错 */
+  private globalWriteTail: Promise<void> = Promise.resolve();
 
   static getInstance(): DownloadStore {
     if (!DownloadStore.instance) {
@@ -74,37 +84,93 @@ export class DownloadStore {
     return DownloadStore.instance;
   }
 
-  /** 初始化数据库（应用启动时调用一次） */
+  /**
+   * 把一次落库排进写队列：等全局上一笔、且本任务上一笔都完成后再执行。
+   * 返回的 Promise 带真实成败给调用方；队列尾本身吞掉异常，
+   * 一笔写失败不会毒死后续所有写入。队列排空后清掉 Map 条目防泄漏。
+   */
+  private enqueueTaskWrite(taskId: string, write: () => Promise<void>): Promise<void> {
+    const previous: Promise<void> = this.taskWriteTails.get(taskId) ?? Promise.resolve();
+    const result: Promise<void> = this.globalWriteTail.then(() => previous.then(write));
+    const tail: Promise<void> = result.catch(() => undefined);
+    this.taskWriteTails.set(taskId, tail);
+    this.globalWriteTail = tail;
+    tail.then(() => {
+      if (this.taskWriteTails.get(taskId) === tail) {
+        this.taskWriteTails.delete(taskId);
+      }
+    });
+    return result;
+  }
+
+  /** 初始化数据库（应用启动时调用一次；并发调用共用同一次初始化） */
   async init(context: Context): Promise<void> {
     if (this.rdbStore) {
       return;
     }
+    if (this.initPromise !== undefined) {
+      await this.initPromise;
+      return;
+    }
+    this.initPromise = this.initOnce(context);
+    try {
+      await this.initPromise;
+    } finally {
+      // 成功后靠 rdbStore 判重；失败后清掉，允许下次 init 重试
+      this.initPromise = undefined;
+    }
+  }
+
+  private async initOnce(context: Context): Promise<void> {
     const config: relationalStore.StoreConfig = {
       name: DB_NAME,
       securityLevel: relationalStore.SecurityLevel.S1
     };
-    this.rdbStore = await relationalStore.getRdbStore(context, config);
-    await this.rdbStore.executeSql(CREATE_TASK_TABLE);
-    await this.rdbStore.executeSql(CREATE_SEGMENT_TABLE);
-    // 老库升级：给已有 downloads 表补列（列已存在时会报错，忽略）
+    const store: relationalStore.RdbStore = await relationalStore.getRdbStore(context, config);
+    await store.executeSql(CREATE_TASK_TABLE);
+    await store.executeSql(CREATE_SEGMENT_TABLE);
+    // 老库升级：先查现有列，只补缺的（不再靠“列已存在就报错忽略”猜，
+    // 补列真失败时把错误抛出去，而不是带着缺列的库继续跑到查询才炸）
     const addedColumns: string[] = ['referer TEXT', 'cookies TEXT', 'additional_headers TEXT',
       'playlist_text TEXT', 'transcode_error TEXT', 'etag TEXT', 'last_modified TEXT',
       'hls_done_segments INTEGER', 'hls_playlist_key TEXT', 'hls_bytes_done INTEGER',
       'hls_total_segments INTEGER', 'speed_limit_kb INTEGER', 'scheduled_at INTEGER',
       'audio_url TEXT', "mirror_urls TEXT DEFAULT '[]'",
-      'priority INTEGER DEFAULT 0'];
+      'priority INTEGER DEFAULT 0', "artifact_paths TEXT DEFAULT '[]'",
+      "quality_key TEXT DEFAULT ''", 'quality_bandwidth INTEGER DEFAULT 0',
+      'quality_height INTEGER DEFAULT 0'];
+    const existingColumns: Set<string> = new Set<string>();
+    const pragmaSet: relationalStore.ResultSet =
+      await store.querySql('PRAGMA table_info(downloads)');
+    try {
+      const nameCol: number = pragmaSet.getColumnIndex('name');
+      while (pragmaSet.goToNextRow()) {
+        existingColumns.add(pragmaSet.getString(nameCol));
+      }
+    } finally {
+      pragmaSet.close();
+    }
     for (const col of addedColumns) {
+      const colName: string = col.split(' ')[0];
+      if (existingColumns.has(colName)) {
+        continue;
+      }
       try {
-        await this.rdbStore.executeSql(`ALTER TABLE downloads ADD COLUMN ${col}`);
+        await store.executeSql(`ALTER TABLE downloads ADD COLUMN ${col}`);
       } catch (e) {
-        // 列已存在，忽略
+        logError(`DownloadStore 补列 ${colName} 失败: ${String(e)}`);
+        throw new Error(`DownloadStore 补列 ${colName} 失败: ${String(e)}`);
       }
     }
     try {
-      await this.rdbStore.executeSql(CREATE_SEGMENT_INDEX);
+      await store.executeSql(CREATE_SEGMENT_INDEX);
     } catch (e) {
-      // 索引已存在，忽略
+      logError(`DownloadStore 创建分段索引失败: ${String(e)}`);
+      throw new Error(`DownloadStore 创建分段索引失败: ${String(e)}`);
     }
+    // 全部就绪后才发布实例：初始化中途失败时 checkInit 仍报未初始化，
+    // 不会让并发调用方拿到一个没建好表的库
+    this.rdbStore = store;
     logInfo('DownloadStore 初始化完成');
   }
 
@@ -145,7 +211,11 @@ export class DownloadStore {
       scheduled_at: task.scheduledAt,
       audio_url: task.audioUrl,
       mirror_urls: task.mirrorUrlsJson,
-      priority: task.priority
+      priority: task.priority,
+      artifact_paths: task.artifactPathsJson,
+      quality_key: task.qualityKey,
+      quality_bandwidth: task.qualityBandwidth,
+      quality_height: task.qualityHeight
     };
     // 清单正文只在确实持有它时才写，避免用空串覆盖库里已有的值
     if (includePlaylist) {
@@ -155,22 +225,26 @@ export class DownloadStore {
   }
 
   async insertTask(task: DownloadTaskInfo): Promise<void> {
-    const store: relationalStore.RdbStore = this.checkInit();
-    const values: relationalStore.ValuesBucket = DownloadStore.taskValues(task, true);
-    values['id'] = task.id;
-    values['url'] = task.url;
-    values['created_at'] = task.createdAt;
-    await store.insert(TABLE_TASK, values);
+    await this.enqueueTaskWrite(task.id, async () => {
+      const store: relationalStore.RdbStore = this.checkInit();
+      const values: relationalStore.ValuesBucket = DownloadStore.taskValues(task, true);
+      values['id'] = task.id;
+      values['url'] = task.url;
+      values['created_at'] = task.createdAt;
+      await store.insert(TABLE_TASK, values);
+    });
   }
 
   async updateTask(task: DownloadTaskInfo): Promise<void> {
-    const store: relationalStore.RdbStore = this.checkInit();
-    // 清单正文未从库里加载过时不要用空串覆盖掉原有的值
-    const includePlaylist: boolean = task.playlistLoaded || task.playlistText.length > 0;
-    const values: relationalStore.ValuesBucket = DownloadStore.taskValues(task, includePlaylist);
-    const predicates: relationalStore.RdbPredicates = new relationalStore.RdbPredicates(TABLE_TASK);
-    predicates.equalTo('id', task.id);
-    await store.update(values, predicates);
+    await this.enqueueTaskWrite(task.id, async () => {
+      const store: relationalStore.RdbStore = this.checkInit();
+      // 清单正文未从库里加载过时不要用空串覆盖掉原有的值
+      const includePlaylist: boolean = task.playlistLoaded || task.playlistText.length > 0;
+      const values: relationalStore.ValuesBucket = DownloadStore.taskValues(task, includePlaylist);
+      const predicates: relationalStore.RdbPredicates = new relationalStore.RdbPredicates(TABLE_TASK);
+      predicates.equalTo('id', task.id);
+      await store.update(values, predicates);
+    });
   }
 
   /**
@@ -179,15 +253,17 @@ export class DownloadStore {
    * downloaded_size 写真实落盘字节，续传时以它为准。
    */
   async updateHlsProgress(taskId: string, doneSegments: number, bytesDone: number): Promise<void> {
-    const store: relationalStore.RdbStore = this.checkInit();
-    const values: relationalStore.ValuesBucket = {
-      hls_done_segments: doneSegments,
-      hls_bytes_done: bytesDone,
-      downloaded_size: bytesDone
-    };
-    const predicates: relationalStore.RdbPredicates = new relationalStore.RdbPredicates(TABLE_TASK);
-    predicates.equalTo('id', taskId);
-    await store.update(values, predicates);
+    await this.enqueueTaskWrite(taskId, async () => {
+      const store: relationalStore.RdbStore = this.checkInit();
+      const values: relationalStore.ValuesBucket = {
+        hls_done_segments: doneSegments,
+        hls_bytes_done: bytesDone,
+        downloaded_size: bytesDone
+      };
+      const predicates: relationalStore.RdbPredicates = new relationalStore.RdbPredicates(TABLE_TASK);
+      predicates.equalTo('id', taskId);
+      await store.update(values, predicates);
+    });
   }
 
   /**
@@ -196,23 +272,35 @@ export class DownloadStore {
    * 让暂停响应粒度从 4MB 缩小到单个数据块、进度持久化到毫秒级。
    */
   async updateProgressBytes(taskId: string, bytes: number): Promise<void> {
-    const store: relationalStore.RdbStore = this.checkInit();
-    const values: relationalStore.ValuesBucket = {
-      downloaded_size: bytes
-    };
-    const predicates: relationalStore.RdbPredicates = new relationalStore.RdbPredicates(TABLE_TASK);
-    predicates.equalTo('id', taskId);
-    await store.update(values, predicates);
+    await this.enqueueTaskWrite(taskId, async () => {
+      const store: relationalStore.RdbStore = this.checkInit();
+      const values: relationalStore.ValuesBucket = {
+        downloaded_size: bytes
+      };
+      const predicates: relationalStore.RdbPredicates = new relationalStore.RdbPredicates(TABLE_TASK);
+      predicates.equalTo('id', taskId);
+      await store.update(values, predicates);
+    });
   }
 
   async deleteTask(taskId: string): Promise<void> {
-    const store: relationalStore.RdbStore = this.checkInit();
-    const taskPredicates: relationalStore.RdbPredicates = new relationalStore.RdbPredicates(TABLE_TASK);
-    taskPredicates.equalTo('id', taskId);
-    await store.delete(taskPredicates);
-    const segPredicates: relationalStore.RdbPredicates = new relationalStore.RdbPredicates(TABLE_SEGMENT);
-    segPredicates.equalTo('task_id', taskId);
-    await store.delete(segPredicates);
+    await this.enqueueTaskWrite(taskId, async () => {
+      const store: relationalStore.RdbStore = this.checkInit();
+      const taskPredicates: relationalStore.RdbPredicates = new relationalStore.RdbPredicates(TABLE_TASK);
+      taskPredicates.equalTo('id', taskId);
+      const segPredicates: relationalStore.RdbPredicates = new relationalStore.RdbPredicates(TABLE_SEGMENT);
+      segPredicates.equalTo('task_id', taskId);
+      // 任务行与分段行一个事务删完：中途失败/被杀不会留下孤儿分段或半删任务
+      store.beginTransaction();
+      try {
+        await store.delete(taskPredicates);
+        await store.delete(segPredicates);
+        store.commit();
+      } catch (e) {
+        store.rollBack();
+        throw e instanceof Error ? e : new Error('删除任务失败');
+      }
+    });
   }
 
   /** 按 id 取单个任务（含清单正文，HLS 启动前按需补读用） */
@@ -259,48 +347,73 @@ export class DownloadStore {
 
   /** 批量写分段（一个事务里写完，16 段不用 16 次单独提交） */
   async saveSegments(taskId: string, segments: SegmentInfo[]): Promise<void> {
-    const store: relationalStore.RdbStore = this.checkInit();
-    store.beginTransaction();
-    try {
-      for (const seg of segments) {
-        const values: relationalStore.ValuesBucket = {
-          task_id: taskId,
-          seg_index: seg.index,
-          start_pos: seg.start,
-          end_pos: seg.end,
-          downloaded: seg.downloaded,
-          status: seg.status,
-          fail_count: seg.failCount
-        };
-        await store.insert(TABLE_SEGMENT, values);
+    await this.enqueueTaskWrite(taskId, async () => {
+      const store: relationalStore.RdbStore = this.checkInit();
+      store.beginTransaction();
+      try {
+        for (const seg of segments) {
+          const values: relationalStore.ValuesBucket = {
+            task_id: taskId,
+            seg_index: seg.index,
+            start_pos: seg.start,
+            end_pos: seg.end,
+            downloaded: seg.downloaded,
+            status: seg.status,
+            fail_count: seg.failCount
+          };
+          await store.insert(TABLE_SEGMENT, values);
+        }
+        store.commit();
+      } catch (e) {
+        store.rollBack();
+        throw e instanceof Error ? e : new Error('写分段失败');
       }
-      store.commit();
-    } catch (e) {
-      store.rollBack();
-      throw e instanceof Error ? e : new Error('写分段失败');
-    }
+    });
   }
 
   async updateSegment(taskId: string, seg: SegmentInfo): Promise<void> {
-    const store: relationalStore.RdbStore = this.checkInit();
-    const values: relationalStore.ValuesBucket = {
-      downloaded: seg.downloaded,
-      status: seg.status,
-      fail_count: seg.failCount
-    };
-    const predicates: relationalStore.RdbPredicates = new relationalStore.RdbPredicates(TABLE_SEGMENT);
-    predicates.equalTo('task_id', taskId);
-    predicates.equalTo('seg_index', seg.index);
-    await store.update(values, predicates);
+    await this.enqueueTaskWrite(taskId, async () => {
+      const store: relationalStore.RdbStore = this.checkInit();
+      const values: relationalStore.ValuesBucket = {
+        downloaded: seg.downloaded,
+        status: seg.status,
+        fail_count: seg.failCount
+      };
+      const predicates: relationalStore.RdbPredicates = new relationalStore.RdbPredicates(TABLE_SEGMENT);
+      predicates.equalTo('task_id', taskId);
+      predicates.equalTo('seg_index', seg.index);
+      await store.update(values, predicates);
+    });
   }
 
-  /** 整任务的分段重置（远端文件变化后重下用） */
+  /** 整任务的分段重置（远端文件变化后重下用）：删旧+写新同一事务，
+   *  插入失败或进程中断不会把旧分段信息一起丢掉 */
   async resetSegments(taskId: string, segments: SegmentInfo[]): Promise<void> {
-    const store: relationalStore.RdbStore = this.checkInit();
-    const segPredicates: relationalStore.RdbPredicates = new relationalStore.RdbPredicates(TABLE_SEGMENT);
-    segPredicates.equalTo('task_id', taskId);
-    await store.delete(segPredicates);
-    await this.saveSegments(taskId, segments);
+    await this.enqueueTaskWrite(taskId, async () => {
+      const store: relationalStore.RdbStore = this.checkInit();
+      const segPredicates: relationalStore.RdbPredicates = new relationalStore.RdbPredicates(TABLE_SEGMENT);
+      segPredicates.equalTo('task_id', taskId);
+      store.beginTransaction();
+      try {
+        await store.delete(segPredicates);
+        for (const seg of segments) {
+          const values: relationalStore.ValuesBucket = {
+            task_id: taskId,
+            seg_index: seg.index,
+            start_pos: seg.start,
+            end_pos: seg.end,
+            downloaded: seg.downloaded,
+            status: seg.status,
+            fail_count: seg.failCount
+          };
+          await store.insert(TABLE_SEGMENT, values);
+        }
+        store.commit();
+      } catch (e) {
+        store.rollBack();
+        throw e instanceof Error ? e : new Error('重置分段失败');
+      }
+    });
   }
 
   async getSegments(taskId: string): Promise<SegmentInfo[]> {
@@ -323,6 +436,38 @@ export class DownloadStore {
         } while (resultSet.goToNextRow());
       }
       return segments;
+    } finally {
+      resultSet.close();
+    }
+  }
+
+  /** 一次取全部任务的分段（启动恢复用：免得几十个任务逐个查一遍），按 task_id 分组 */
+  async getAllSegments(): Promise<Map<string, SegmentInfo[]>> {
+    const store: relationalStore.RdbStore = this.checkInit();
+    const predicates: relationalStore.RdbPredicates = new relationalStore.RdbPredicates(TABLE_SEGMENT);
+    predicates.orderByAsc('task_id');
+    predicates.orderByAsc('seg_index');
+    const resultSet: relationalStore.ResultSet = await store.query(
+      predicates, ['task_id', 'seg_index', 'start_pos', 'end_pos', 'downloaded', 'status', 'fail_count']);
+    const byTask: Map<string, SegmentInfo[]> = new Map<string, SegmentInfo[]>();
+    try {
+      if (resultSet.goToFirstRow()) {
+        do {
+          const taskId: string = resultSet.getString(0);
+          const seg: SegmentInfo = new SegmentInfo(
+            resultSet.getLong(1), resultSet.getLong(2), resultSet.getLong(3));
+          seg.downloaded = resultSet.getLong(4);
+          seg.status = resultSet.getLong(5) as SegmentStatus;
+          seg.failCount = resultSet.getLong(6);
+          let list: SegmentInfo[] | undefined = byTask.get(taskId);
+          if (list === undefined) {
+            list = [];
+            byTask.set(taskId, list);
+          }
+          list.push(seg);
+        } while (resultSet.goToNextRow());
+      }
+      return byTask;
     } finally {
       resultSet.close();
     }
@@ -384,6 +529,24 @@ export class DownloadStore {
     const priorityCol: number = resultSet.getColumnIndex('priority');
     if (priorityCol >= 0) {
       task.priority = resultSet.getLong(priorityCol);
+    }
+    // 成品文件路径数组 JSON（转码/合并后的产物等），按列名读，老库缺列保持默认 '[]'
+    const artifactCol: number = resultSet.getColumnIndex('artifact_paths');
+    if (artifactCol >= 0) {
+      task.artifactPathsJson = resultSet.getString(artifactCol) ?? '[]';
+    }
+    // 已选画质标识/码率/高度：老库缺列或存的是 NULL 时保持默认 ''/0，不当成已选画质
+    const qualityKeyCol: number = resultSet.getColumnIndex('quality_key');
+    if (qualityKeyCol >= 0 && !resultSet.isColumnNull(qualityKeyCol)) {
+      task.qualityKey = resultSet.getString(qualityKeyCol);
+    }
+    const qualityBandwidthCol: number = resultSet.getColumnIndex('quality_bandwidth');
+    if (qualityBandwidthCol >= 0 && !resultSet.isColumnNull(qualityBandwidthCol)) {
+      task.qualityBandwidth = resultSet.getLong(qualityBandwidthCol);
+    }
+    const qualityHeightCol: number = resultSet.getColumnIndex('quality_height');
+    if (qualityHeightCol >= 0 && !resultSet.isColumnNull(qualityHeightCol)) {
+      task.qualityHeight = resultSet.getLong(qualityHeightCol);
     }
     if (withPlaylist) {
       task.playlistText = resultSet.getString(24) ?? '';

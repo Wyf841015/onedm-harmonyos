@@ -40,6 +40,7 @@
 import fs from '@ohos.file.fs';
 import util from '@ohos.util';
 import { logInfo, logWarn } from '../utils/Logger';
+import { readFullyExact, writeTextFully } from '../utils/FsIo';
 
 export class BrowserGateHosts {
   /** 已确认标记（探针实证，见文件头 r555 注） */
@@ -76,8 +77,45 @@ export class BrowserGateHosts {
 
   /** 从 URL 取 host 键（hostname 小写）；解析不出返回空串。 */
   static hostOf(url: string): string {
-    const m: RegExpExecArray | null = /^https?:\/\/([^\/:?#]+)/i.exec(url);
-    return m ? m[1].toLowerCase() : '';
+    const schemeEnd: number = url.indexOf('://');
+    if (schemeEnd < 0) {
+      return '';
+    }
+    const scheme: string = url.substring(0, schemeEnd).toLowerCase();
+    if (scheme !== 'http' && scheme !== 'https') {
+      return '';
+    }
+    const rest: string = url.substring(schemeEnd + 3);
+    let end: number = rest.length;
+    for (const sep of ['/', '?', '#']) {
+      const at: number = rest.indexOf(sep);
+      if (at >= 0 && at < end) {
+        end = at;
+      }
+    }
+    let authority: string = rest.substring(0, end);
+    const atSign: number = authority.lastIndexOf('@');
+    if (atSign >= 0) {
+      authority = authority.substring(atSign + 1);
+    }
+    if (authority.startsWith('[')) {
+      // IPv6 字面量：取括号内地址，括号后只能是空或 :端口
+      const close: number = authority.indexOf(']');
+      if (close <= 1) {
+        return '';
+      }
+      const tail: string = authority.substring(close + 1);
+      if (tail.length > 0 && !tail.startsWith(':')) {
+        return '';
+      }
+      return authority.substring(1, close).toLowerCase();
+    }
+    const colon: number = authority.indexOf(':');
+    const host: string = colon >= 0 ? authority.substring(0, colon) : authority;
+    if (host.length === 0 || host.indexOf(' ') >= 0) {
+      return '';
+    }
+    return host.toLowerCase();
   }
 
   static isMarked(host: string): boolean {
@@ -197,7 +235,7 @@ export class BrowserGateHosts {
       let buf: ArrayBuffer;
       try {
         buf = new ArrayBuffer(stat.size);
-        fs.readSync(f.fd, buf);
+        readFullyExact(f.fd, buf);
       } finally {
         fs.closeSync(f);
       }
@@ -292,12 +330,26 @@ export class BrowserGateHosts {
         fetchRoute[host] = ts;
       });
       const root: Record<string, Object> = { 'version': 2, 'hosts': hosts, 'pending': pending, 'playlistRoute': route, 'playlistFetchRoute': fetchRoute };
-      const f: fs.File = fs.openSync(BrowserGateHosts.filePath,
-        fs.OpenMode.CREATE | fs.OpenMode.TRUNC | fs.OpenMode.READ_WRITE);
+      // 写同目录临时文件、完整写入关闭后原子替换，写入失败/进程中断不破坏原有记录
+      const tmpPath: string = `${BrowserGateHosts.filePath}.tmp`;
       try {
-        fs.writeSync(f.fd, JSON.stringify(root));
-      } finally {
-        fs.closeSync(f);
+        const f: fs.File = fs.openSync(tmpPath,
+          fs.OpenMode.CREATE | fs.OpenMode.TRUNC | fs.OpenMode.READ_WRITE);
+        try {
+          writeTextFully(f.fd, JSON.stringify(root));
+        } finally {
+          fs.closeSync(f);
+        }
+        fs.renameSync(tmpPath, BrowserGateHosts.filePath);
+      } catch (e) {
+        try {
+          if (fs.accessSync(tmpPath)) {
+            fs.unlinkSync(tmpPath);
+          }
+        } catch (cleanupError) {
+          logWarn(`浏览器门：host 临时文件清理失败: ${(cleanupError as Error).message}`);
+        }
+        throw e as Error;
       }
     } catch (e) {
       logWarn(`浏览器门：host 标记落盘失败（本进程内仍生效）: ${(e as Error).message}`);

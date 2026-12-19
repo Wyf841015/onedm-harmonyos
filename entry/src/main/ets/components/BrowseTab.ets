@@ -8,6 +8,7 @@
 import { Theme } from '../services/Theme';
 import { NavStore } from '../services/NavStore';
 import { SettingsStore } from '../services/SettingsStore';
+import { tryRouteShareUrl } from '../services/ShareRoute';
 import { uiMaterial } from '@kit.ArkUI';
 
 @Component
@@ -128,11 +129,21 @@ export struct BrowseTab {
     return (this.themeTick >= 0 && Theme.isDark()) ? '#66B2FF' : '#007AFF';
   }
 
+  private themeBackground(): string { return this.themeTick >= 0 ? Theme.background() : Theme.background(); }
+  private themeText(): string { return this.themeTick >= 0 ? Theme.text() : Theme.text(); }
+  private themeMuted(): string { return this.themeTick >= 0 ? Theme.muted() : Theme.muted(); }
+  private themeGlass(): string { return this.themeTick >= 0 ? Theme.glass() : Theme.glass(); }
+  private themeBorder(): string { return this.themeTick >= 0 ? Theme.controlBorder() : Theme.controlBorder(); }
+
   /** 提交搜索：空输入进浏览器首页；否则按设置解析（网址直开 / 关键词走搜索引擎） */
   private goSearch(): void {
     const text: string = this.query.trim();
     if (text.length === 0) {
       NavStore.push('BrowserLite');
+      return;
+    }
+    if (tryRouteShareUrl(text)) {
+      this.query = '';
       return;
     }
     const url: string = SettingsStore.getInstance().resolveAddressInput(text);
@@ -151,7 +162,7 @@ export struct BrowseTab {
           SymbolGlyph($r('sys.symbol.moon_fill')).fontSize(30).fontColor(['#9334E6'])
           Row() {
             Text('S').fontSize(30).fontWeight(FontWeight.Bold).fontColor('#9334E6')
-            Text('earch').fontSize(30).fontWeight(FontWeight.Bold).fontColor(Theme.text())
+            Text('earch').fontSize(30).fontWeight(FontWeight.Bold).fontColor(this.themeText())
           }
         }.alignItems(VerticalAlign.Center)
 
@@ -174,10 +185,10 @@ export struct BrowseTab {
         // 「搜索」钮的蓝身份色一字未动（r481 起配色跟随主题，浅色值不变）
         Toggle({ type: ToggleType.Button, isOn: $$this.searchToggleOn }) {
           Row({ space: 8 }) {
-            SymbolGlyph($r('sys.symbol.magnifyingglass')).fontSize(16).fontColor([Theme.muted()])
+            SymbolGlyph($r('sys.symbol.magnifyingglass')).fontSize(16).fontColor([this.themeMuted()])
             TextInput({ placeholder: '搜索全网资源', text: this.query })
               .layoutWeight(1).height(44).backgroundColor(Color.Transparent).border({ width: 0 })
-              .fontColor(Theme.text()).placeholderColor(Theme.muted())
+              .fontColor(this.themeText()).placeholderColor(this.themeMuted())
               .onChange((v: string) => {
                 this.query = v;
               })
@@ -193,9 +204,9 @@ export struct BrowseTab {
           }.padding({ left: 16, right: 8 }).width('100%').height(44)
         }.height(44).borderRadius(22).margin({ left: 24, right: 24 })
         .selectedColor(Color.Transparent)
-        .backgroundColor(this.startBtnMaterialSupported ? Color.Transparent : Theme.glass())
+        .backgroundColor(this.startBtnMaterialSupported ? Color.Transparent : this.themeGlass())
         .backgroundBlurStyle(this.startBtnMaterialSupported ? BlurStyle.NONE : BlurStyle.Thin)
-        .border({ width: this.startBtnMaterialSupported ? 0 : 1, color: Theme.controlBorder() })
+        .border({ width: this.startBtnMaterialSupported ? 0 : 1, color: this.themeBorder() })
         .systemMaterial(this.currentStartBtnMaterial())
         .onChange(() => {
           this.searchToggleOn = false;
@@ -204,13 +215,13 @@ export struct BrowseTab {
         // 历史记录 / 我的收藏
         Row({ space: 12 }) {
           Toggle({ type: ToggleType.Button, isOn: $$this.historyToggleOn }) {
-            Text('历史记录').fontSize(15).fontColor(Theme.text())
+            Text('历史记录').fontSize(15).fontColor(this.themeText())
           }.layoutWeight(1).height(44).borderRadius(22).margin(0)
             // r476：同 ⋯ 钮——Toggle 承载原地真材质，不支持时回落玻璃配方
             // r479：selectedColor 透明 + isOn $$ 绑定，防选中蓝残留（类头注）
-            .backgroundColor(this.startBtnMaterialSupported ? Color.Transparent : Theme.glass())
+            .backgroundColor(this.startBtnMaterialSupported ? Color.Transparent : this.themeGlass())
             .backgroundBlurStyle(this.startBtnMaterialSupported ? BlurStyle.NONE : BlurStyle.Thin)
-            .border({ width: this.startBtnMaterialSupported ? 0 : 1, color: Theme.controlBorder() })
+            .border({ width: this.startBtnMaterialSupported ? 0 : 1, color: this.themeBorder() })
             .systemMaterial(this.currentStartBtnMaterial())
             .selectedColor(Color.Transparent)
             .onChange((isOn: boolean) => {
@@ -220,13 +231,13 @@ export struct BrowseTab {
               }
             })
           Toggle({ type: ToggleType.Button, isOn: $$this.favToggleOn }) {
-            Text('我的收藏').fontSize(15).fontColor(Theme.text())
+            Text('我的收藏').fontSize(15).fontColor(this.themeText())
           }.layoutWeight(1).height(44).borderRadius(22).margin(0)
             // r476：同 ⋯ 钮——Toggle 承载原地真材质，不支持时回落玻璃配方
             // r479：selectedColor 透明 + isOn $$ 绑定，防选中蓝残留（类头注）
-            .backgroundColor(this.startBtnMaterialSupported ? Color.Transparent : Theme.glass())
+            .backgroundColor(this.startBtnMaterialSupported ? Color.Transparent : this.themeGlass())
             .backgroundBlurStyle(this.startBtnMaterialSupported ? BlurStyle.NONE : BlurStyle.Thin)
-            .border({ width: this.startBtnMaterialSupported ? 0 : 1, color: Theme.controlBorder() })
+            .border({ width: this.startBtnMaterialSupported ? 0 : 1, color: this.themeBorder() })
             .systemMaterial(this.currentStartBtnMaterial())
             .selectedColor(Color.Transparent)
             .onChange((isOn: boolean) => {
@@ -237,6 +248,6 @@ export struct BrowseTab {
             })
         }.padding({ left: 24, right: 24 }).width('100%')
       }.layoutWeight(1).justifyContent(FlexAlign.Center).width('100%')
-    }.width('100%').height('100%').backgroundColor(Theme.background())
+    }.width('100%').height('100%').backgroundColor(this.themeBackground())
   }
 }

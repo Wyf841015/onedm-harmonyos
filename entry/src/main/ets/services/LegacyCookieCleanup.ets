@@ -22,8 +22,9 @@ const KEY_DONE: string = 'google_session_purged_r494';
 export class LegacyCookieCleanup {
   /** 域名是否属于要清理的两域（含子域；fetchAllCookies 给的 domain 可能带前导点） */
   private static isTargetDomain(domain: string): boolean {
-    const d: string = domain.toLowerCase();
-    return d.indexOf('youtube.com') >= 0 || d.indexOf('google.com') >= 0;
+    const d: string = (domain.startsWith('.') ? domain.substring(1) : domain).toLowerCase();
+    return d === 'youtube.com' || d.endsWith('.youtube.com') ||
+      d === 'google.com' || d.endsWith('.google.com');
   }
 
   /**
@@ -48,6 +49,8 @@ export class LegacyCookieCleanup {
       }
       let found: number = 0;
       let tried: number = 0;
+      let failed: number = 0;
+      let failedCookies: number = 0;
       for (const c of all) {
         if (!c || !LegacyCookieCleanup.isTargetDomain(c.domain)) {
           continue;
@@ -55,32 +58,61 @@ export class LegacyCookieCleanup {
         found++;
         const domain: string = c.domain.startsWith('.') ? c.domain.substring(1) : c.domain;
         if (domain.length === 0) {
+          failedCookies++;
           continue;
         }
-        const path: string = c.path && c.path.length > 0 ? c.path : '/';
+        const isHostCookie: boolean = c.name.startsWith('__Host-');
+        const path: string = isHostCookie ? '/' : (c.path && c.path.length > 0 ? c.path : '/');
         const url: string = `https://${domain}/`;
-        // 两种形态都写：带 Domain 属性的（域 cookie）与不带的（主机 cookie），
-        // 哪种与原始存储形态对上哪种生效，另一条只是写一个立即过期的空值，无副作用。
-        const withDomain: string =
-          `${c.name}=; Expires=Thu, 01 Jan 1970 00:00:00 GMT; Path=${path}; Domain=${c.domain.startsWith('.') ? c.domain : '.' + domain}`;
-        const hostOnly: string =
-          `${c.name}=; Expires=Thu, 01 Jan 1970 00:00:00 GMT; Path=${path}`;
-        try {
-          webview.WebCookieManager.configCookieSync(url, withDomain, false, true);
-          tried++;
-        } catch (e) {
-          logWarn(`LegacyCookieCleanup expire(domain) ${c.name} 失败: ${(e as Error).message}`);
+        const triedBefore: number = tried;
+        // __Host- 前缀禁止 Domain 属性且 Path 必须为 /，只写主机形态；
+        // 其余两种形态都写，哪种与原始存储形态对上哪种生效。均带 Secure，
+        // 否则 __Secure-/__Host- 前缀 cookie 会因前缀约束拒绝过期写入。
+        if (!isHostCookie) {
+          const withDomain: string =
+            `${c.name}=; Expires=Thu, 01 Jan 1970 00:00:00 GMT; Path=${path}; Domain=${c.domain.startsWith('.') ? c.domain : '.' + domain}; Secure`;
+          try {
+            webview.WebCookieManager.configCookieSync(url, withDomain, false, true);
+            tried++;
+          } catch (e) {
+            failed++;
+            logWarn(`LegacyCookieCleanup expire(domain) ${c.name} 失败: ${(e as Error).message}`);
+          }
         }
+        const hostOnly: string =
+          `${c.name}=; Expires=Thu, 01 Jan 1970 00:00:00 GMT; Path=${path}; Secure`;
         try {
           webview.WebCookieManager.configCookieSync(url, hostOnly, false, true);
           tried++;
         } catch (e) {
+          failed++;
           logWarn(`LegacyCookieCleanup expire(host) ${c.name} 失败: ${(e as Error).message}`);
         }
+        if (tried === triedBefore) {
+          failedCookies++;
+        }
+      }
+      // 复核：重新枚举确认残留；复核失败不置标记，下次启动重试。
+      let remaining: number = 0;
+      try {
+        const after: webview.WebHttpCookie[] = await webview.WebCookieManager.fetchAllCookies(false);
+        for (const c of after) {
+          if (c && LegacyCookieCleanup.isTargetDomain(c.domain)) {
+            remaining++;
+          }
+        }
+      } catch (e) {
+        logWarn(`LegacyCookieCleanup 复核枚举失败（下次启动重试）: ${(e as Error).message}`);
+        return;
+      }
+      // 一条都没真正写出去（全部失败）时不置完成标记，下次启动重试。
+      if (found > 0 && tried === 0 && failedCookies >= found) {
+        logWarn(`LegacyCookieCleanup 清理未执行（下次启动重试） cookies=${found} tried=${tried} failed=${failed} failedCookies=${failedCookies} remaining=${remaining}`);
+        return;
       }
       await prefs.put(KEY_DONE, true);
       await prefs.flush();
-      logInfo(`LegacyCookieCleanup 一次性清理完成 cookies=${found} tried=${tried}`);
+      logInfo(`LegacyCookieCleanup 一次性清理完成 cookies=${found} tried=${tried} failed=${failed} failedCookies=${failedCookies} remaining=${remaining}`);
     } catch (e) {
       logWarn(`LegacyCookieCleanup 执行失败: ${(e as Error).message}`);
     }

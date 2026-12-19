@@ -200,7 +200,11 @@ import { SettingsStore, DEFAULT_USER_AGENT } from '../services/SettingsStore';
 import { PublicDownloadDir } from '../services/PublicDownloadDir';
 import { MediaHelper } from '../services/MediaHelper';
 import { logInfo, logWarn } from '../utils/Logger';
-import { buildFtpUri, sanitizeFileName } from '../utils/UrlUtils';
+import { buildFtpUri, formatSize, hostOf, sanitizeFileName } from '../utils/UrlUtils';
+import { PageMediaCandidate, PageMediaProbe } from '../services/PageMediaProbe';
+import { readFully, writeTextFully } from '../utils/FsIo';
+import { QualityOption } from '../services/QualityProbe';
+import { redactUrlForLog } from '../utils/Logger';
 import util from '@ohos.util';
 import { MediaConverter } from '../services/MediaConverter';
 import { DownloadEngine } from '../services/DownloadEngine';
@@ -366,6 +370,7 @@ var SA=window.SourceBuffer;
 if(SA&&SA.prototype&&SA.prototype.appendBuffer){
 var oa=SA.prototype.appendBuffer;
 SA.prototype.appendBuffer=function(dt){
+var __ret=oa.apply(this,arguments);
 try{
 var p=window.__mseProbe;
 p.n++;
@@ -381,9 +386,9 @@ var m0='';try{m0=this.mimeType||'';}catch(e2){}
 p.tracks[tk]=m0;
 }
 /* r614：拷进普通数组（drain 侧用 slice，不能用 subarray）；最多 1200 片防内存爆 */
-if(p.chunks.length<1200){
-try{p.chunks.push({b:Array.prototype.slice.call(new Uint8Array(dt)),t:tk});}catch(e){}
-}
+if(p.chunks.length<1200&&(p.cachedBytes||0)+dt.byteLength<=268435456){
+try{p.chunks.push({b:Array.prototype.slice.call(new Uint8Array(dt)),t:tk});p.cachedBytes=(p.cachedBytes||0)+dt.byteLength;}catch(e){}
+}else{p.overflow=1;}
 }
 if(!p.mime){try{if(this.mimeType)p.mime=this.mimeType;}catch(e){}}
 if(p.heads.length<3&&dt&&dt.byteLength>12){
@@ -392,7 +397,7 @@ for(var z=0;z<12;z++){h+=('0'+u[z].toString(16)).slice(-2);}
 p.heads.push(h);
 }
 }catch(e){}
-return oa.apply(this,arguments);
+return __ret;
 };
 }
 }
@@ -428,31 +433,33 @@ return JSON.stringify(out);
  * 每次至多取 40 片（约 1.8MB 原始 → 2.4MB base64），控制单次 runJavaScript 回传体积。
  */
 const YT_SABR_DRAIN_SCRIPT: string = `(function(){
-/* r615：每轮把当前缓存的全部分片取走并清空缓存（取走即 splice），
-   避免长视频几千片撑爆 JS 数组和单次 JSON 回传体积。gtotal 是累计取走片数，
-   remaining=0 表示当前无新片（不代表视频结束，播放推进后还会有新片进来）。 */
-var o={gtotal:0,remaining:0,parts:[]};
+/* r751/593残余(440)：分批回传——只窥视队首一批（至多 64 片）并打批次号，
+   Ark 侧落盘成功后回 ACK 才从缓存移除；失败/丢包下轮原样重取，不丢片。 */
+var o={gtotal:0,remaining:0,batch:-1,overflow:0,parts:[]};
 try{
 var p=window.__mseProbe;
 if(!p||!p.chunks){return JSON.stringify(o);}
 var chunks=p.chunks;
 o.gtotal=window.__sabGTotal||0;
-var batch=chunks.splice(0,chunks.length);
+o.overflow=p.overflow?1:0;
+if(window.__sabPendingBatch===undefined||window.__sabPendingBatch===null){
+window.__sabPendingBatch={id:(window.__sabBatchSeq=(window.__sabBatchSeq||0)+1),n:Math.min(chunks.length,64)};
+}
+var pend=window.__sabPendingBatch;
+o.batch=pend.id;
+var batch=chunks.slice(0,pend.n);
 for(var k=0;k<batch.length;k++){
 var it=batch[k];
 var b='';
 try{
 var u=it.b;var CH=0x8000;
 for(var z=0;z<u.length;z+=CH){
-/* r614：u 是普通数组（非 Uint8Array），没有 subarray，必须用 slice。 */
 b+=String.fromCharCode.apply(null,u.slice(z,z+CH));
 }
 b=btoa(b);
 }catch(e){b='';}
 o.parts.push({t:it.t||'t0',m:it.m||'',b:b});
 }
-window.__sabGTotal=(window.__sabGTotal||0)+batch.length;
-o.gtotal=window.__sabGTotal;
 o.remaining=chunks.length;
 }catch(e){}
 return JSON.stringify(o);
@@ -563,7 +570,9 @@ const DOUYIN_POLL_SCRIPT: string = `(function(){var v='';var hv=0;var dmusic='';
   `try{var a3=im2.getAttribute('data-original');if(a3){cand.push(a3);}}catch(e){}` +
   `try{var a1=im2.getAttribute('src');if(a1){cand.push(a1);}}catch(e){}` +
   `try{if(im2.currentSrc){cand.push(im2.currentSrc);}}catch(e){}` +
-  `var hasClean=false;for(var cj=0;cj<cand.length;cj++){var cl=cand[cj].toLowerCase();` +
+  `var hasClean=false;for(var cj=0;cj<cand.length;cj++){var cu=cand[cj];if(cu.indexOf('//')===0){cu='https:'+cu;}` +
+  `var cl=cu.toLowerCase();if(cu.indexOf('http')!==0||cl.indexOf('avatar')>=0){continue;}` +
+  `var cok=false;for(var ch=0;ch<cdns.length;ch++){if(cl.indexOf(cdns[ch])>=0){cok=true;break;}}if(!cok){continue;}` +
   `if(cl.indexOf('tplv-dy-water')<0&&cl.indexOf('-water-v')<0){hasClean=true;break;}}` +
   `for(var n=0;n<cand.length;n++){var uu=cand[n];if(uu.indexOf('//')===0){uu='https:'+uu;}` +
   `if(uu.indexOf('http')!==0){continue;}var low=uu.toLowerCase();if(low.indexOf('avatar')>=0){continue;}` +
@@ -635,7 +644,7 @@ const DOUYIN_POLL_SCRIPT: string = `(function(){var v='';var hv=0;var dmusic='';
   `var low=u.toLowerCase();var w=0;var si=low.indexOf('dy-shrink:');` +
   `if(si>=0){var wn='';var ci=si+10;while(ci<low.length&&low.charAt(ci)>='0'&&low.charAt(ci)<='9'){wn+=low.charAt(ci);ci++;}if(wn){w=parseInt(wn,10);}}` +
   `if(low.indexOf('dy-water')>=0||low.indexOf('tplv-dy-water')>=0){w=w-100000;}` +
-  `if(w>bestW){bestW=w;best=u;}}return best;};` +
+  `if(!best||w>bestW){bestW=w;best=u;}}return best;};` +
   `var playOf=function(rec){if(!rec||typeof rec!=='object'){return '';}` +
   `var pas=[rec.play_addr,rec.play_addr_h264,rec.play_addr_bytevc1,rec.download_addr,rec];` +
   `for(var pai=0;pai<pas.length;pai++){var pa=pas[pai];` +
@@ -655,19 +664,18 @@ const DOUYIN_POLL_SCRIPT: string = `(function(){var v='';var hv=0;var dmusic='';
   `var direct=[imo.live_url,imo.video_url,imo.motion_url,imo.live_photo_url,imo.live_video_url,imo.dynamic_url];` +
   `for(var di=0;di<direct.length;di++){if(typeof direct[di]==='string'&&direct[di].indexOf('http')===0&&!isAud(direct[di])){return direct[di];}}` +
   `return '';};` +
-  `var detail=null;var detailScore=-1;var seen=[];var queue=[];` +
+  `var detail=null;var detailScore=-1;var seen=(typeof WeakSet!=='undefined')?new WeakSet():null;var queue=[];` +
   `for(var ri=0;ri<roots.length;ri++){queue.push({o:roots[ri],d:0});}` +
-  `var budget=6000;` +
-  `while(queue.length>0&&budget>0){budget--;var node=queue.shift();var o=node.o;` +
-  `if(!o||typeof o!=='object'||node.d>14){continue;}var dup=false;` +
-  `for(var si2=0;si2<seen.length;si2++){if(seen[si2]===o){dup=true;break;}}if(dup){continue;}seen.push(o);` +
+  `var budget=6000;var qHead=0;` +
+  `while(qHead<queue.length&&budget>0){budget--;var node=queue[qHead++];var o=node.o;` +
+  `if(!o||typeof o!=='object'||node.d>14){continue;}if(seen){if(seen.has(o)){continue;}seen.add(o);}` +
   `if(!Array.isArray(o)){var aid=''+(o.aweme_id||o.awemeId||'');` +
   `var hasImgs=Array.isArray(o.images)&&o.images.length>0;` +
   `var hasVid=!!(o.video&&typeof o.video==='object'&&(o.video.play_addr||o.video.bit_rate));` +
-  `if(hasImgs||hasVid){var score=0;if(curId&&aid===curId){score+=100;}if(hasImgs){score+=o.images.length;}` +
+  `if(hasImgs||hasVid){if(curId&&aid&&aid!==curId){}else{var score=0;if(curId&&aid===curId){score+=100;}if(hasImgs){score+=o.images.length;}` +
   `if(hasVid){score+=10;}if(o.desc){score+=1;}` +
-  `if(score>detailScore){detailScore=score;detail=o;}}}` +
-  `for(var k in o){try{var child=o[k];if(child&&typeof child==='object'){queue.push({o:child,d:node.d+1});}}catch(e){}}}` +
+  `if(score>detailScore){detailScore=score;detail=o;}}}}` +
+  `for(var k in o){try{var child=o[k];if(child&&typeof child==='object'&&queue.length<12000){queue.push({o:child,d:node.d+1});}}catch(e){}}}` +
   `if(detail){if(typeof detail.aweme_type==='number'){atype=detail.aweme_type;}` +
   `if(!title&&detail.desc){title=''+detail.desc;}if(!desc&&detail.desc){desc=''+detail.desc;}` +
   `if(detail.live_photo||detail.is_live_photo||detail.live_photo_type||detail.is_live||detail.live_video_type){liveHint=1;}` +
@@ -712,7 +720,6 @@ const DOUYIN_TAP_SCRIPT: string = `(function(){try{` +
   `try{target.dispatchEvent(new PointerEvent('pointerdown',opts));}catch(e){}` +
   `try{target.dispatchEvent(new MouseEvent('mousedown',opts));}catch(e){}` +
   `try{target.dispatchEvent(new MouseEvent('mouseup',opts));}catch(e){}` +
-  `try{target.dispatchEvent(new MouseEvent('click',opts));}catch(e){}` +
   `try{target.click();}catch(e){}` +
   `return 'tapped';}catch(e){return 'err';}})()`;
 
@@ -1457,6 +1464,43 @@ function spCleanObjectId(url: string): string {
   return id;
 }
 
+/**
+ * 593修复(1690/3100)：实况标志真值判定——false/0/null/'false'/空串不算实况，
+ * 非空对象/非零数/true/非空字符串才算（字段存在≠实况）。
+ */
+function spLiveFieldTruthy(value: Object | undefined): boolean {
+  if (value === undefined || value === null) {
+    return false;
+  }
+  if (typeof value === 'boolean') {
+    return value as boolean;
+  }
+  if (typeof value === 'number') {
+    return Number.isFinite(value as number) && (value as number) !== 0;
+  }
+  if (typeof value === 'string') {
+    const text: string = (value as string).trim().toLowerCase();
+    return text.length > 0 && text !== 'false' && text !== '0' && text !== 'null';
+  }
+  if (Array.isArray(value)) {
+    return (value as Object[]).length > 0;
+  }
+  return Object.keys(value as Record<string, Object>).length > 0;
+}
+
+/** 抖音候选文件主名（去扩展名与 _序号，标题兜底） */
+function spDouyinCandidateStem(candidates: ShareCandidate[], title: string): string {
+  for (const c of candidates) {
+    if (c.fileName.length > 0) {
+      const stem: string = c.fileName.replace(/(?:_[0-9]+)?\.[^.]+$/, '');
+      if (stem.length > 0) {
+        return stem;
+      }
+    }
+  }
+  return title;
+}
+
 /** r398/r641：从 video / bit_rate 记录里取播放地址（play_addr 及 h264/bytevc1/download 变体、直挂 url_list/uri） */
 function spLivePlayUrl(rec: Record<string, Object>): string {
   const keys: string[] = ['play_addr', 'play_addr_h264', 'play_addr_bytevc1', 'download_addr'];
@@ -1504,6 +1548,9 @@ function spLiveFromImage(img: Record<string, Object>): string {
     'live_photo_info', 'livePhoto', 'motion', 'dynamic', 'live'];
   for (const key of boxes) {
     const raw: Object | undefined = img[key];
+    if (!spLiveFieldTruthy(raw)) {
+      continue;
+    }
     if (typeof raw === 'string' && (raw as string).startsWith('http')) {
       const clean: string = ShareParser.sanitizeDouyinPlayUrl(raw as string);
       if (clean.length > 0) {
@@ -2013,13 +2060,44 @@ export struct NewDownloadDialog {
   url: string = '';
   fileName: string = '';
   mode: string = 'url';
-  onConfirm: (url: string, fileName: string) => void = () => {};
+  /** 返回非空字符串 = 平台链接，转入同弹窗解析段（值为解析链接）；
+   * 返回空 = 本轮已处理/校验失败，留在编辑段。同一 CustomDialog 内
+   * 切换内容、链接输入框不销毁不转移焦点，键盘全程由用户手动控制 */
+  onConfirm: (url: string, fileName: string) => Promise<string> =
+    async (url: string, fileName: string): Promise<string> => '';
+  /** 解析段回调（宿主 HomeTab 提供，与独立解析弹窗同口径） */
+  onParseShare: (text: string) => Promise<boolean> =
+    async (text: string): Promise<boolean> => false;
+  registerWebExtractor: (fn: (url: string) => Promise<ShareParseResult>) => void = () => {};
+  registerXhsWebExtractor: (fn: (url: string) => Promise<ShareParseResult>) => void = () => {};
+  registerTwWebExtractor: (fn: (url: string) => Promise<ShareParseResult>) => void = () => {};
+  registerYtWebExtractor: (fn: (url: string) => Promise<ShareParseResult>) => void = () => {};
+  /** 解析成功后取结果切候选段 */
+  onShareResultReady: () => ShareParseResult | null = () => null;
+  onDownloadOne: (index: number) => boolean = (index: number): boolean => false;
+  onDownloadAll: () => boolean[] = (): boolean[] => [];
+  onDownloadSelected: (indices: number[]) => boolean[] =
+    (indices: number[]): boolean[] => [];
+  /** 创建中取消/超时：调用方作废本轮探测代次，迟到结果不再弹窗建任务 */
+  onCancelCreate: () => void = () => {};
   onDismiss: () => void = () => {};
   @State localUrl: string = '';
   @State localFileName: string = '';
   /** r339：FTP 模式的用户名/密码（其余模式不用） */
   @State localUser: string = '';
   @State localPass: string = '';
+  /** r751：提交后忙碌文案（防重复点开始下载） */
+  @State busyText: string = '';
+  /** 同弹窗三段：edit 编辑 / parse 解析 / result 候选，链接输入框恒挂载 */
+  @State stage: string = 'edit';
+  @State parseUrl: string = '';
+  @State parseResult: ShareParseResult | null = null;
+  /** 创建轮次令牌：取消/超时/关窗后递增，迟到完成不再复位新一轮状态 */
+  private createToken: number = 0;
+  private createTimer: number = -1;
+  /** 开始嗅探自动收键盘（官方 TextInputController.stopEditing） */
+  private urlInputController: TextInputController = new TextInputController();
+  private fileNameInputController: TextInputController = new TextInputController();
 
   aboutToAppear(): void {
     this.localUrl = this.url;
@@ -2027,28 +2105,95 @@ export struct NewDownloadDialog {
   }
 
   aboutToDisappear(): void {
+    this.createToken++;
+    if (this.createTimer >= 0) {
+      clearTimeout(this.createTimer);
+      this.createTimer = -1;
+    }
     this.onDismiss();
   }
 
   /** r434：「开始下载」的提交逻辑（原行内钮 onClick 原样搬入，FTP 拼址
    * 校验与 onConfirm 回调不变） */
-  private confirmStart(): void {
+  private async confirmStart(): Promise<void> {
+    if (this.busyText.length > 0) {
+      // 创建中再点 = 取消本轮：复位按钮可改链接重试，调用方作废探测代次
+      this.createToken++;
+      if (this.createTimer >= 0) {
+        clearTimeout(this.createTimer);
+        this.createTimer = -1;
+      }
+      this.busyText = '';
+      logInfo('新建下载已取消（用户点按取消）');
+      this.onCancelCreate();
+      promptAction.showToast({ message: '已取消创建' });
+      return;
+    }
+    let submitUrl: string = this.localUrl;
     if (this.mode === 'ftp') {
       const uri: string = buildFtpUri(this.localUrl, this.localUser, this.localPass);
       if (uri.length === 0) {
         promptAction.showToast({ message: '请输入有效的 ftp:// 地址（需包含文件名）' });
         return;
       }
-      this.onConfirm(uri, this.localFileName);
-      return;
+      submitUrl = uri;
     }
-    this.onConfirm(this.localUrl, this.localFileName);
+    // 开始嗅探/解析：自动收起输入法；弹窗 keyboardAvoidMode NONE
+    // 位置固定，键盘收起前后不跳变。失败改链接手动点输入框再弹。
+    this.urlInputController.stopEditing();
+    this.fileNameInputController.stopEditing();
+    const token: number = ++this.createToken;
+    this.busyText = '正在创建…（点按取消）';
+    logInfo(`新建下载提交 mode=${this.mode}`);
+    // 全链路总超时 30 秒：探测/解析任一环挂起都不再无限转圈，
+    // 超时复位按钮并作废本轮代次，迟到结果被调用方丢弃
+    this.createTimer = setTimeout(() => {
+      if (token !== this.createToken) {
+        return;
+      }
+      this.createToken++;
+      this.createTimer = -1;
+      this.busyText = '';
+      logWarn('新建下载超时（30秒未完成，已复位可重试）');
+      this.onCancelCreate();
+      promptAction.showToast({ message: '创建超时，请检查网络后重试' });
+    }, 30000);
+    try {
+      const toParseUrl: string = await this.onConfirm(submitUrl, this.localFileName);
+      if (token === this.createToken && toParseUrl.length > 0) {
+        // 同弹窗内切解析段：不关窗、不转移焦点，键盘不动（手动控制）
+        this.parseUrl = toParseUrl;
+        this.stage = 'parse';
+        logInfo('新建下载同弹窗切解析段（键盘已自动收起）');
+      }
+    } catch (e) {
+      if (token === this.createToken) {
+        logWarn(`新建下载异常: ${(e as Error).message}`);
+        promptAction.showToast({ message: `新建下载失败: ${(e as Error).message}` });
+      }
+    } finally {
+      if (token === this.createToken) {
+        if (this.createTimer >= 0) {
+          clearTimeout(this.createTimer);
+          this.createTimer = -1;
+        }
+        // 校验失败/探测失败等未关窗路径也复位，不再卡「正在创建…」
+        this.busyText = '';
+      }
+    }
   }
 
   build() {
     Column({ space: 8 }) {
-      Text(this.mode === 'm3u8' ? '新建 M3U8 下载' : (this.mode === 'ftp' ? '新建 FTP 下载' : '新建下载')).fontSize(18).fontWeight(FontWeight.Bold).fontColor(Theme.text())
-      TextInput({ placeholder: this.mode === 'm3u8' ? 'M3U8 链接' : (this.mode === 'ftp' ? 'ftp://服务器/路径/文件' : '下载链接'), text: this.localUrl }).height(44).borderRadius(22).padding({ left: 16, right: 16 })
+      Text(this.stage === 'parse' ? '解析分享链接' :
+        (this.mode === 'm3u8' ? '新建 M3U8 下载' : (this.mode === 'ftp' ? '新建 FTP 下载' : '新建下载')))
+        .fontSize(18).fontWeight(FontWeight.Bold).fontColor(Theme.text())
+      TextInput({ placeholder: this.mode === 'm3u8' ? 'M3U8 链接' : (this.mode === 'ftp' ? 'ftp://服务器/路径/文件' : '下载链接'), text: this.localUrl, controller: this.urlInputController }).height(44).borderRadius(22).padding({ left: 16, right: 16 })
+        .id('newDownloadUrlInput')
+        // 打开自动获焦弹输入法（官方 defaultFocus+enableKeyboardOnFocus）；
+        // 开始嗅探时 confirmStart 显式 stopEditing 收起，弹窗位置固定不变
+        .defaultFocus(true)
+        .enableKeyboardOnFocus(true)
         .height(40)
         .backgroundColor(Theme.isDark() ? '#262629' : '#F2F3F5')
         .borderRadius(20)
@@ -2057,7 +2202,7 @@ export struct NewDownloadDialog {
         .onChange((v: string) => {
           this.localUrl = v;
         })
-      if (this.mode === 'ftp') {
+      if (this.stage === 'edit' && this.mode === 'ftp') {
         TextInput({ placeholder: '用户名（可空 = 匿名）', text: this.localUser }).height(44).borderRadius(22).padding({ left: 16, right: 16 })
           .height(40)
           .backgroundColor(Theme.isDark() ? '#262629' : '#F2F3F5')
@@ -2078,7 +2223,9 @@ export struct NewDownloadDialog {
             this.localPass = v;
           })
       }
-      TextInput({ placeholder: '文件名（空 = 自动）', text: this.localFileName }).height(44).borderRadius(22).padding({ left: 16, right: 16 })
+      // 编辑段常驻挂载仅显隐：切段销毁持焦按钮/输入框会失焦收键盘
+      Column({ space: 8 }) {
+      TextInput({ placeholder: '文件名（空 = 自动）', text: this.localFileName, controller: this.fileNameInputController }).height(44).borderRadius(22).padding({ left: 16, right: 16 })
         .height(40)
         .backgroundColor(Theme.isDark() ? '#262629' : '#F2F3F5')
         .borderRadius(20)
@@ -2092,21 +2239,290 @@ export struct NewDownloadDialog {
       // systemMaterial + glass + BlurStyle.Thin + 描边）；全宽、高 56、
       // 圆角 28，提交走 confirmStart 原样。r439 起居中弹窗内原样保留。
       // r290：「取消」按钮已按用户要求删除，取消走点弹窗外/侧滑（autoCancel 默认开）
-      Button('开始下载')
+      Button(this.busyText.length > 0 ? this.busyText : '开始下载')
         .border({ width: 1, color: Theme.controlBorder() })
         .systemMaterial(Theme.material())
         .width('100%').height(56).borderRadius(28)
         .fontSize(15)
         .backgroundColor(Theme.glass()).backgroundBlurStyle(BlurStyle.Thin)
         .fontColor($r('sys.color.font_primary'))
+        .focusable(false)
         .onClick(() => {
           this.confirmStart();
         })
+      }
+      .visibility(this.stage === 'edit' ? Visibility.Visible : Visibility.None)
+      if (this.stage !== 'edit') {
+        ShareParsePanel({
+          initialText: this.parseUrl,
+          autoParse: true,
+          embedded: true,
+          embeddedText: this.localUrl,
+          onParse: this.onParseShare,
+          registerWebExtractor: this.registerWebExtractor,
+          registerXhsWebExtractor: this.registerXhsWebExtractor,
+          registerTwWebExtractor: this.registerTwWebExtractor,
+          registerYtWebExtractor: this.registerYtWebExtractor,
+          onRequestClose: () => {
+            const r: ShareParseResult | null = this.onShareResultReady();
+            if (r !== null) {
+              this.parseResult = r;
+              this.stage = 'result';
+              logInfo('新建下载同弹窗切候选段');
+            }
+          },
+          onDismiss: () => {}
+        })
+        .visibility(this.stage === 'parse' ? Visibility.Visible : Visibility.None)
+      }
+      if (this.stage === 'result' && this.parseResult !== null) {
+        ShareResultPanel({
+          embedded: true,
+          result: this.parseResult as ShareParseResult,
+          onDownloadOne: this.onDownloadOne,
+          onDownloadAll: this.onDownloadAll,
+          onDownloadSelected: this.onDownloadSelected,
+          onRequestClose: () => {
+            this.controller?.close();
+          },
+          onDismiss: () => {}
+        })
+      }
     }
     .padding(16)
     .width('100%')
     // r439：撤 r435 的根不透明卡面底——那是为底页材质透入蓝污点铺的，
     // 退回居中弹窗后窗口自带卡面，不再需要（解析弹窗同处理）。
+  }
+}
+
+/**
+ * r751：下载前画质确认弹窗——每档一行（label + subLabel 标大小/码率/时长），
+ * 同组（groupKey 相同）互斥单选、不同组可多选（音频时长/标题多选同走此路）；
+ * errorText 非空时顶部显示失败原因，底部钮变 fallbackText（仍按最高档下载）。
+ * 勾选后点「开始下载（N）」经 onPick 回传下标，取消经 onCancel 通知调用方
+ * 作废本轮探测；不留假按钮。
+ */
+@CustomDialog
+export struct QualitySelectDialog {
+  controller?: CustomDialogController;
+  title: string = '选择画质';
+  options: QualityOption[] = [];
+  noteText: string = '';
+  errorText: string = '';
+  fallbackText: string = '仍按原始档下载';
+  fallbackHint: string = '可以仍按原始画质下载，或取消后改链接重试';
+  onPick: (indices: number[]) => void = (indices: number[]): void => {};
+  onCancel: () => void = (): void => {};
+  onDismiss: () => void = (): void => {};
+  @State selectedIndices: number[] = [0];
+  @State creating: boolean = false;
+
+  aboutToAppear(): void {
+    // 默认勾每组首档（最高档/首个候选）
+    const picked: number[] = [];
+    const seenGroups: Set<string> = new Set<string>();
+    for (let i: number = 0; i < this.options.length; i++) {
+      const group: string = this.groupOf(i);
+      if (!seenGroups.has(group)) {
+        seenGroups.add(group);
+        picked.push(i);
+      }
+    }
+    this.selectedIndices = picked;
+  }
+
+  aboutToDisappear(): void {
+    this.onDismiss();
+  }
+
+  private groupOf(index: number): string {
+    if (index < 0 || index >= this.options.length) {
+      return `item-${index}`;
+    }
+    const key: string = this.options[index].groupKey;
+    return key.length > 0 ? key : `item-${index}`;
+  }
+
+  private groupCount(): number {
+    const groups: Set<string> = new Set<string>();
+    for (let i: number = 0; i < this.options.length; i++) {
+      groups.add(this.groupOf(i));
+    }
+    return groups.size;
+  }
+
+  private isSelected(index: number): boolean {
+    return this.selectedIndices.includes(index);
+  }
+
+  private isAllSelected(): boolean {
+    return this.options.length > 0 &&
+      this.selectedIndices.length >= this.groupCount() &&
+      this.selectedIndices.length >= this.options.length;
+  }
+
+  /** 点一行：同组互斥（选它踢同组其它），已选再点取消 */
+  private toggleIndex(index: number): void {
+    if (this.creating) {
+      return;
+    }
+    if (this.isSelected(index)) {
+      this.selectedIndices = this.selectedIndices.filter((i: number) => i !== index);
+      return;
+    }
+    const group: string = this.groupOf(index);
+    const next: number[] = this.selectedIndices.filter(
+      (i: number) => this.groupOf(i) !== group);
+    next.push(index);
+    next.sort((a: number, b: number) => a - b);
+    this.selectedIndices = next;
+  }
+
+  /** 全选/全不选：全选时每组只取首档（同组互斥不破） */
+  private toggleAll(): void {
+    if (this.creating) {
+      return;
+    }
+    if (this.selectedIndices.length > 0 && this.isAllSelected()) {
+      this.selectedIndices = [];
+      return;
+    }
+    if (this.selectedIndices.length >= this.groupCount() && this.groupCount() > 1) {
+      this.selectedIndices = [];
+      return;
+    }
+    const picked: number[] = [];
+    const seenGroups: Set<string> = new Set<string>();
+    for (let i: number = 0; i < this.options.length; i++) {
+      const group: string = this.groupOf(i);
+      if (!seenGroups.has(group)) {
+        seenGroups.add(group);
+        picked.push(i);
+      }
+    }
+    this.selectedIndices = picked;
+  }
+
+  /** 按内容估算列表高：长文件名/长副标题行更高，避免单档时行被压扁截断 */
+  private listHeight(): number {
+    let total: number = 0;
+    for (const option of this.options) {
+      let row: number = 52;
+      if (option.label.length > 24) {
+        row += 20;
+      }
+      if (option.subLabel.length > 0) {
+        row += option.subLabel.length > 26 ? 34 : 18;
+      }
+      total += row + 4;
+    }
+    return Math.min(Math.max(total, 72), 400);
+  }
+
+  private confirmPick(): void {
+    if (this.creating) {
+      return;
+    }
+    this.creating = true;
+    const picked: number[] = this.selectedIndices.slice();
+    if (picked.length === 0 && this.errorText.length > 0) {
+      picked.push(0);
+    }
+    this.onPick(picked);
+    this.controller?.close();
+  }
+
+  @Builder
+  private optionRow(index: number) {
+    Row({ space: 10 }) {
+      SymbolGlyph(this.isSelected(index) ? $r('sys.symbol.checkmark_circle_fill') :
+        $r('sys.symbol.circle')).fontSize(22)
+        .fontColor([this.isSelected(index) ? '#007AFF' : Theme.muted()])
+      Column({ space: 2 }) {
+        Text(this.options[index].label).fontSize(15).fontColor(Theme.text())
+          .maxLines(2).textOverflow({ overflow: TextOverflow.Ellipsis }).width('100%')
+        if (this.options[index].subLabel.length > 0) {
+          // 副标题含分辨率/大小/时长，允许换行完整显示，不再单行截断
+          Text(this.options[index].subLabel).fontSize(12).fontColor(Theme.muted())
+            .maxLines(3).textOverflow({ overflow: TextOverflow.Ellipsis }).width('100%')
+            .lineHeight(16)
+        }
+      }.layoutWeight(1).alignItems(HorizontalAlign.Start)
+      Text(this.isSelected(index) ? '✓ 已选' : '选择').fontSize(13)
+        .fontColor(this.isSelected(index) ? '#007AFF' : Theme.muted())
+        .flexShrink(0).maxLines(1)
+    }.width('100%').padding({ left: 8, right: 18, top: 10, bottom: 10 })
+    .borderRadius(12)
+    .backgroundColor(this.isSelected(index) ? 'rgba(0,122,255,0.10)' : Color.Transparent)
+    .onClick(() => {
+      this.toggleIndex(index);
+    })
+  }
+
+  build() {
+    Column({ space: 10 }) {
+      Text(this.title).fontSize(18).fontWeight(FontWeight.Bold).fontColor(Theme.text())
+        .maxLines(2).textOverflow({ overflow: TextOverflow.Ellipsis }).width('100%')
+      if (this.noteText.length > 0) {
+        Text(this.noteText).fontSize(12).fontColor(Theme.muted()).width('100%')
+          .lineHeight(16)
+      }
+      if (this.errorText.length > 0) {
+        Text(this.errorText).fontSize(13).fontColor(Color.Red).width('100%')
+        Text(this.fallbackHint).fontSize(12).fontColor(Theme.muted()).width('100%')
+      }
+      if (this.options.length > 1) {
+        Row() {
+          Text(`已选 ${this.selectedIndices.length} / ${this.options.length}`)
+            .fontSize(13).fontColor(Theme.muted()).layoutWeight(1)
+          Button(this.selectedIndices.length >= this.groupCount() ? '全不选' : '全选')
+            .border({ width: 1, color: Theme.controlBorder() })
+            .systemMaterial(Theme.material()).padding({ left: 14, right: 14 })
+            .height(32).borderRadius(16).fontSize(13)
+            .backgroundColor(Theme.glass()).backgroundBlurStyle(BlurStyle.Thin)
+            .fontColor($r('sys.color.font_primary'))
+            .onClick(() => {
+              this.toggleAll();
+            })
+        }.width('100%')
+      }
+      List({ space: 4 }) {
+        ForEach(this.options, (option: QualityOption, i: number) => {
+          ListItem() {
+            this.optionRow(i)
+          }
+        }, (option: QualityOption, i: number) => `${i}-${option.key}`)
+      }
+      .width('100%')
+      .height(this.listHeight())
+      .scrollBar(BarState.Auto)
+      .scrollBarWidth(4)
+      Row({ space: 10 }) {
+        Button('取消').border({ width: 1, color: Theme.controlBorder() })
+          .systemMaterial(Theme.material()).layoutWeight(1).height(48).borderRadius(24)
+          .fontSize(15).backgroundColor(Theme.glass()).backgroundBlurStyle(BlurStyle.Thin)
+          .fontColor(Theme.text())
+          .onClick(() => {
+            this.onCancel();
+            this.controller?.close();
+          })
+        Button(this.creating ? '正在创建…' :
+          (this.errorText.length > 0 ? this.fallbackText :
+            `开始下载（${this.selectedIndices.length}）`))
+          .border({ width: 1, color: Theme.controlBorder() })
+          .systemMaterial(Theme.material()).layoutWeight(2).height(48).borderRadius(24)
+          .fontSize(15).backgroundColor(Theme.glass()).backgroundBlurStyle(BlurStyle.Thin)
+          .fontColor($r('sys.color.font_primary'))
+          .enabled(!this.creating &&
+            (this.selectedIndices.length > 0 || this.errorText.length > 0))
+          .onClick(() => {
+            this.confirmPick();
+          })
+      }.width('100%')
+    }
+    .padding(16)
+    .width('100%')
   }
 }
 
@@ -2149,12 +2565,22 @@ export struct NewDownloadDialog {
  * 把分享页跑起来，轮询 DOM 读 video / img 地址，成功后照旧走 onParse 的成功通道。
  * r315：Web 改常驻挂载 + 单控制器长期持有，加载时序对齐 NavWebFetcher（见文件头）。
  */
-@CustomDialog
-export struct ShareParseDialog {
-  controller?: CustomDialogController;
+@Component
+export struct ShareParsePanel {
   /** r491：调用方预填文案（外部分享分流带进来的链接原文）；非空时以它为准、
    * 不再读剪贴板预填（见 aboutToAppear） */
   initialText: string = '';
+  /** r751：预填后自动解析（外部分享/平台链接转入时） */
+  autoParse: boolean = false;
+  /** 嵌入新建下载弹窗时为 true：不渲染自己的标题/输入框（宿主链接输入框
+   * 全程挂载、焦点不转移，键盘不自动收起也不自动弹出，用户手动控制），
+   * 只留隐藏 Web + 解析钮；成功经 onRequestClose 通知宿主切候选段 */
+  embedded: boolean = false;
+  /** 嵌入形态的受控链接文本（宿主输入框当前值，失败改链接后重试用新值） */
+  @Watch('onEmbeddedTextChanged') @Prop embeddedText: string = '';
+  /** 解析成功请求关闭/切段（独立弹窗=关窗，嵌入=宿主切候选段） */
+  onRequestClose: () => void = () => {};
+  private autoParseTried: boolean = false;
   onParse: (text: string) => Promise<boolean> = async (text: string): Promise<boolean> => false;
   /** r313：弹窗把自己的 Web 提取函数注册给调用方（入参是跟跳后的最终分享地址） */
   registerWebExtractor: (fn: (url: string) => Promise<ShareParseResult>) => void = () => {};
@@ -2168,7 +2594,11 @@ export struct ShareParseDialog {
   @State localText: string = '';
   /** r505：本次打开是否已发起剪贴板预填（只发起一次；r507 起首次读空内部重试一次，见 prefillFromClipboard） */
   private clipboardPrefillTried: boolean = false;
+  private clipboardPrefillTimer: number = -1;
+  private clipboardPrefillDisposed: boolean = false;
   @State parsing: boolean = false;
+  /** 开始解析自动收键盘（官方 TextInputController.stopEditing） */
+  private parseInputController: TextInputController = new TextInputController();
   /** r313：抖音提取中才为 true（r315 起 Web 常驻挂载，此标志只表提取状态） */
   @State webActive: boolean = false;
   /**
@@ -2230,6 +2660,11 @@ export struct ShareParseDialog {
   private webLastPageEndUrl: string = '';
   /** r338：本次提取是否已跑过 cleanapi 换图（每次提取至多一次） */
   private webCleanApiDone: boolean = false;
+  /** 593残余(2763)：cleanapi 会话代次+在途请求+待拒绝回调——关弹窗可取消请求，
+   * 迟到响应按代次丢弃、不再兑现已退出弹窗 */
+  private webCleanApiGen: number = 0;
+  private webCleanApiRequest: http.HttpRequest | null = null;
+  private webPendingReject: ((e: Error) => void) | null = null;
   /** r496：目标地址本身就是视频作品（路径带 /video/）——与 pageType / video
    * 元素共同决定是否走 12 秒渲染等待上限（图文轨不走，见 pollDouyinWeb 末尾） */
   private webExpectVideo: boolean = false;
@@ -2274,6 +2709,10 @@ export struct ShareParseDialog {
    * 共用同一个常驻 Web / 控制器；弹窗一次只解析一个链接，两轨不会同时跑。
    */
   private xhsSettled: boolean = true;
+  private xhsExtractGen: number = 0;
+  private xhsDeadlineGen: number = 0;
+  private xhsFirstRenderAt: number = 0;
+  private xhsSoftLimitMs: number = 12000;
   private xhsResolve: ((r: ShareParseResult) => void) | null = null;
   private xhsReject: ((e: Error) => void) | null = null;
   private xhsStartAt: number = 0;
@@ -2308,6 +2747,7 @@ export struct ShareParseDialog {
   // ---- r506 推特 Web 轨状态（与小红书轨同构；三轨共用同一 Web，同一时刻只有一轨在跑） ----
   /** 是否已收尾（初值 true 表示未在跑，防回调误触发） */
   private twSettled: boolean = true;
+  private twExtractGen: number = 0;
   private twResolve: ((r: ShareParseResult) => void) | null = null;
   private twReject: ((e: Error) => void) | null = null;
   private twStartAt: number = 0;
@@ -2347,6 +2787,20 @@ export struct ShareParseDialog {
   private twSettleBest: boolean = false;
   // ---- r605 YouTube 年龄门 Web 轨状态（与前四轨共用同一 Web / 控制器，同一时刻只一轨在跑） ----
   private ytSettled: boolean = true;
+  private ytExtractGen: number = 0;
+  private ytMseFirstSeenAt: number = 0;
+  private ytSabrTrackMimes: Map<string, string> = new Map<string, string>();
+  private ytSabrPendingBatch: number = -1;
+  private ytSabrPendingDoneParts: Set<number> = new Set<number>();
+  private ytSabrGen: number = 0;
+  private ytSabrFinalizing: boolean = false;
+  private ytSabrDrainPromise: Promise<void> | null = null;
+  private ytSabrOverflow: boolean = false;
+  private ytSabrRegisterNote: string = '';
+  private ytSabrHardTimer: number = -1;
+  private ytSabrTitle: string = '';
+  private ytSabrFinalizePaths: Set<string> = new Set<string>();
+  private ytSabrIncomplete: boolean = false;
   private ytResolve: ((r: ShareParseResult) => void) | null = null;
   private ytReject: ((e: Error) => void) | null = null;
   private ytStartAt: number = 0;
@@ -2432,14 +2886,29 @@ export struct ShareParseDialog {
   /** r500：在途翻页后是否已补点过一次（唤醒新 slide 的播放器） */
   private xhsTurnTapped: boolean = false;
 
+  private onEmbeddedTextChanged(): void {
+    if (this.embedded && !this.parsing) {
+      this.localText = this.embeddedText;
+    }
+  }
+
   aboutToAppear(): void {
     this.registerWebExtractor((url: string): Promise<ShareParseResult> => this.extractDouyinViaWeb(url));
     this.registerXhsWebExtractor((url: string): Promise<ShareParseResult> => this.extractXhsViaWeb(url));
     this.registerTwWebExtractor((url: string): Promise<ShareParseResult> => this.extractTwViaWeb(url));
     this.registerYtWebExtractor((url: string): Promise<ShareParseResult> => this.extractYtViaWeb(url));
+    // 独立形态输入框 defaultFocus 打开自动弹键盘（autoParse 除外）；
+    // 嵌入形态宿主链接框已获焦，切段不转移焦点。
+    if (this.embedded && this.embeddedText.length > 0) {
+      this.localText = this.embeddedText;
+    }
     // r491：调用方给了预填文案（外部分享）就直接用，不读剪贴板
     if (this.initialText.length > 0) {
       this.localText = this.initialText;
+      if (this.autoParse && !this.autoParseTried) {
+        this.autoParseTried = true;
+        this.submitParse();
+      }
       return;
     }
     this.prefillFromClipboard();
@@ -2463,6 +2932,67 @@ export struct ShareParseDialog {
    * empty 隔 600ms 重试一次（同一次打开最多读两次），首读空落
    * `prefill retry reason=empty attempt=1`、次读仍空落 skip 时带
    * attempt=2，两次结果都有据可查；has-text / no-link 不重试。 */
+  /** 解析轮次令牌：取消/超时后递增，迟到结果不再关窗/弹错 */
+  private parseToken: number = 0;
+
+  /** 提交解析（593修复 5497：onParse 抛错/拒绝也复位 parsing；
+   * 解析中再点 = 取消；全链路 45 秒总超时，各源串行等待不再无限挂起） */
+  private async submitParse(): Promise<void> {
+    if (this.parsing) {
+      this.parseToken++;
+      this.parsing = false;
+      logInfo('分享解析已取消（用户点按取消）');
+      promptAction.showToast({ message: '已取消解析' });
+      return;
+    }
+    const text: string = this.localText.trim();
+    if (text.length === 0) {
+      promptAction.showToast({ message: '请先粘贴分享链接' });
+      return;
+    }
+    // 开始解析：自动收起输入法，弹窗位置固定不跳变；
+    // 失败改链接手动点输入框才再弹键盘。
+    this.parseInputController.stopEditing();
+    const token: number = ++this.parseToken;
+    this.parsing = true;
+    logInfo('分享解析提交（键盘已自动收起）');
+    let timerId: number = -1;
+    const timeoutPromise: Promise<boolean> = new Promise<boolean>(
+      (resolve: (value: boolean) => void) => {
+        timerId = setTimeout(() => {
+          resolve(false);
+        }, 45000);
+      });
+    try {
+      const raced: Promise<boolean> = Promise.race([
+        this.onParse(text).then((ok: boolean): boolean => ok),
+        timeoutPromise.then((): boolean => {
+          throw new Error('解析超时，请检查网络后重试');
+        })]);
+      const ok: boolean = await raced;
+      if (token !== this.parseToken) {
+        return;
+      }
+      if (ok) {
+        this.onRequestClose();
+      }
+    } catch (e) {
+      if (token !== this.parseToken) {
+        return;
+      }
+      const msg: string = (e as Error).message;
+      logWarn(`分享解析未完成: ${msg}`);
+      promptAction.showToast({ message: msg.length > 0 ? msg : '解析失败，请重试' });
+    } finally {
+      if (timerId >= 0) {
+        clearTimeout(timerId);
+      }
+      if (token === this.parseToken) {
+        this.parsing = false;
+      }
+    }
+  }
+
   private prefillFromClipboard(): void {
     if (this.clipboardPrefillTried) {
       return;
@@ -2512,10 +3042,13 @@ export struct ShareParseDialog {
 
   /** r507：读到空（或读失败）：第一次隔 600ms 重试，第二次按原口径落 skip（带 attempt 数） */
   private onPrefillEmpty(attempt: number): void {
-    if (attempt < 2) {
+    if (attempt < 2 && !this.clipboardPrefillDisposed) {
       logInfo(`ParseDialog clipboard prefill retry reason=empty attempt=${attempt}`);
-      setTimeout(() => {
-        this.readClipboardForPrefill(attempt + 1);
+      this.clipboardPrefillTimer = setTimeout(() => {
+        this.clipboardPrefillTimer = -1;
+        if (!this.clipboardPrefillDisposed) {
+          this.readClipboardForPrefill(attempt + 1);
+        }
       }, 600);
     } else {
       logInfo(`ParseDialog clipboard prefill skip reason=empty attempt=${attempt}`);
@@ -2523,6 +3056,27 @@ export struct ShareParseDialog {
   }
 
   aboutToDisappear(): void {
+    this.clipboardPrefillDisposed = true;
+    if (this.clipboardPrefillTimer >= 0) {
+      clearTimeout(this.clipboardPrefillTimer);
+      this.clipboardPrefillTimer = -1;
+    }
+    // 593残余(2763)：cleanapi 在途请求随关弹窗取消，待拒绝回调静默兑现
+    this.webCleanApiGen++;
+    if (this.webCleanApiRequest !== null) {
+      try {
+        this.webCleanApiRequest.destroy();
+      } catch (e) {
+        // 请求已结束
+      }
+      this.webCleanApiRequest = null;
+    }
+    if (this.webPendingReject !== null) {
+      const pendingReject: (e: Error) => void = this.webPendingReject;
+      this.webPendingReject = null;
+      pendingReject(new Error(''));
+    }
+    this.closeSabrTrackFds();
     // 解析中被点外侧关掉：先把提取收尾（静默拒绝，调用方不弹 toast），再走原 onDismiss
     if (!this.webSettled) {
       this.settleDouyinWeb(null, new Error(''), 'dialog-closed');
@@ -2806,6 +3360,8 @@ export struct ShareParseDialog {
     // 交付前改结果时先扣住这一步（承诺不兑现，弹窗就关不了——与 r334 的交付
     // 扣留同一机制），换图收尾或放弃后才执行；不走换图时与旧版逐步一致。
     const deliver = (): void => {
+      this.webPendingReject = null;
+      this.webCleanApiRequest = null;
       try {
         this.webController.stop();
       } catch (e) {
@@ -2829,7 +3385,9 @@ export struct ShareParseDialog {
         return;
       }
       this.webCleanApiDone = true;
-      this.runCleanApi(workId, result, deliver);
+      this.webPendingReject = rej;
+      const gen: number = ++this.webCleanApiGen;
+      this.runCleanApi(workId, result, deliver, gen);
       return;
     }
     // r541：失败兜底——page-error（墙页）/ timeout 收尾时，用作品 id 补发
@@ -2846,7 +3404,9 @@ export struct ShareParseDialog {
       const rescueId: string = this.cleanApiWorkId();
       if (rescueId.length > 0) {
         this.webCleanApiDone = true;
-        this.runCleanApiRescue(rescueId, deliver, res);
+        this.webPendingReject = rej;
+        const gen: number = ++this.webCleanApiGen;
+        this.runCleanApiRescue(rescueId, deliver, res, gen);
         return;
       }
     }
@@ -2886,7 +3446,7 @@ export struct ShareParseDialog {
    * 按 spCleanApiApply 的口径换成干净版；任何失败原样交付。恰落一行
    * cleanapi 日志，请求对象用完即销毁，交付至多等这一枪的超时。
    */
-  private async runCleanApi(id: string, result: ShareParseResult, deliver: () => void): Promise<void> {
+  private async runCleanApi(id: string, result: ShareParseResult, deliver: () => void, gen: number = 0): Promise<void> {
     // r623：换图只动图片候选——并存视频/背景音乐单独保留，全量重建时
     // 拼回尾部，不被 detail 图集整体替换吞掉。
     const imageCandidates: ShareCandidate[] = [];
@@ -2909,6 +3469,7 @@ export struct ShareParseDialog {
     let liveText: string = '-';
     let fullText: string = '0';
     const request: http.HttpRequest = http.createHttp();
+    this.webCleanApiRequest = request;
     try {
       const options: http.HttpRequestOptions = {
         method: http.RequestMethod.GET,
@@ -2919,6 +3480,9 @@ export struct ShareParseDialog {
       };
       const response: http.HttpResponse = await request.request(
         `https://www.douyin.com/aweme/v1/web/aweme/detail/?aweme_id=${id}&aid=6383`, options);
+      if (gen !== 0 && gen !== this.webCleanApiGen) {
+        return;
+      }
       statusText = `${response.responseCode}`;
       const body: string = typeof response.result === 'string' ? response.result as string : '';
       let root: Object | null = null;
@@ -3007,7 +3571,9 @@ export struct ShareParseDialog {
       }
     }
     logInfo(`ShareParse cleanapi final resources video=${fVideo} image=${fImage} audio=${fAudio}`);
-    deliver();
+    if (gen === 0 || gen === this.webCleanApiGen) {
+      deliver();
+    }
   }
 
   /**
@@ -3020,13 +3586,14 @@ export struct ShareParseDialog {
    * 兑现原失败。通道被风控 403 时救不回，属抖音侧限制，如实落日志。
    */
   private async runCleanApiRescue(id: string, deliver: () => void,
-    res: ((r: ShareParseResult) => void) | null): Promise<void> {
+    res: ((r: ShareParseResult) => void) | null, gen: number = 0): Promise<void> {
     let statusText: string = 'err';
     let codeText: string = '-';
     let built: ShareParseResult | null = null;
     let detail: Record<string, Object> | null = null;
     let rescueBgmUrl: string = '';
     const request: http.HttpRequest = http.createHttp();
+    this.webCleanApiRequest = request;
     try {
       const options: http.HttpRequestOptions = {
         method: http.RequestMethod.GET,
@@ -3182,6 +3749,9 @@ export struct ShareParseDialog {
     return new Promise<ShareParseResult>((resolve: (r: ShareParseResult) => void,
       reject: (e: Error) => void) => {
       this.xhsSettled = false;
+      const xhsGen: number = ++this.xhsExtractGen;
+      this.xhsFirstRenderAt = 0;
+      this.xhsSoftLimitMs = 12000;
       this.xhsResolve = resolve;
       this.xhsReject = reject;
       this.xhsStartAt = Date.now();
@@ -3217,13 +3787,30 @@ export struct ShareParseDialog {
       logInfo(`ShareParseWeb xhs start url=${url} id=${spXhsNoteId(url)} ua=desktop`);
       this.tryStartXhsLoad();
       this.xhsPollTimer = setInterval(() => {
-        this.pollXhsWeb();
+        if (xhsGen === this.xhsExtractGen) {
+          this.pollXhsWeb();
+        }
       }, 500);
-      this.xhsDeadlineTimer = setTimeout(() => {
-        this.logXhsRenderHit('timeout', 0, this.xhsSawRender ? 'no-media' : 'no-render');
-        this.settleXhsWeb(null, new Error(XHS_WEB_FAIL_MESSAGE), 'timeout');
-      }, 15000);
+      this.resetXhsDeadline(xhsGen);
     });
+  }
+
+  /** 小红书总截止（重）设定：软限随首帧渲染顺延，代次不符不生效 */
+  private resetXhsDeadline(gen: number): void {
+    if (this.xhsDeadlineTimer >= 0) {
+      clearTimeout(this.xhsDeadlineTimer);
+      this.xhsDeadlineTimer = -1;
+    }
+    const deadlineGen: number = ++this.xhsDeadlineGen;
+    const base: number = this.xhsFirstRenderAt > 0 ? this.xhsFirstRenderAt : this.xhsStartAt;
+    const waitMs: number = Math.max(3000, base + this.xhsSoftLimitMs + 3000 - Date.now());
+    this.xhsDeadlineTimer = setTimeout(() => {
+      if (gen !== this.xhsExtractGen || deadlineGen !== this.xhsDeadlineGen) {
+        return;
+      }
+      this.logXhsRenderHit('timeout', 0, this.xhsSawRender ? 'no-media' : 'no-render');
+      this.settleXhsWeb(null, new Error(XHS_WEB_FAIL_MESSAGE), 'timeout');
+    }, waitMs);
   }
 
   /** r498：发出小红书目标导航（只发一次；控制器还没挂上时等 onControllerAttached 补发，与抖音同口径） */
@@ -3551,6 +4138,7 @@ export struct ShareParseDialog {
       this.twResolve = resolve;
       this.twReject = reject;
       this.twSettled = false;
+      const twGen: number = ++this.twExtractGen;
       this.twStartAt = Date.now();
       this.twTargetUrl = url;
       this.twLoadIssued = false;
@@ -3584,7 +4172,9 @@ export struct ShareParseDialog {
       logInfo(`ShareParseWeb tw start url=${url} id=${spTwTweetId(url)} ua=browser`);
       this.tryStartTwLoad();
       this.twPollTimer = setInterval(() => {
-        this.pollTwWeb();
+        if (twGen === this.twExtractGen) {
+          this.pollTwWeb();
+        }
       }, 500);
       this.twDeadlineTimer = setTimeout(() => {
         if (!this.twSettled) {
@@ -3684,6 +4274,23 @@ export struct ShareParseDialog {
       this.ytResolve = resolve;
       this.ytReject = reject;
       this.ytSettled = false;
+      const ytGen: number = ++this.ytExtractGen;
+      this.ytSabrGen = ytGen;
+      this.ytMseFirstSeenAt = 0;
+      this.ytSabrTrackMimes.clear();
+      this.ytSabrPendingBatch = -1;
+      this.ytSabrPendingDoneParts.clear();
+      this.ytSabrFinalizing = false;
+      this.ytSabrDrainPromise = null;
+      this.ytSabrOverflow = false;
+      this.ytSabrRegisterNote = '';
+      this.ytSabrTitle = '';
+      this.ytSabrFinalizePaths.clear();
+      this.ytSabrIncomplete = false;
+      if (this.ytSabrHardTimer >= 0) {
+        clearTimeout(this.ytSabrHardTimer);
+        this.ytSabrHardTimer = -1;
+      }
       this.ytStartAt = Date.now();
       this.ytTargetUrl = url;
       this.ytLoadIssued = false;
@@ -3731,10 +4338,12 @@ export struct ShareParseDialog {
       this.tryStartYtLoad();
       // 页面自身 pageEnd 会触发一轮轮询；这里加定时兜底，防 pageEnd 早于脚本数据就绪
       this.ytPollTimer = setInterval(() => {
-        this.pollYtWeb();
+        if (ytGen === this.ytExtractGen) {
+          this.pollYtWeb();
+        }
       }, 700);
       this.ytDeadlineTimer = setTimeout(() => {
-        if (!this.ytSettled) {
+        if (ytGen === this.ytExtractGen && !this.ytSettled) {
           // r615/r616：边播边录中、或已进入收尾合成入库（drained）时，20s deadline 都不收尾。
           // 完整录制状态机全权负责 finish，避免录到一半被 stop，也避免异步 FFmpeg 合成+相册
           // 登记期间（可达数秒）被误判 timeout、弹出「解析失败」——文件其实正在入库。
@@ -3816,10 +4425,17 @@ export struct ShareParseDialog {
           ytCookies = webview.WebCookieManager.fetchCookieSync('https://m.youtube.com/');
         }
         if (ytCookies.length > 0) {
+          let attached: number = 0;
           for (let i = 0; i < result.candidates.length; i++) {
-            result.candidates[i].cookies = ytCookies;
+            // 593修复(3820)：仅可信 YouTube/googlevideo 域名附登录 Cookie
+            const host: string = hostOf(result.candidates[i].url).toLowerCase();
+            if (host === 'youtube.com' || host.endsWith('.youtube.com') ||
+              host.endsWith('.googlevideo.com') || host === 'googlevideo.com') {
+              result.candidates[i].cookies = ytCookies;
+              attached++;
+            }
           }
-          logInfo(`ShareParseWeb yt 附登录 Cookie 长度=${ytCookies.length} 候选=${result.candidates.length}`);
+          logInfo(`ShareParseWeb yt 附登录 Cookie 长度=${ytCookies.length} 候选=${attached}/${result.candidates.length}`);
         } else {
           logWarn('ShareParseWeb yt 未读到 YouTube 登录 Cookie，直链可能鉴权失败');
         }
@@ -4006,10 +4622,50 @@ export struct ShareParseDialog {
    * 由 pollYtWeb 每轮（700ms）调用，边播边落盘；不 close fd、不合成了结。
    * 音频/视频分轨靠 SourceBuffer 实例的轨 id（t0/t1），不依赖读不到的 mimeType。
    */
-  private async sabrIncrementalDrain(): Promise<void> {
+  /** 幂等关闭全部 SABR 轨 fd（593修复 3780：重复调用不重复 close） */
+  private closeSabrTrackFds(): void {
+    const fds: number[] = Array.from(this.ytSabrTrackFds.values());
+    this.ytSabrTrackFds.clear();
+    for (const fd of fds) {
+      if (fd >= 0) {
+        try {
+          fs.closeSync(fd);
+        } catch (e) {
+          // 已关闭
+        }
+      }
+    }
+    this.ytSabrFileFd = -1;
+  }
+
+  private sabrIncrementalDrain(): void {
+    if (this.ytSabrDrainPromise !== null) {
+      return;
+    }
+    const gen: number = this.ytSabrGen;
+    this.ytSabrDrainPromise = this.sabrDrainLoop(gen).finally(() => {
+      if (gen === this.ytSabrGen) {
+        this.ytSabrDrainPromise = null;
+      }
+    });
+  }
+
+  /** 分批 drain：每批落盘成功才 ACK 移除，字节预算内连续取批 */
+  private async sabrDrainLoop(gen: number): Promise<void> {
+    let budget: number = 32 * 1024 * 1024;
+    while (budget > 0 && gen === this.ytSabrGen && !this.ytSabrFinalizing) {
+      const used: number = await this.sabrDrainInner(gen);
+      if (used <= 0) {
+        break;
+      }
+      budget -= used;
+    }
+  }
+
+  private async sabrDrainInner(gen: number): Promise<number> {
     const tag: string = 'ShareParseWeb yt SABR';
     if (this.ytSabrDraining) {
-      return;
+      return 0;
     }
     this.ytSabrDraining = true;
     let raw: string = '';
@@ -4017,33 +4673,50 @@ export struct ShareParseDialog {
       raw = await this.webController.runJavaScript(YT_SABR_DRAIN_SCRIPT);
     } catch (e) {
       this.ytSabrDraining = false;
-      return; // 导航中/控制器暂不可用，下一轮再取
+      return 0;
     }
     this.ytSabrDraining = false;
+    // 593修复(4022)：await 后代次已变（新一轮提取）则整批丢弃
+    if (gen !== this.ytSabrGen) {
+      return 0;
+    }
     let payload: string = raw ?? '';
     if (payload.startsWith('"')) {
-      try { payload = JSON.parse(payload) as string; } catch (e) { return; }
+      try { payload = JSON.parse(payload) as string; } catch (e) { return 0; }
     }
     if (payload.length === 0) {
-      return;
+      return 0;
     }
     const obj: Object | null = (() => {
       try { return JSON.parse(payload) as Object; } catch (e) { return null; }
     })();
     if (obj === null) {
-      return;
+      return 0;
     }
     const d: Record<string, Object> = obj as Record<string, Object>;
+    if (typeof d['overflow'] === 'number' && (d['overflow'] as number) !== 0) {
+      this.ytSabrOverflow = true;
+    }
+    const batchId: number = typeof d['batch'] === 'number' ? d['batch'] as number : -1;
     const parts: Object[] | null = spArrOf(d['parts']);
     if (parts === null || parts.length === 0) {
-      return;
+      return 0;
     }
+    if (batchId >= 0 && batchId === this.ytSabrPendingBatch &&
+      this.ytSabrPendingDoneParts.size >= parts.length) {
+      // 上批已落盘但 ACK 丢失：只补 ACK，不重复写
+      await this.sabrAckBatch(batchId, parts.length);
+      return 1;
+    }
+    let added: number = 0;
     try {
       const ctx: common.UIAbilityContext = getContext(this) as common.UIAbilityContext;
       const baseDir: string = ctx.filesDir;
       const stamp: number = this.ytSabrRecStart > 0 ? this.ytSabrRecStart : Date.now();
-      let added: number = 0;
       for (let i: number = 0; i < parts.length; i++) {
+        if (batchId === this.ytSabrPendingBatch && this.ytSabrPendingDoneParts.has(i)) {
+          continue;
+        }
         const part: Record<string, Object> = parts[i] as Record<string, Object>;
         const mime: string = typeof part['m'] === 'string' ? part['m'] as string : '';
         const b64: string = typeof part['b'] === 'string' ? part['b'] as string : '';
@@ -4063,29 +4736,71 @@ export struct ShareParseDialog {
         if (tk.length === 0) {
           tk = mime.indexOf('audio') >= 0 ? 'ta' : 'tv';
         }
+        if (mime.length > 0) {
+          this.ytSabrTrackMimes.set(tk, mime);
+        }
         if (!this.ytSabrTrackFds.has(tk)) {
           const p: string = `${baseDir}/sabr_${stamp}_${tk}.webm`;
-          this.ytSabrTrackFds.set(tk, fs.openSync(p,
-            fs.OpenMode.READ_WRITE | fs.OpenMode.CREATE | fs.OpenMode.TRUNC).fd);
+          const fd: number = fs.openSync(p,
+            fs.OpenMode.READ_WRITE | fs.OpenMode.CREATE | fs.OpenMode.TRUNC).fd;
+          this.ytSabrTrackFds.set(tk, fd);
           this.ytSabrTrackPaths.set(tk, p);
           this.ytSabrTrackBytes.set(tk, 0);
+          MediaHelper.registerTempFile(p);
         }
         const cur: number = this.ytSabrTrackBytes.get(tk) as number;
-        try {
-          fs.writeSync(this.ytSabrTrackFds.get(tk) as number, bytes.buffer, { offset: cur });
-          this.ytSabrTrackBytes.set(tk, cur + bytes.byteLength);
-          added += bytes.byteLength;
-        } catch (e) {
-          logWarn(`${tag} 追加写盘失败 tk=${tk}: ${(e as Error).message}`);
+        // 593残余(4075)：按实际写入字节补写，失败回滚游标且不 ACK 该片
+        let written: number = 0;
+        while (written < bytes.byteLength) {
+          const rest: ArrayBuffer = bytes.buffer.slice(
+            bytes.byteOffset + written, bytes.byteOffset + bytes.byteLength);
+          const n: number = fs.writeSync(this.ytSabrTrackFds.get(tk) as number, rest,
+            { offset: cur + written, length: rest.byteLength });
+          if (n <= 0 || n > rest.byteLength) {
+            throw new Error(`SABR 短写无法补齐 tk=${tk} written=${written}/${bytes.byteLength}`);
+          }
+          written += n;
+        }
+        this.ytSabrTrackBytes.set(tk, cur + bytes.byteLength);
+        added += bytes.byteLength;
+        if (batchId >= 0) {
+          if (batchId !== this.ytSabrPendingBatch) {
+            this.ytSabrPendingBatch = batchId;
+            this.ytSabrPendingDoneParts.clear();
+          }
+          this.ytSabrPendingDoneParts.add(i);
         }
       }
       const gtotal: number = typeof d['gtotal'] === 'number' ? d['gtotal'] as number : 0;
-      this.ytSabrDrainIdx = gtotal;
+      this.ytSabrDrainIdx = gtotal + parts.length;
       if (added > 0) {
-        logInfo(`${tag} 增量落盘 +${added}B 累计片=${gtotal} 轨字节=${JSON.stringify(Array.from(this.ytSabrTrackBytes.entries()))}`);
+        logInfo(`${tag} 增量落盘 +${added}B 累计片=${this.ytSabrDrainIdx} 轨字节=${JSON.stringify(Array.from(this.ytSabrTrackBytes.entries()))}`);
+      }
+      // 全批落盘成功才确认移除（593残余 440）
+      if (batchId >= 0) {
+        await this.sabrAckBatch(batchId, parts.length);
+      }
+      return Math.max(added, 1);
+    } catch (e) {
+      logWarn(`${tag} 增量落盘异常（不 ACK，下轮重取）: ${(e as Error).message}`);
+      return 0;
+    }
+  }
+
+  private async sabrAckBatch(batchId: number, count: number): Promise<void> {
+    try {
+      await this.webController.runJavaScript(
+        `(function(){try{var p=window.__mseProbe;var pend=window.__sabPendingBatch;` +
+        `if(p&&pend&&pend.id===${batchId}){var removed=p.chunks.splice(0,${count});` +
+        `var rb=0;for(var i=0;i<removed.length;i++){rb+=(removed[i].b||[]).length;}` +
+        `p.cachedBytes=Math.max(0,(p.cachedBytes||0)-rb);` +
+        `window.__sabGTotal=(window.__sabGTotal||0)+removed.length;window.__sabPendingBatch=null;}}catch(e){}})();`);
+      if (this.ytSabrPendingBatch === batchId) {
+        this.ytSabrPendingBatch = -1;
+        this.ytSabrPendingDoneParts.clear();
       }
     } catch (e) {
-      logWarn(`${tag} 增量落盘异常: ${(e as Error).message}`);
+      // ACK 丢失时下轮靠 pendingDoneParts 去重补 ACK
     }
   }
 
@@ -4137,6 +4852,8 @@ export struct ShareParseDialog {
     if (reachedEnd || stalled || timeout) {
       logInfo(`ShareParseWeb yt SABR录制收尾 reason=${reachedEnd ? 'video-ended' : (stalled ? 'stalled' : 'timeout')} elapsed=${elapsedSec.toFixed(0)}s cur=${this.ytVideoCurrent.toFixed(1)}/${this.ytVideoDuration.toFixed(1)}s 字节=${totalBytes}B 分片停滞=${this.ytSabrStallRounds} cur停滞=${this.ytCurStallRounds} net[x=${this.ytSabNetXhr} idle=${(netIdleMs / 1000).toFixed(0)}s]`);
       try { this.webController.runJavaScript('try{window.__sabDrive=0;}catch(e){}'); } catch (e) {}
+      this.ytSabrIncomplete = !reachedEnd;
+      this.ytSabrTitle = titleText;
       this.sabrFinalize(titleText);
     }
   }
@@ -4146,9 +4863,49 @@ export struct ShareParseDialog {
    * 登记相册 → 建 COMPLETED 任务 → settle 成功（用户能在下载列表与相册看到）。
    */
   private async sabrFinalize(titleText: string): Promise<void> {
+    if (this.ytSabrFinalizing) {
+      return;
+    }
+    this.ytSabrFinalizing = true;
+    const gen: number = this.ytSabrGen;
+    // 硬截止：合成/入库卡死也不无限挂（593修复 3741）
+    this.ytSabrHardTimer = setTimeout(() => {
+      if (gen === this.ytSabrGen && !this.ytSettled) {
+        this.settleYtWeb(null, new Error('SABR 录制收尾超时，请重试'), 'sabr-hard-timeout');
+      }
+    }, 180000);
+    try {
+      await this.sabrFinalizeCore(titleText, gen);
+    } finally {
+      if (this.ytSabrHardTimer >= 0) {
+        clearTimeout(this.ytSabrHardTimer);
+        this.ytSabrHardTimer = -1;
+      }
+      this.ytSabrFinalizing = false;
+    }
+  }
+
+  private async sabrFinalizeCore(titleText: string, gen: number): Promise<void> {
     const tag: string = 'ShareParseWeb yt SABR';
     this.ytSabrRecording = false;
     this.ytSabrDrained = true;
+    // 593修复(3949)：先等在途 drain 落盘完成再关 fd
+    if (this.ytSabrDrainPromise !== null) {
+      try {
+        await this.ytSabrDrainPromise;
+      } catch (e) {
+        // drain 异常已在内部记录
+      }
+    }
+    if (gen !== this.ytSabrGen) {
+      return;
+    }
+    if (this.ytSabrOverflow) {
+      this.closeSabrTrackFds();
+      this.settleYtWeb(null,
+        new Error('SABR 分片缓存溢出，录制不完整，未保存成品'), 'sabr-overflow');
+      return;
+    }
     // r619：转码前必须先停掉 WebView 里的播放器。收尾只置了 __sabDrive=0（停分片请求），
     // 但 <video> 仍在 MSE 解码 VP9；此时系统 AVTranscoder 又要解 VP9+编 H264，
     // 两个视频解码任务并发把 mediaserver 搞崩（Service Died: mediaserver died）。
@@ -4161,12 +4918,11 @@ export struct ShareParseDialog {
       // 控制器暂不可用，忽略
     }
     await new Promise<void>((resolve: (v: void) => void): void => { setTimeout(resolve, 700); });
-    // 1) 关所有轨 fd
-    this.ytSabrTrackFds.forEach((fd: number) => {
-      try { fs.closeSync(fd); } catch (e) {}
-    });
-    this.ytSabrTrackFds.clear();
-    this.ytSabrFileFd = -1;
+    if (gen !== this.ytSabrGen) {
+      return;
+    }
+    // 1) 关所有轨 fd（幂等）
+    this.closeSabrTrackFds();
     const trackKeys: string[] = Array.from(this.ytSabrTrackPaths.keys());
     // 按字节排序定主轨（视频）/辅轨（音频）
     const sorted: string[] = trackKeys.slice().sort((a: string, b: string) =>
@@ -4183,8 +4939,23 @@ export struct ShareParseDialog {
     let finalPath: string = '';
     let finalExt: string = '.mp4';
     try {
-      const bigTk: string = sorted.length > 0 ? sorted[0] : '';
-      const smallTk: string = sorted.length > 1 ? sorted[1] : '';
+      // 593残余(4186)：优先按 mime 选视频/音频轨，额外轨道忽略；无 mime 才按大小
+      let videoTk: string = '';
+      let audioTk: string = '';
+      for (const tk of sorted) {
+        const mime: string = this.ytSabrTrackMimes.get(tk) ?? '';
+        if (mime.indexOf('video') >= 0 && videoTk.length === 0) {
+          videoTk = tk;
+        } else if (mime.indexOf('audio') >= 0 && audioTk.length === 0) {
+          audioTk = tk;
+        }
+      }
+      if (sorted.length > 2) {
+        logWarn(`${tag} 忽略额外轨道 n=${sorted.length - 2}`);
+      }
+      const bigTk: string = videoTk.length > 0 ? videoTk : (sorted.length > 0 ? sorted[0] : '');
+      const smallTk: string = audioTk.length > 0 && audioTk !== bigTk ? audioTk :
+        (sorted.length > 1 && sorted[1] !== bigTk ? sorted[1] : '');
       const bigBytes: number = bigTk.length > 0 ? (this.ytSabrTrackBytes.get(bigTk) as number) : 0;
       const smallBytes: number = smallTk.length > 0 ? (this.ytSabrTrackBytes.get(smallTk) as number) : 0;
       const bigPath: string = bigTk.length > 0 ? (this.ytSabrTrackPaths.get(bigTk) as string) : '';
@@ -4195,6 +4966,7 @@ export struct ShareParseDialog {
       let webmPath: string = '';
       if (bigBytes > 4096 && smallBytes > 4096) {
         webmPath = `${ctx.filesDir}/sabr_${stamp}.merged.webm`;
+        this.ytSabrFinalizePaths.add(webmPath);
         logInfo(`${tag} 双轨合成 merge(${bigTk},${smallTk})->webm`);
         await MediaConverter.mergeAudioVideo(bigPath, smallPath, webmPath);
       } else if (bigBytes > 4096) {
@@ -4209,6 +4981,7 @@ export struct ShareParseDialog {
       logInfo(`${tag} webm合成完成 size=${webmSize}B magic=${this.readHeadHex(webmPath, 8)}`);
       // 2) 系统 AVTranscoder 重编码 webm(VP9/Opus) -> MP4(H264/AAC)，鸿蒙才播得了
       const mp4Path: string = `${ctx.filesDir}/sabr_${stamp}.h264.mp4`;
+      this.ytSabrFinalizePaths.add(mp4Path);
       let transcoded: boolean = false;
       try {
         logInfo(`${tag} 系统重编码开始 webm->H264/AAC`);
@@ -4235,15 +5008,50 @@ export struct ShareParseDialog {
         (titleText.length > 0 ? titleText : 'YouTube视频').substring(0, 80) + finalExt);
       const savedPath: string = await this.sabrRegisterLocalFile(ctx, finalPath, finalName);
       logInfo(`${tag} 已入库 path=${savedPath} ext=${finalExt}`);
+      this.cleanupSabrTempFiles(finalPath, savedPath);
       this.settleYtWeb(null,
-        new Error(`年龄门视频已录制完成并保存：${finalName}（已进下载列表与相册）`),
+        new Error(this.ytSabrIncomplete ?
+          `视频未录完整，已保存已录部分：${finalName}（已进下载列表与相册）${this.ytSabrRegisterNote}` :
+          `年龄门视频已录制完成并保存：${finalName}（已进下载列表与相册）${this.ytSabrRegisterNote}`),
         'sabr-saved');
     } catch (e) {
       logWarn(`${tag} 合成/入库失败: ${(e as Error).message}`);
-      this.settleYtWeb(null,
-        new Error(`SABR 录制已完成但保存失败：${(e as Error).message}（日志见 SABR 全片落盘完成）`),
-        'sabr-save-error');
+      this.cleanupSabrTempFiles('', '');
+      if (gen === this.ytSabrGen) {
+        this.settleYtWeb(null,
+          new Error(`SABR 录制已完成但保存失败：${(e as Error).message}（日志见 SABR 全片落盘完成）`),
+          'sabr-save-error');
+      }
     }
+  }
+
+  /** 清理 SABR 沙箱临时轨/中间产物，保留已入库成品一份（593修复 4236） */
+  private cleanupSabrTempFiles(keepSrc: string, savedPath: string): void {
+    const paths: Set<string> = new Set<string>();
+    this.ytSabrTrackPaths.forEach((path: string) => {
+      paths.add(path);
+    });
+    this.ytSabrFinalizePaths.forEach((path: string) => {
+      paths.add(path);
+    });
+    if (keepSrc.length > 0 && keepSrc !== savedPath) {
+      paths.add(keepSrc);
+    }
+    paths.forEach((path: string) => {
+      if (path.length === 0 || path === savedPath) {
+        return;
+      }
+      MediaHelper.unregisterTempFile(path);
+      try {
+        const st = fs.statSync(path);
+        if (st.ino !== BigInt(0)) {
+          fs.unlinkSync(path);
+        }
+      } catch (e) {
+        // 已不存在
+      }
+    });
+    this.ytSabrFinalizePaths.clear();
   }
 
   /**
@@ -4254,27 +5062,60 @@ export struct ShareParseDialog {
     srcPath: string, fileName: string): Promise<string> {
     await PublicDownloadDir.ensurePublicDirPath(ctx);
     const dir: string = MediaHelper.downloadDirForDownload(ctx);
-    const dest: string = `${dir}/${fileName}`;
+    // 593残余(4259)：唯一文件名排他分配，拷贝失败抛错（不退回沙箱冒充入库），
+    // 部分拷贝按 inode 复核清理；成品只留公共目录一份
+    const dot: number = fileName.lastIndexOf('.');
+    const stem: string = dot > 0 ? fileName.substring(0, dot) : fileName;
+    const ext: string = dot > 0 ? fileName.substring(dot) : '';
+    let dest: string = '';
+    let destName: string = fileName;
+    for (let seq: number = 0; seq < 1000; seq++) {
+      destName = seq === 0 ? fileName : `${stem} (${seq})${ext}`;
+      dest = `${dir}/${destName}`;
+      try {
+        fs.accessSync(dest);
+      } catch (e) {
+        break;
+      }
+      if (seq === 999) {
+        throw new Error('成品文件名序号已耗尽');
+      }
+    }
+    let destIno: bigint = BigInt(0);
     try {
       fs.copyFileSync(srcPath, dest);
+      destIno = fs.statSync(dest).ino;
+      const srcSize: number = fs.statSync(srcPath).size;
+      const destSize: number = fs.statSync(dest).size;
+      if (destSize !== srcSize) {
+        throw new Error(`拷贝不完整 ${destSize}/${srcSize}`);
+      }
     } catch (e) {
-      logWarn(`ShareParseWeb yt SABR 拷到下载目录失败，退回沙箱路径: ${(e as Error).message}`);
-      return srcPath;
+      try {
+        const st = fs.statSync(dest);
+        if (destIno === BigInt(0) || st.ino === destIno) {
+          fs.unlinkSync(dest);
+        }
+      } catch (e2) {
+        // 目标未创建
+      }
+      throw new Error(`拷到下载目录失败: ${(e as Error).message}`);
     }
-    // 相册登记（best-effort，失败不阻塞）
+    this.ytSabrRegisterNote = '';
     try {
-      await MediaHelper.registerVideoInGallery(ctx, dest, fileName);
+      await MediaHelper.registerVideoInGallery(ctx, dest, destName);
     } catch (e) {
       logWarn(`ShareParseWeb yt SABR 相册登记失败: ${(e as Error).message}`);
+      this.ytSabrRegisterNote += '（相册登记失败，文件在下载目录）';
     }
-    // 建 COMPLETED 任务记录
     try {
       let size: number = 0;
       try { size = fs.statSync(dest).size; } catch (e) { size = 0; }
       await DownloadEngine.getInstance().registerLocalCompleted(
-        'youtube-sabr://' + this.ytTargetUrl, fileName, dest, size);
+        'youtube-sabr://' + this.ytTargetUrl, destName, dest, size);
     } catch (e) {
       logWarn(`ShareParseWeb yt SABR 登记下载任务失败: ${(e as Error).message}`);
+      this.ytSabrRegisterNote += '（下载列表登记失败，文件在下载目录）';
     }
     return dest;
   }
@@ -4586,7 +5427,11 @@ export struct ShareParseDialog {
         }
         this.xhsPollCount++;
         if (data.htmlLen > 2000) {
+          if (!this.xhsSawRender) {
           this.xhsSawRender = true;
+          this.xhsFirstRenderAt = Date.now();
+          this.resetXhsDeadline(this.xhsExtractGen);
+        }
         }
         if (data.pageText.length > 0) {
           this.xhsPageTextLast = data.pageText;
@@ -5322,6 +6167,7 @@ export struct ShareParseDialog {
         .width(360)
         .height(720)
         .opacity(0)
+        .focusable(false)
         .hitTestBehavior(HitTestMode.None)
         .javaScriptAccess(true)
         .domStorageAccess(true)
@@ -5460,8 +6306,13 @@ export struct ShareParseDialog {
       Column({ space: 8 }) {
         // r439：紧凑居中弹窗形态——标题在顶、输入框紧随其后、动作钮行内
         // 收尾（撤 r435–r437 的整页式 Blank 锚定/居中，见结构体头注）。
-        Text('解析分享链接').fontSize(18).fontWeight(FontWeight.Bold).fontColor(Theme.text())
-        TextInput({ placeholder: '粘贴分享链接或整段分享文案', text: this.localText })
+        if (!this.embedded) {
+          Text('解析分享链接').fontSize(18).fontWeight(FontWeight.Bold).fontColor(Theme.text())
+          TextInput({ placeholder: '粘贴分享链接或整段分享文案', text: this.localText, controller: this.parseInputController })
+          .id('shareParseInput')
+          // 打开自动获焦弹输入法；autoParse 入口马上自动解析并收键盘，不先弹免闪
+          .defaultFocus(!this.autoParse)
+          .enableKeyboardOnFocus(true)
           .height(40)
           .backgroundColor(Theme.isDark() ? '#262629' : '#F2F3F5')
           .borderRadius(20)
@@ -5471,38 +6322,25 @@ export struct ShareParseDialog {
           .onChange((v: string) => {
             this.localText = v;
           })
+        }
         // r436：「解析」改回布局流内的普通钮（撤 r434 的材质栏，见结构
         // 体头注），走内容区玻璃配方（与结果弹窗行内钮同款）；点击逻辑
         // 与原栏内钮逐项一致（忙碌态文案/禁用、空输入 toast、onParse
         // 成功自关、失败复位忙碌态）。r439：钮回到输入框正下方的行内位
         // （撤 r435 起的 Blank 页底锚定）。
-        Button(this.parsing ? '解析中…' : '解析')
+        Button(this.parsing ? '解析中…（点按取消）' : '解析')
+          .focusable(false)
           .border({ width: 1, color: Theme.controlBorder() })
           .systemMaterial(Theme.material())
           .width('100%').height(56).borderRadius(28)
           .fontSize(15)
           .backgroundColor(Theme.glass()).backgroundBlurStyle(BlurStyle.Thin)
           .fontColor($r('sys.color.font_primary'))
-          .enabled(!this.parsing)
-          .onClick(async () => {
-            if (this.parsing) {
-              return;
-            }
-            const t: string = this.localText.trim();
-            if (t.length === 0) {
-              promptAction.showToast({ message: '请先粘贴分享链接' });
-              return;
-            }
-            this.parsing = true;
-            const ok: boolean = await this.onParse(t);
-            if (ok) {
-              this.controller?.close();
-            } else {
-              this.parsing = false;
-            }
+          .onClick(() => {
+            this.submitParse();
           })
       }
-      .padding(16)
+      .padding(this.embedded ? 0 : 16)
       .width('100%')
     }
     .width('100%')
@@ -5510,6 +6348,40 @@ export struct ShareParseDialog {
     // Column 定尺的紧凑居中形态（r342 的 Web 绝对定位正为此定尺方式）。
     // r471：根容器由 Stack 改为 Column（本行是根 Column 的 width）——Web
     // 在 Column 里不参与定尺，弹窗高度即表单高度；呈现贴底在调用方。
+  }
+}
+
+
+/** 独立形态解析弹窗（剪贴板/浏览器入口）：面板外套 CustomDialog；
+ * 新建下载入口走嵌入形态（同弹窗内切换，键盘手动控制）不用本包装 */
+@CustomDialog
+export struct ShareParseDialog {
+  controller?: CustomDialogController;
+  initialText: string = '';
+  autoParse: boolean = false;
+  onParse: (text: string) => Promise<boolean> = async (text: string): Promise<boolean> => false;
+  registerWebExtractor: (fn: (url: string) => Promise<ShareParseResult>) => void = () => {};
+  registerXhsWebExtractor: (fn: (url: string) => Promise<ShareParseResult>) => void = () => {};
+  registerTwWebExtractor: (fn: (url: string) => Promise<ShareParseResult>) => void = () => {};
+  registerYtWebExtractor: (fn: (url: string) => Promise<ShareParseResult>) => void = () => {};
+  onDismiss: () => void = () => {};
+
+  build() {
+    ShareParsePanel({
+      initialText: this.initialText,
+      autoParse: this.autoParse,
+      onParse: this.onParse,
+      registerWebExtractor: this.registerWebExtractor,
+      registerXhsWebExtractor: this.registerXhsWebExtractor,
+      registerTwWebExtractor: this.registerTwWebExtractor,
+      registerYtWebExtractor: this.registerYtWebExtractor,
+      onRequestClose: () => {
+        this.controller?.close();
+      },
+      onDismiss: () => {
+        this.onDismiss();
+      }
+    })
   }
 }
 
@@ -5529,18 +6401,38 @@ export struct ShareParseDialog {
  * 的最高档 + 全部图片，最高档行带「更多画质」展开同组其余档位逐行下载；
  * 「全部下载」只下默认集合（HomeTab 侧选档）。其余平台呈现逐字不变。
  */
-@CustomDialog
-export struct ShareResultDialog {
-  controller?: CustomDialogController;
+@Component
+export struct ShareResultPanel {
+  /** 派发成功请求关闭（独立弹窗=关窗，嵌入新建下载=关宿主弹窗） */
+  onRequestClose: () => void = () => {};
+  /** 嵌入新建下载弹窗时去掉自身内边距（宿主已留边距） */
+  embedded: boolean = false;
   result: ShareParseResult = new ShareParseResult();
   /** 同步派发单个候选的下载（建任务在后台完成）；返回 true 表示已派发 */
   onDownloadOne: (index: number) => boolean = (index: number): boolean => false;
   /** 同步派发全部候选；返回与 candidates 等长的逐项派发结果 */
   onDownloadAll: () => boolean[] = (): boolean[] => [];
+  /** r751：多选派发（勾选下标）；未提供时回退逐项派发 */
+  onDownloadSelected: (indices: number[]) => boolean[] =
+    (indices: number[]): boolean[] => [];
+  /** r751：默认勾选下标（空 = 按平台默认集合：推特最高档+图片，其余全选） */
+  defaultSelectedIndices: number[] = [];
   onDismiss: () => void = () => {};
   @State added: boolean[] = [];
+  /** r751：勾选集（候选原始下标） */
+  @State selected: number[] = [];
+  /** 593残余(5681)：推特分组缓存（一次遍历算组大小/隐藏数/默认行，不再逐行全表扫描） */
+  private twCacheCount: number = -1;
+  private twDefaultRows: Set<number> = new Set<number>();
+  private twGroupSizes: Map<number, number> = new Map<number, number>();
+  private twGroupHiddenSizes: Map<number, number> = new Map<number, number>();
+  private twHasGroups: boolean = false;
   /** r512：推特分组呈现中已展开的视频组号（只记组号，组间互不串扰；弹窗每次新建，天然重置） */
   @State twExpanded: number[] = [];
+  /** 候选大小（与 candidates 等长；解析已知/估算先填，缺的打开后直链探测补） */
+  @State probedSizes: number[] = [];
+  @State sizeProbeDone: boolean[] = [];
+  private dialogAlive: boolean = false;
 
   aboutToAppear(): void {
     const flags: boolean[] = [];
@@ -5548,9 +6440,293 @@ export struct ShareResultDialog {
       flags.push(false);
     }
     this.added = flags;
+    this.ensureTwGroupCache();
+    if (this.defaultSelectedIndices.length > 0) {
+      this.selected = this.defaultSelectedIndices.filter(
+        (i: number) => i >= 0 && i < this.result.candidates.length);
+    } else if (this.twGrouped()) {
+      const picked: number[] = [];
+      for (let i: number = 0; i < this.result.candidates.length; i++) {
+        if (this.twIsDefaultRow(i)) {
+          picked.push(i);
+        }
+      }
+      this.selected = picked;
+    } else {
+      const picked: number[] = [];
+      for (let i: number = 0; i < this.result.candidates.length; i++) {
+        picked.push(i);
+      }
+      this.selected = picked;
+    }
+    this.dialogAlive = true;
+    const sizes: number[] = [];
+    const done: boolean[] = [];
+    for (const c of this.result.candidates) {
+      sizes.push(c.sizeBytes > 0 ? c.sizeBytes : 0);
+      done.push(c.sizeBytes > 0);
+    }
+    this.probedSizes = sizes;
+    this.sizeProbeDone = done;
+    this.probeCandidateSizes();
+  }
+
+  /** 候选大小文案：已知/估算标大小，探测中/探不到不裸奔未知 */
+  private candidateSizeText(i: number): string {
+    const c: ShareCandidate = this.result.candidates[i];
+    const size: number = i < this.probedSizes.length ? this.probedSizes[i] : c.sizeBytes;
+    if (size > 0) {
+      return `${c.sizeEstimated && size === c.sizeBytes ? '约 ' : ''}${formatSize(size)}`;
+    }
+    const pathOnly: string = c.url.split('#')[0].split('?')[0].toLowerCase();
+    if (pathOnly.endsWith('.m3u8') || pathOnly.endsWith('.mpd')) {
+      return '大小待下载时确认';
+    }
+    if (i < this.sizeProbeDone.length && !this.sizeProbeDone[i]) {
+      return '大小获取中…';
+    }
+    return '大小待下载时确认';
+  }
+
+  /** 打开后并发探测缺大小的直链候选（HEAD/Range，复用画质弹窗探测），
+   * 每批 4 条、单条 8 秒竞速超时；清单（HLS/DASH）不探 */
+  private async probeCandidateSizes(): Promise<void> {
+    const pending: number[] = [];
+    for (let i: number = 0; i < this.result.candidates.length; i++) {
+      const c: ShareCandidate = this.result.candidates[i];
+      const pathOnly: string = c.url.split('#')[0].split('?')[0].toLowerCase();
+      if (c.sizeBytes <= 0 && c.url.startsWith('http') &&
+        !pathOnly.endsWith('.m3u8') && !pathOnly.endsWith('.mpd')) {
+        pending.push(i);
+      }
+    }
+    for (let start: number = 0; start < pending.length; start += 4) {
+      if (!this.dialogAlive) {
+        return;
+      }
+      const batch: number[] = pending.slice(start, start + 4);
+      await Promise.all(batch.map(async (i: number): Promise<void> => {
+        const c: ShareCandidate = this.result.candidates[i];
+        const probe: PageMediaCandidate = new PageMediaCandidate();
+        probe.url = c.url;
+        probe.referer = c.referer;
+        probe.cookies = c.cookies;
+        probe.headersJson = c.headers;
+        let timerId: number = -1;
+        const timeoutPromise: Promise<boolean> = new Promise<boolean>(
+          (resolve: (value: boolean) => void) => {
+            timerId = setTimeout(() => {
+              resolve(false);
+            }, 8000);
+          });
+        try {
+          await Promise.race([
+            PageMediaProbe.probeDirectCandidate(probe).then((): boolean => true),
+            timeoutPromise]);
+        } catch (e) {
+          // 探不到走兜底文案
+        } finally {
+          if (timerId >= 0) {
+            clearTimeout(timerId);
+          }
+        }
+        if (!this.dialogAlive) {
+          return;
+        }
+        if (probe.estimatedBytes > 0) {
+          const nextSizes: number[] = this.probedSizes.slice();
+          nextSizes[i] = probe.estimatedBytes;
+          this.probedSizes = nextSizes;
+        }
+        const nextDone: boolean[] = this.sizeProbeDone.slice();
+        nextDone[i] = true;
+        this.sizeProbeDone = nextDone;
+      }));
+    }
+  }
+
+  /** 候选标签列：主行分辨率/档位优先不被按钮挤没，副行标大小；
+   * secondary（推特分组低档位行）只弱化字重/颜色，左边缘与主行对齐不缩进 */
+  @Builder
+  private candidateLabel(i: number, secondary: boolean = false) {
+    Column({ space: 2 }) {
+      Text(this.result.candidates[i].label).fontSize(15).lineHeight(20)
+        .fontWeight(secondary ? FontWeight.Normal : FontWeight.Medium)
+        .fontColor(secondary ? Theme.muted() : Theme.text())
+        .maxLines(1).textOverflow({ overflow: TextOverflow.Ellipsis }).width('100%')
+      Text(this.candidateSizeText(i)).fontSize(12).lineHeight(16).fontColor(Theme.muted())
+        .maxLines(1).textOverflow({ overflow: TextOverflow.Ellipsis }).width('100%')
+    }
+    .alignItems(HorizontalAlign.Start)
+    .layoutWeight(1)
+    // 主行多一个展开钮时标签列保底宽度，分辨率不被挤成省略号
+    .constraintSize({ minWidth: 92 })
+  }
+
+  /** 推特分组缓存：一次遍历算默认行/组大小/隐藏数（593残余 5681） */
+  private ensureTwGroupCache(): void {
+    if (this.twCacheCount === this.result.candidates.length) {
+      return;
+    }
+    this.twCacheCount = this.result.candidates.length;
+    this.twDefaultRows.clear();
+    this.twGroupSizes.clear();
+    this.twGroupHiddenSizes.clear();
+    this.twHasGroups = false;
+    if (this.result.platform !== '推特') {
+      return;
+    }
+    const groupTop: Map<number, number> = new Map<number, number>();
+    const groupFirst: Map<number, number> = new Map<number, number>();
+    for (let i: number = 0; i < this.result.candidates.length; i++) {
+      const c: ShareCandidate = this.result.candidates[i];
+      if (c.twGroup >= 0) {
+        this.twHasGroups = true;
+      }
+      if (c.kind === 'video' && c.twGroup >= 0) {
+        this.twGroupSizes.set(c.twGroup, (this.twGroupSizes.get(c.twGroup) ?? 0) + 1);
+        if (!groupFirst.has(c.twGroup)) {
+          groupFirst.set(c.twGroup, i);
+        }
+        if (c.twTop && !groupTop.has(c.twGroup)) {
+          groupTop.set(c.twGroup, i);
+        }
+      }
+    }
+    for (let i: number = 0; i < this.result.candidates.length; i++) {
+      const c: ShareCandidate = this.result.candidates[i];
+      let isDefault: boolean = true;
+      if (c.kind === 'video' && c.twGroup >= 0) {
+        const top: number = groupTop.get(c.twGroup) ?? (groupFirst.get(c.twGroup) ?? -1);
+        isDefault = i === top;
+      }
+      if (isDefault) {
+        this.twDefaultRows.add(i);
+      } else {
+        this.twGroupHiddenSizes.set(c.twGroup,
+          (this.twGroupHiddenSizes.get(c.twGroup) ?? 0) + 1);
+      }
+    }
+  }
+
+  private getSelectedIndices(): number[] {
+    return this.selected.slice().sort((a: number, b: number) => a - b);
+  }
+
+  private hasSelectedCandidate(): boolean {
+    return this.selected.length > 0;
+  }
+
+  private isAllCandidatesSelected(): boolean {
+    return this.result.candidates.length > 0 &&
+      this.selected.length >= this.result.candidates.length;
+  }
+
+  private toggleCandidate(index: number): void {
+    if (this.selected.includes(index)) {
+      this.selected = this.selected.filter((i: number) => i !== index);
+    } else {
+      const next: number[] = this.selected.slice();
+      next.push(index);
+      this.selected = next;
+    }
+  }
+
+  private toggleAllCandidates(): void {
+    if (this.isAllCandidatesSelected()) {
+      this.selected = [];
+      return;
+    }
+    const picked: number[] = [];
+    for (let i: number = 0; i < this.result.candidates.length; i++) {
+      picked.push(i);
+    }
+    this.selected = picked;
+  }
+
+  private downloadSelectedCandidates(): void {
+    const indices: number[] = this.getSelectedIndices();
+    if (indices.length === 0) {
+      return;
+    }
+    const oks: boolean[] = this.onDownloadSelected(indices);
+    if (oks.length > 0) {
+      this.onRequestClose();
+      return;
+    }
+    // 调用方未接多选派发时逐项派发兜底
+    let anyOk: boolean = false;
+    for (const i of indices) {
+      if (this.onDownloadOne(i)) {
+        anyOk = true;
+      }
+    }
+    if (anyOk) {
+      this.onRequestClose();
+    }
+  }
+
+  @Builder
+  private candidateSelectButton(i: number) {
+    Button(this.selected.includes(i) ? '✓ 已选' : '选择')
+      .border({ width: 1, color: Theme.controlBorder() })
+      .systemMaterial(Theme.material()).padding({ left: 10, right: 10 })
+      .height(34).borderRadius(17).fontSize(14).flexShrink(0)
+      .backgroundColor(this.selected.includes(i) ? 'rgba(0,122,255,0.14)' : Theme.glass())
+      .backgroundBlurStyle(BlurStyle.Thin)
+      .fontColor(this.selected.includes(i) ? '#007AFF' : $r('sys.color.font_primary'))
+      .onClick(() => {
+        this.toggleCandidate(i);
+      })
+  }
+
+  @Builder
+  private candidateDownloadActions() {
+    Row({ space: 8 }) {
+      Button(this.isAllCandidatesSelected() ? '全不选' : '全选')
+        .border({ width: 1, color: Theme.controlBorder() })
+        .systemMaterial(Theme.material()).padding({ left: 14, right: 14 })
+        .height(36).borderRadius(18).fontSize(14)
+        .backgroundColor(Theme.glass()).backgroundBlurStyle(BlurStyle.Thin)
+        .fontColor($r('sys.color.font_primary'))
+        .onClick(() => {
+          this.toggleAllCandidates();
+        })
+      Button(`下载所选（${this.selected.length}）`)
+        .border({ width: 1, color: Theme.controlBorder() })
+        .systemMaterial(Theme.material()).padding({ left: 14, right: 14 })
+        .height(36).borderRadius(18).fontSize(14)
+        .backgroundColor(Theme.glass()).backgroundBlurStyle(BlurStyle.Thin)
+        .fontColor($r('sys.color.font_primary'))
+        .enabled(this.hasSelectedCandidate())
+        .onClick(() => {
+          this.downloadSelectedCandidates();
+        })
+      Button('全部下载').border({ width: 1, color: Theme.controlBorder() })
+        .systemMaterial(Theme.material()).padding({ left: 14, right: 14 })
+        .height(36).borderRadius(18).fontSize(14)
+        .backgroundColor(Theme.glass()).backgroundBlurStyle(BlurStyle.Thin)
+        .fontColor($r('sys.color.font_primary'))
+        .onClick(() => {
+          const oks: boolean[] = this.onDownloadAll();
+          const next: boolean[] = this.added.slice();
+          let anyOk: boolean = false;
+          for (let i: number = 0; i < next.length && i < oks.length; i++) {
+            if (oks[i]) {
+              next[i] = true;
+              anyOk = true;
+            }
+          }
+          this.added = next;
+          if (anyOk) {
+            this.onRequestClose();
+          }
+        })
+    }
   }
 
   aboutToDisappear(): void {
+    this.dialogAlive = false;
     this.onDismiss();
   }
 
@@ -5595,11 +6771,12 @@ export struct ShareResultDialog {
         Image(this.result.candidates[i].url).width(44).height(44).borderRadius(8)
           .objectFit(ImageFit.Cover)
       }
-      Text(this.result.candidates[i].label).fontSize(15).fontColor(Theme.text()).layoutWeight(1)
-        .maxLines(1).textOverflow({ overflow: TextOverflow.Ellipsis })
+      this.candidateLabel(i)
+      this.candidateSelectButton(i)
       Button(this.added[i] ? '已添加' : '下载').border({ width: 1, color: Theme.controlBorder() })
         .systemMaterial(Theme.material()).padding({ left: 14, right: 14 }).height(34).borderRadius(17).fontSize(14)
         .backgroundColor(Theme.glass()).backgroundBlurStyle(BlurStyle.Thin).fontColor($r('sys.color.font_primary'))
+        .flexShrink(0)
         .enabled(!this.added[i])
         .onClick(() => {
           const ok: boolean = this.onDownloadOne(i);
@@ -5608,69 +6785,35 @@ export struct ShareResultDialog {
             next[i] = true;
             this.added = next;
             // r317/r322：已派发就关弹窗，toast「已添加下载」照旧由调用方在后台弹
-            this.controller?.close();
+            this.onRequestClose();
           }
         })
-    }.width('100%').padding({ left: 4, right: 4, top: 6, bottom: 6 })
+    }.width('100%').height(this.result.candidates[i].kind === 'image' ? 56 : 52)
+    .alignItems(VerticalAlign.Center)
+    .padding({ left: 8, right: 18, top: 6, bottom: 6 })
   }
 
   /** r512：推特分组呈现是否生效——platform 为「推特」且候选带组标记（twGroup >= 0）时才走；
    * 其余平台候选恒无组标记，弹窗呈现与行为逐字不变 */
   private twGrouped(): boolean {
-    if (this.result.platform !== '推特') {
-      return false;
-    }
-    for (const c of this.result.candidates) {
-      if (c.twGroup >= 0) {
-        return true;
-      }
-    }
-    return false;
+    this.ensureTwGroupCache();
+    return this.twHasGroups;
   }
 
   /** r512：某组在候选里的视频成员数（大于 1 才有展开入口） */
   private twGroupSize(group: number): number {
-    let n: number = 0;
-    for (const c of this.result.candidates) {
-      if (c.kind === 'video' && c.twGroup === group) {
-        n++;
-      }
-    }
-    return n;
+    this.ensureTwGroupCache();
+    return this.twGroupSizes.get(group) ?? 0;
   }
 
-  /** r512：某组是否有 twTop 标记（没有时按组首兜底，与 HomeTab「全部下载」选档同口径） */
-  private twGroupHasTop(group: number): boolean {
-    for (const c of this.result.candidates) {
-      if (c.kind === 'video' && c.twGroup === group && c.twTop) {
-        return true;
-      }
-    }
-    return false;
+  private twGroupHiddenSize(group: number): number {
+    this.ensureTwGroupCache();
+    return this.twGroupHiddenSizes.get(group) ?? 0;
   }
 
-  /** r512：某组第一个视频候选的原始下标（组内按码率 / 分辨率降序，组首即最高档） */
-  private twGroupFirst(group: number): number {
-    for (let i: number = 0; i < this.result.candidates.length; i++) {
-      const c: ShareCandidate = this.result.candidates[i];
-      if (c.kind === 'video' && c.twGroup === group) {
-        return i;
-      }
-    }
-    return -1;
-  }
-
-  /** r512：候选是否为默认行——图片恒是；视频只认本组最高档（twTop，无标记时组首兜底）；
-   * 其余低档位默认藏起，展开本组后才出现 */
   private twIsDefaultRow(i: number): boolean {
-    const c: ShareCandidate = this.result.candidates[i];
-    if (c.kind !== 'video' || c.twGroup < 0) {
-      return true;
-    }
-    if (c.twTop) {
-      return true;
-    }
-    return !this.twGroupHasTop(c.twGroup) && this.twGroupFirst(c.twGroup) === i;
+    this.ensureTwGroupCache();
+    return this.twDefaultRows.has(i);
   }
 
   /** r512：当前呈现的扁平下标表——默认行全列，低档位行只在其组展开时出现
@@ -5698,26 +6841,29 @@ export struct ShareResultDialog {
 
   /** r512：推特分组候选行——默认行与现有候选行同款（标签含档位与 ★、同款下载钮）；
    * 多档位组的最高档行多一个「更多画质 / 收起」钮（同玻璃配方、略小）展开同组
-   * 低档位；低档位行缩进呈现，下载钮行为与逐行下载逐字一致（派发成功即关窗） */
+   * 低档位；低档位行左边缘与主行对齐（层级靠字重/颜色区分，不缩进），
+   * 下载钮行为与逐行下载逐字一致（派发成功即关窗） */
   @Builder
   twCandidateRow(i: number) {
-    Row({ space: 8 }) {
-      Text(this.result.candidates[i].label).fontSize(15).fontColor(Theme.text()).layoutWeight(1)
-        .maxLines(1).textOverflow({ overflow: TextOverflow.Ellipsis })
+    Row({ space: 6 }) {
+      this.candidateLabel(i, !this.twIsDefaultRow(i))
+      this.candidateSelectButton(i)
       if (this.twIsDefaultRow(i) && this.result.candidates[i].kind === 'video' &&
         this.result.candidates[i].twGroup >= 0 &&
         this.twGroupSize(this.result.candidates[i].twGroup) > 1) {
-        Button(this.twExpanded.includes(this.result.candidates[i].twGroup) ? '收起' : '更多画质')
+        Button(this.twExpanded.includes(this.result.candidates[i].twGroup) ? '收起' : '展开')
           .border({ width: 1, color: Theme.controlBorder() })
-          .systemMaterial(Theme.material()).padding({ left: 10, right: 10 }).height(30).borderRadius(15).fontSize(13)
+          .systemMaterial(Theme.material()).padding({ left: 10, right: 10 }).height(34).borderRadius(17).fontSize(14)
           .backgroundColor(Theme.glass()).backgroundBlurStyle(BlurStyle.Thin).fontColor($r('sys.color.font_primary'))
+          .flexShrink(0)
           .onClick(() => {
             this.twToggleGroup(this.result.candidates[i].twGroup);
           })
       }
       Button(this.added[i] ? '已添加' : '下载').border({ width: 1, color: Theme.controlBorder() })
-        .systemMaterial(Theme.material()).padding({ left: 14, right: 14 }).height(34).borderRadius(17).fontSize(14)
+        .systemMaterial(Theme.material()).padding({ left: 10, right: 10 }).height(34).borderRadius(17).fontSize(14)
         .backgroundColor(Theme.glass()).backgroundBlurStyle(BlurStyle.Thin).fontColor($r('sys.color.font_primary'))
+        .flexShrink(0)
         .enabled(!this.added[i])
         .onClick(() => {
           const ok: boolean = this.onDownloadOne(i);
@@ -5726,10 +6872,12 @@ export struct ShareResultDialog {
             next[i] = true;
             this.added = next;
             // 与 candidateRow 同口径：已派发就关弹窗，toast 照旧由调用方在后台弹
-            this.controller?.close();
+            this.onRequestClose();
           }
         })
-    }.width('100%').padding({ left: this.twIsDefaultRow(i) ? 4 : 24, right: 4, top: 6, bottom: 6 })
+    }.width('100%').height(52)
+    .alignItems(VerticalAlign.Center)
+    .padding({ left: 8, right: 18, top: 6, bottom: 6 })
   }
 
   /**
@@ -5744,6 +6892,12 @@ export struct ShareResultDialog {
     if (!track) {
       return;
     }
+    const ctx: common.UIAbilityContext = getContext(this) as common.UIAbilityContext;
+    // 593修复(5756)：临时名带随机后缀防并发同毫秒互覆，并登记临时文件
+    const uniq: string = `${Date.now()}_${Math.floor(Math.random() * 1000000000)}`;
+    const tmpPath: string = `${ctx.tempDir}/subtitle_${uniq}.json`;
+    MediaHelper.registerTempFile(tmpPath);
+    let stagingPath: string = '';
     try {
       let url: string = track.baseUrl;
       if (/[?&]fmt=[^&]*/.test(url)) {
@@ -5751,9 +6905,7 @@ export struct ShareResultDialog {
       } else {
         url = url + (url.includes('?') ? '&' : '?') + 'fmt=json3';
       }
-      const ctx: common.UIAbilityContext = getContext(this) as common.UIAbilityContext;
       const bridge: typeof import('../services/Aria2Bridge') = await import('../services/Aria2Bridge');
-      const tmpPath: string = `${ctx.tempDir}/subtitle_${Date.now()}.json`;
       const jsonText: string = await bridge.fetchText(url, {}, tmpPath);
       const srt: string = spJson3ToSrt(jsonText);
       if (srt.length === 0) {
@@ -5767,20 +6919,103 @@ export struct ShareResultDialog {
         const dot: number = fn.lastIndexOf('.');
         base = dot > 0 ? fn.substring(0, dot) : fn;
       }
-      const fileName: string = sanitizeFileName(`${base}_${track.languageCode}.srt`);
-      const path: string = `${dir}/${fileName}`;
-      const file: fs.File = fs.openSync(path, fs.OpenMode.CREATE | fs.OpenMode.READ_WRITE | fs.OpenMode.TRUNC);
+      // 593残余(5772)：文件名带语言+轨道标识，重名排他分配序号，
+      // 先写临时文件再提交，失败不丢已有字幕
+      const trackTag: string = sanitizeFileName(
+        `${track.languageCode}${track.isAsr ? '_asr' : ''}_${index}`);
+      let fileName: string = '';
+      let path: string = '';
+      for (let seq: number = 0; seq < 1000; seq++) {
+        const suffix: string = seq === 0 ? '' : ` (${seq})`;
+        fileName = sanitizeFileName(`${base}_${trackTag}${suffix}.srt`);
+        path = `${dir}/${fileName}`;
+        try {
+          fs.accessSync(path);
+        } catch (e) {
+          break;
+        }
+        if (seq === 999) {
+          throw new Error('字幕文件名序号已耗尽');
+        }
+      }
+      stagingPath = `${dir}/.subtitle_${uniq}.tmp`;
+      MediaHelper.registerTempFile(stagingPath);
+      const stagingFile: fs.File = fs.openSync(stagingPath,
+        fs.OpenMode.CREATE | fs.OpenMode.READ_WRITE | fs.OpenMode.TRUNC);
       try {
-        fs.writeSync(file.fd, srt);
+        writeTextFully(stagingFile.fd, srt);
       } finally {
-        fs.closeSync(file);
+        fs.closeSync(stagingFile);
+      }
+      // 提交前复核目标仍不存在（防并发抢占），存在则改序号重分配
+      let committed: boolean = false;
+      for (let attempt: number = 0; attempt < 20 && !committed; attempt++) {
+        let exists: boolean = true;
+        try {
+          fs.accessSync(path);
+        } catch (e) {
+          exists = false;
+        }
+        if (!exists) {
+          fs.renameSync(stagingPath, path);
+          committed = true;
+          stagingPath = '';
+        } else {
+          const suffix: string = ` (${attempt + 1})`;
+          fileName = sanitizeFileName(`${base}_${trackTag}${suffix}.srt`);
+          path = `${dir}/${fileName}`;
+        }
+      }
+      if (!committed) {
+        throw new Error('字幕文件名序号已耗尽');
       }
       logInfo(`字幕已保存: ${path}`);
       promptAction.showToast({ message: `字幕已保存：${fileName}` });
     } catch (e) {
       logWarn(`字幕下载失败: ${(e as Error).message}`);
       promptAction.showToast({ message: '字幕下载失败' });
+    } finally {
+      MediaHelper.unregisterTempFile(tmpPath);
+      try {
+        fs.unlinkSync(tmpPath);
+      } catch (e) {
+        // 临时文件可能已被 fetchText 清理
+      }
+      if (stagingPath.length > 0) {
+        MediaHelper.unregisterTempFile(stagingPath);
+        try {
+          const st = fs.statSync(stagingPath);
+          if (st.ino === BigInt(0)) {
+            logWarn(`字幕跳过半成品清理：打开时 inode 为零 path=${stagingPath}`);
+          } else {
+            fs.unlinkSync(stagingPath);
+          }
+        } catch (e) {
+          logWarn(`字幕半成品复核或清理失败 path=${stagingPath}`);
+        }
+      }
     }
+  }
+
+  /** 候选列表高度：按真实行高累加（图片行 44 缩略图+上下内边距 12=56，
+   * 普通行两行标签列约 40+12=52），行间距 6 */
+  private candidateListHeight(indices: number[], cap: number, withThumb: boolean): number {
+    let total: number = 0;
+    for (const idx of indices) {
+      total += (withThumb && this.result.candidates[idx].kind === 'image') ? 56 : 52;
+    }
+    if (indices.length > 1) {
+      total += (indices.length - 1) * 6;
+    }
+    return Math.min(total, cap);
+  }
+
+  private allCandidateIndices(): number[] {
+    const out: number[] = [];
+    for (let i: number = 0; i < this.result.candidates.length; i++) {
+      out.push(i);
+    }
+    return out;
   }
 
   build() {
@@ -5788,28 +7023,7 @@ export struct ShareResultDialog {
       Text(this.result.title).fontSize(18).fontWeight(FontWeight.Bold).fontColor(Theme.text())
         .maxLines(1).textOverflow({ overflow: TextOverflow.Ellipsis }).width('100%')
       if (this.result.candidates.length > 1) {
-        Row({ space: 8 }) {
-          Button('全部下载').border({ width: 1, color: Theme.controlBorder() })
-            .systemMaterial(Theme.material()).padding({ left: 18, right: 18 }).height(40).borderRadius(20).fontSize(15)
-            .backgroundColor(Theme.glass()).backgroundBlurStyle(BlurStyle.Thin).fontColor($r('sys.color.font_primary'))
-            .onClick(() => {
-              const oks: boolean[] = this.onDownloadAll();
-              const next: boolean[] = this.added.slice();
-              let anyOk: boolean = false;
-              for (let i: number = 0; i < next.length && i < oks.length; i++) {
-                if (oks[i]) {
-                  next[i] = true;
-                  anyOk = true;
-                }
-              }
-              this.added = next;
-              // r317/r322：至少一项已派发就关弹窗（一个都没派发出去时留着让用户重试）；
-              // 建任务在后台继续，关窗不等它、更不等下载完成
-              if (anyOk) {
-                this.controller?.close();
-              }
-            })
-        }
+        this.candidateDownloadActions()
       }
       if (this.hasLiveCandidates()) {
         // r399pre2：有实况时分两区——静态图片在前、实况（静图行+视频行）在后，
@@ -5824,8 +7038,9 @@ export struct ShareResultDialog {
             }, (idx: number) => `${idx}`)
           }
           .width('100%')
-          .height(Math.min(this.staticIndices().length * 52, 260))
+          .height(this.candidateListHeight(this.staticIndices(), 260, true))
           .scrollBar(BarState.Auto)
+          .scrollBarWidth(4)
         }
         if (this.liveIndices().length > 0) {
           Text('实况').fontSize(16).fontWeight(FontWeight.Bold).fontColor(Theme.text()).width('100%')
@@ -5837,8 +7052,9 @@ export struct ShareResultDialog {
             }, (idx: number) => `${idx}`)
           }
           .width('100%')
-          .height(Math.min(this.liveIndices().length * 52, 260))
+          .height(this.candidateListHeight(this.liveIndices(), 260, true))
           .scrollBar(BarState.Auto)
+          .scrollBarWidth(4)
         }
       } else if (this.twGrouped()) {
         // r512：推特分组呈现——默认只列各组最高档 + 全部图片，低档位展开本组才见；
@@ -5851,8 +7067,9 @@ export struct ShareResultDialog {
           }, (idx: number) => `${idx}`)
         }
         .width('100%')
-        .height(Math.min(this.twVisibleIndices().length * 52, 300))
+        .height(this.candidateListHeight(this.twVisibleIndices(), 300, false))
         .scrollBar(BarState.Auto)
+        .scrollBarWidth(4)
       } else {
         List({ space: 6 }) {
           ForEach(this.result.candidates, (c: ShareCandidate, i: number) => {
@@ -5862,8 +7079,9 @@ export struct ShareResultDialog {
           }, (c: ShareCandidate, i: number) => `${i}`)
         }
         .width('100%')
-        .height(Math.min(this.result.candidates.length * 52, 300))
+        .height(this.candidateListHeight(this.allCandidateIndices(), 300, true))
         .scrollBar(BarState.Auto)
+        .scrollBarWidth(4)
       }
       if (this.result.captions.length > 0) {
         Text('字幕').fontSize(16).fontWeight(FontWeight.Bold).fontColor(Theme.text()).width('100%')
@@ -5879,17 +7097,48 @@ export struct ShareResultDialog {
                   .onClick(() => {
                     this.downloadSubtitle(i);
                   })
-              }.width('100%').padding({ left: 4, right: 4, top: 6, bottom: 6 })
+              }.width('100%').padding({ left: 8, right: 18, top: 6, bottom: 6 })
             }
           }, (t: ShareCaptionTrack, i: number) => `${i}`)
         }
         .width('100%')
-        .height(Math.min(this.result.captions.length * 52, 208))
+        .height(Math.min(this.result.captions.length * 46 + Math.max(this.result.captions.length - 1, 0) * 6, 208))
         .scrollBar(BarState.Auto)
+        .scrollBarWidth(4)
       }
     }
-    .padding(16)
+    .padding(this.embedded ? 0 : 16)
     .width('100%')
+  }
+}
+
+
+/** 独立形态结果弹窗：面板外套 CustomDialog（新建下载入口走嵌入形态） */
+@CustomDialog
+export struct ShareResultDialog {
+  controller?: CustomDialogController;
+  result: ShareParseResult = new ShareParseResult();
+  onDownloadOne: (index: number) => boolean = (index: number): boolean => false;
+  onDownloadAll: () => boolean[] = (): boolean[] => [];
+  onDownloadSelected: (indices: number[]) => boolean[] =
+    (indices: number[]): boolean[] => [];
+  defaultSelectedIndices: number[] = [];
+  onDismiss: () => void = () => {};
+
+  build() {
+    ShareResultPanel({
+      result: this.result,
+      onDownloadOne: this.onDownloadOne,
+      onDownloadAll: this.onDownloadAll,
+      onDownloadSelected: this.onDownloadSelected,
+      defaultSelectedIndices: this.defaultSelectedIndices,
+      onRequestClose: () => {
+        this.controller?.close();
+      },
+      onDismiss: () => {
+        this.onDismiss();
+      }
+    })
   }
 }
 
@@ -5965,6 +7214,8 @@ export struct SpeedLimitDialog {
     Column({ space: 8 }) {
       Text('下载限速').fontSize(18).fontWeight(FontWeight.Bold).fontColor(Theme.text())
       TextInput({ placeholder: '限速 KB/s（空或 0 = 不限速）', text: this.localText })
+        .defaultFocus(true)
+        .enableKeyboardOnFocus(true)
         .height(40).borderRadius(20).padding({ left: 16, right: 16 })
         .backgroundColor(Theme.isDark() ? '#262629' : '#F2F3F5')
         .placeholderColor('#8E8E93')
@@ -5986,7 +7237,9 @@ export struct SpeedLimitDialog {
         .fontColor($r('sys.color.font_primary'))
         .onClick(() => {
           const parsed: number = parseInt(this.localText.trim(), 10);
-          this.onConfirm(isNaN(parsed) || parsed < 0 ? 0 : parsed);
+          const safe: number = Number.isSafeInteger(parsed) && parsed >= 0
+            ? Math.min(parsed, 1048576) : 0;
+          this.onConfirm(safe);
         })
     }
     .padding(16)
@@ -6016,6 +7269,8 @@ export struct MirrorUrlDialog {
     Column({ space: 8 }) {
       Text('添加备用源').fontSize(18).fontWeight(FontWeight.Bold).fontColor(Theme.text())
       TextInput({ placeholder: '粘贴同一文件的备用 CDN 链接', text: this.localText })
+        .defaultFocus(true)
+        .enableKeyboardOnFocus(true)
         .height(40).borderRadius(20).padding({ left: 16, right: 16 })
         .backgroundColor(Theme.isDark() ? '#262629' : '#F2F3F5')
         .placeholderColor('#8E8E93')

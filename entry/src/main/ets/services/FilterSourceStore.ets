@@ -9,8 +9,13 @@
  */
 import preferences from '@ohos.data.preferences';
 import http from '@ohos.net.http';
+import taskpool from '@ohos.taskpool';
 import { AdBlocker } from './AdBlocker';
-import { parseNetworkFilter, extractCosmeticSelectors, NetworkFilter } from './FilterEngine';
+import { parseNetworkFilter, extractCosmeticSelectors } from './FilterEngine';
+import {
+  ParsedFilterSource, FilterSourceParseResult, parseFilterSourcesText
+} from './FilterSourceCodec';
+import { parseFilterSourcesTask } from './FilterSourceWorker';
 import { logInfo, logWarn } from '../utils/Logger';
 
 const PREFS_NAME = 'onedm_lite_filter_sources';
@@ -54,7 +59,14 @@ export class FilterSourceStore {
   // r692子任务C C-H13：共享初始化任务，全部加载成功后才允许写入。
   private initPromise: Promise<void> | null = null;
   private loaded: boolean = false;
+  // r751：懒加载——启动期只登记 context，空闲 30 秒或首次真正需要
+  // 规则时才读盘解析（启动期拦截只用内置规则），避免大订阅 JSON
+  // 解析拖慢冷启动
+  private context: Context | null = null;
+  private idleTimer: number = -1;
   private sources: FilterSource[] = [];
+  /** r751：domains 可由 rules 派生的源 url 集，落盘时省存 domains */
+  private slimUrls: Set<string> = new Set<string>();
   /** 用户自维护的 hosts 拦截域名 */
   private hostsBlocked: Set<string> = new Set<string>();
   /** 手写过滤规则（对应原 1DM 的手动规则源 MFSU）：域名或 ||域名^ 格式 */
@@ -67,21 +79,56 @@ export class FilterSourceStore {
     return FilterSourceStore.instance;
   }
 
+  /** 立即加载（登记 context 后马上读盘解析） */
   async init(context: Context): Promise<void> {
-    // r692子任务C C-H13：并发初始化共用同一任务，失败后允许重试。
-    if (this.loaded) {
+    this.context = context;
+    await this.ensureLoaded('init');
+  }
+
+  /** r751：只登记 context 并排空闲 30 秒后台加载，启动期不读盘 */
+  registerContext(context: Context): void {
+    this.context = context;
+    if (this.loaded || this.initPromise || this.idleTimer >= 0) {
       return;
+    }
+    this.idleTimer = setTimeout(() => {
+      this.idleTimer = -1;
+      this.ensureLoaded('idle').catch(() => {
+        // 加载失败已在 load 内记日志，空闲触发不向上抛
+      });
+    }, 30000);
+    logInfo('[启动耗时] FilterSource 懒加载已排空闲30秒（启动期只用内置91条）');
+  }
+
+  /** r751：确保已加载（并发共用同一任务；无 context 时直接返回） */
+  ensureLoaded(reason: string): Promise<void> {
+    if (this.loaded) {
+      return Promise.resolve();
+    }
+    if (this.idleTimer >= 0) {
+      clearTimeout(this.idleTimer);
+      this.idleTimer = -1;
     }
     if (this.initPromise) {
-      await this.initPromise;
-      return;
+      return this.initPromise;
     }
+    const context: Context | null = this.context;
+    if (!context) {
+      return Promise.resolve();
+    }
+    logInfo(`[启动耗时] FilterSource 触发后台加载 reason=${reason}`);
     this.initPromise = this.load(context);
-    try {
-      await this.initPromise;
-    } finally {
-      this.initPromise = null;
-    }
+    const task: Promise<void> = this.initPromise;
+    task.then(() => {
+      if (this.initPromise === task) {
+        this.initPromise = null;
+      }
+    }).catch(() => {
+      if (this.initPromise === task) {
+        this.initPromise = null;
+      }
+    });
+    return task;
   }
 
   // r692子任务C C-H14、C-H15、C-H16：字符串数组逐项校验，不丢弃异常元素。
@@ -97,58 +144,66 @@ export class FilterSourceStore {
     return values as string[];
   }
 
-  // r692子任务C C-H14：校验规则源及其字段，仅对旧版缺失字段使用默认值。
-  private static parseSources(text: string): FilterSource[] {
-    const arr: Array<FilterSource | null> = JSON.parse(text) as Array<FilterSource | null>;
-    if (!Array.isArray(arr)) {
-      throw new Error('规则源列表不是数组');
-    }
-    const sources: FilterSource[] = [];
-    for (const o of arr) {
-      if (o === null || typeof o !== 'object' || Array.isArray(o) ||
-        typeof o.url !== 'string' || o.url.trim().length === 0 ||
-        (o.name !== undefined && typeof o.name !== 'string') ||
-        (o.enabled !== undefined && typeof o.enabled !== 'boolean') ||
-        (o.lastUpdated !== undefined && typeof o.lastUpdated !== 'number') ||
-        (o.ruleCount !== undefined && typeof o.ruleCount !== 'number')) {
-        throw new Error('规则源元素或字段异常');
-      }
-      const s: FilterSource = new FilterSource(o.url, o.name ?? '');
-      s.enabled = o.enabled ?? true;
-      s.lastUpdated = o.lastUpdated ?? 0;
-      s.ruleCount = o.ruleCount ?? 0;
-      s.domains = o.domains === undefined ? [] : FilterSourceStore.checkStrings(o.domains);
-      s.rules = o.rules === undefined ? [] : FilterSourceStore.checkStrings(o.rules);
-      s.cosmetic = o.cosmetic === undefined ? [] : FilterSourceStore.checkStrings(o.cosmetic);
-      sources.push(s);
-    }
-    return sources;
-  }
-
-  // r692子任务C C-H13、C-H14、C-H15、C-H16：四键全部读取校验成功后再补种和提交。
+  // r751：四键并行读，sources 大文本交 TaskPool worker 解析（异常
+  // 回落主线程同口径解析）；全部校验成功后再补种和提交
   private async load(context: Context): Promise<void> {
+    const startedAt: number = Date.now();
     try {
       const prefs: preferences.Preferences = await preferences.getPreferences(context, PREFS_NAME);
-      const seeded: preferences.ValueType = await prefs.get('seeded', false);
-      const sourceText: preferences.ValueType = await prefs.get('sources', '__missing__');
-      const manualText: preferences.ValueType = await prefs.get('manual_rules', '[]');
-      const hostsText: preferences.ValueType = await prefs.get('hosts_blocked', '[]');
+      const values: preferences.ValueType[] = await Promise.all([
+        prefs.get('seeded', false),
+        prefs.get('sources', '__missing__'),
+        prefs.get('manual_rules', '[]'),
+        prefs.get('hosts_blocked', '[]')
+      ]);
+      const seeded: preferences.ValueType = values[0];
+      const sourceText: preferences.ValueType = values[1];
+      const manualText: preferences.ValueType = values[2];
+      const hostsText: preferences.ValueType = values[3];
+      logInfo(`[启动耗时] FilterSource prefs读完 elapsedMs=${Date.now() - startedAt}` +
+        ` sourcesBytes=${typeof sourceText === 'string' ? sourceText.length : 0}`);
       if (typeof seeded !== 'boolean' || typeof sourceText !== 'string' ||
         typeof manualText !== 'string' || typeof hostsText !== 'string') {
         throw new Error('规则源存储键类型异常');
       }
       const sourcesMissing: boolean = sourceText === '__missing__' && !(await prefs.has('sources'));
-      let sources: FilterSource[] = sourcesMissing ? [] : FilterSourceStore.parseSources(sourceText);
+      let sources: FilterSource[] = [];
+      if (!sourcesMissing) {
+        let parsed: FilterSourceParseResult;
+        try {
+          const res: object = await taskpool.execute(
+            new taskpool.Task(parseFilterSourcesTask, sourceText as string));
+          parsed = res as FilterSourceParseResult;
+        } catch (e) {
+          logWarn(`FilterSource worker 解析异常，回落主线程: ${(e as Error).message}`);
+          parsed = parseFilterSourcesText(sourceText as string);
+        }
+        if (!parsed.ok) {
+          throw new Error(parsed.err);
+        }
+        this.slimUrls = new Set<string>(
+          parsed.sources.filter((x) => x.domainsDerivable).map((x) => x.url));
+        sources = parsed.sources.map((x: ParsedFilterSource): FilterSource => {
+          const f: FilterSource = new FilterSource(x.url, x.name);
+          f.enabled = x.enabled;
+          f.lastUpdated = x.lastUpdated;
+          f.ruleCount = x.ruleCount;
+          f.domains = x.domains;
+          f.rules = x.rules;
+          f.cosmetic = x.cosmetic;
+          return f;
+        });
+      }
       const manualRules: Set<string> = new Set<string>(
-        FilterSourceStore.checkStrings(JSON.parse(manualText) as Array<string | null>));
+        FilterSourceStore.checkStrings(JSON.parse(manualText as string) as Array<string | null>));
       const hostsBlocked: Set<string> = new Set<string>(
-        FilterSourceStore.checkStrings(JSON.parse(hostsText) as Array<string | null>));
+        FilterSourceStore.checkStrings(JSON.parse(hostsText as string) as Array<string | null>));
       if ((!seeded || sourcesMissing) && sources.length === 0) {
         // 首次使用：写入内置种子源（只记订阅，不立即拉取，点“更新全部规则源”时拉）。
         // 593修复第3批C：sources 与 seeded 必须同批落盘——旧口径只写
         // seeded，重启后预置源全丢且不再初始化；sources 键缺失的存量
         // （旧版已中招）同样在此补种，用户主动删空（键为 '[]'）不重种。
-        sources = SEED_FILTER_SOURCES.map((s: FilterSource): FilterSource => new FilterSource(s.url, s.name));
+        sources = SEED_FILTER_SOURCES.map((x: FilterSource): FilterSource => new FilterSource(x.url, x.name));
         await prefs.put('sources', JSON.stringify(sources));
         await prefs.put('seeded', true);
         await prefs.flush();
@@ -158,10 +213,11 @@ export class FilterSourceStore {
       this.manualRules = manualRules;
       this.hostsBlocked = hostsBlocked;
       this.prefs = prefs;
-      this.loaded = true;
-      logInfo(`FilterSourceStore 初始化完成，规则源 ${this.sources.length} 个，手动规则 ${this.manualRules.size} 条，hosts ${this.hostsBlocked.size} 条`);
       // r197：持久化的规则进过滤引擎（AdBlocker.init 未必已跑，rebuildEngine 是幂等的、会取当前状态）
       AdBlocker.getInstance().rebuildEngine();
+      this.loaded = true;
+      logInfo(`[启动耗时] FilterSource 解析完成 elapsedMs=${Date.now() - startedAt}`);
+      logInfo(`FilterSourceStore 初始化完成，规则源 ${this.sources.length} 个，手动规则 ${this.manualRules.size} 条，hosts ${this.hostsBlocked.size} 条`);
     } catch (e) {
       logWarn(`FilterSourceStore 初始化失败: ${(e as Error).message}`);
     }
@@ -172,7 +228,22 @@ export class FilterSourceStore {
     if (!this.loaded || !this.prefs) {
       return;
     }
-    await this.prefs.put('sources', JSON.stringify(this.sources));
+    // r751：slim 源省存 domains（可由 rules 派生，加载时 Codec 补回），
+    // 大订阅落盘体积与下次解析量都小一截；domainsDerivable 一并写明
+    const slim: ParsedFilterSource[] = this.sources.map((x: FilterSource): ParsedFilterSource => {
+      const o: ParsedFilterSource = new ParsedFilterSource();
+      o.url = x.url;
+      o.name = x.name;
+      o.enabled = x.enabled;
+      o.lastUpdated = x.lastUpdated;
+      o.ruleCount = x.ruleCount;
+      o.domains = this.slimUrls.has(x.url) ? [] : x.domains;
+      o.domainsDerivable = this.slimUrls.has(x.url);
+      o.rules = x.rules;
+      o.cosmetic = x.cosmetic;
+      return o;
+    });
+    await this.prefs.put('sources', JSON.stringify(slim));
     await this.prefs.put('manual_rules', JSON.stringify(Array.from(this.manualRules)));
     await this.prefs.put('hosts_blocked', JSON.stringify(Array.from(this.hostsBlocked)));
     await this.prefs.flush();
@@ -278,18 +349,26 @@ export class FilterSourceStore {
       if (response.responseCode !== 200) {
         throw new Error(`HTTP ${response.responseCode}`);
       }
-      const domains: string[] = FilterSourceStore.parseRules(response.result as string);
-      source.domains = domains;
-      // r197：同时解析完整网络规则与化妆品选择器，进过滤引擎
       const text: string = response.result as string;
-      source.rules = [];
+      const domains: string[] = FilterSourceStore.parseRules(text);
+      // r197：同时解析完整网络规则与化妆品选择器，进过滤引擎
+      const rules: string[] = [];
       for (const raw of text.split('\n')) {
-        const f: NetworkFilter | null = parseNetworkFilter(raw);
-        if (f) {
-          source.rules.push(raw.trim());
+        if (parseNetworkFilter(raw)) {
+          rules.push(raw.trim());
         }
       }
-      source.cosmetic = extractCosmeticSelectors(text);
+      const cosmetic: string[] = extractCosmeticSelectors(text);
+      // r751：更新结果全空（源站返回空/错误页）且原有规则非空时保留
+      // 原有规则，不把好规则冲掉；新源本来就空则照常写入
+      if (domains.length === 0 && rules.length === 0 && cosmetic.length === 0 &&
+        (source.domains.length > 0 || source.rules.length > 0 || source.cosmetic.length > 0)) {
+        logWarn(`规则源更新结果全空，保留原有规则: ${source.url}`);
+        return 0;
+      }
+      source.domains = domains;
+      source.rules = rules;
+      source.cosmetic = cosmetic;
       source.lastUpdated = Date.now();
       source.ruleCount = domains.length;
       logInfo(`规则源更新完成: ${source.url}，${domains.length} 条规则`);
@@ -342,6 +421,17 @@ export class FilterSourceStore {
           seen.add(r);
           out.push(r);
         }
+      }
+    }
+    return out;
+  }
+
+  /** r751：全部已启用源的规则数组（不去重、不拍平，供引擎按源增量重建） */
+  getEnabledRuleArrays(): string[][] {
+    const out: string[][] = [];
+    for (const s of this.sources) {
+      if (s.enabled && s.rules.length > 0) {
+        out.push(s.rules);
       }
     }
     return out;

@@ -323,4 +323,33 @@ export class TempDirs {
     }
     return removed;
   }
+  /** 确保临时目录存在且确为目录（建不出来/被文件占位返回 false） */
+  private static ensureTempDir(dir: string): boolean {
+    try {
+      fs.mkdirSync(dir, true);
+    } catch (e) {
+      // 已存在是常态，下面 stat 再确认
+    }
+    try {
+      return fs.statSync(dir).isDirectory();
+    } catch (e) {
+      return false;
+    }
+  }
+
+  /**
+   * 探针临时文件路径 <root>/probe/<kind>_<毫秒>_<随机>.tmp；
+   * 未注入根目录或 probe 目录建不出来返回空串（调用方据此放弃探针）。
+   */
+  static probeTempPath(kind: string): string {
+    if (TempDirs.rootDir.length === 0) {
+      return '';
+    }
+    const dir: string = `${TempDirs.rootDir}/probe`;
+    if (!TempDirs.ensureTempDir(dir)) {
+      return '';
+    }
+    const name: string = `${kind}_${Date.now()}_${Math.floor(Math.random() * 1000000)}.tmp`;
+    return `${dir}/${name}`;
+  }
 }

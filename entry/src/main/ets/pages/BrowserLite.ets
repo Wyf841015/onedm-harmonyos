@@ -19,9 +19,8 @@ import window from '@ohos.window';
 import promptAction from '@ohos.promptAction';
 import pasteboard from '@ohos.pasteboard';
 import preferences from '@ohos.data.preferences';
-import fs from '@ohos.file.fs';
 import common from '@ohos.app.ability.common';
-import util from '@ohos.util';
+import media from '@ohos.multimedia.media';
 import { Grabber, GrabbedLink } from '../services/Grabber';
 import { sanitizeGrabQueueLinks, GrabQueueSanitizeResult, isCaptureNoiseUrl } from '../services/GrabQueueSanitizer';
 import { SettingsStore, SEARCH_ENGINES, SearchEngine } from '../services/SettingsStore';
@@ -39,14 +38,20 @@ import { MediaHelper } from '../services/MediaHelper';
 import { Theme } from '../services/Theme';
 import { NavStore } from '../services/NavStore';
 import { HttpClient, RawHttpResponse, ERR_MAIN_DOC_ABORTED } from '../utils/HttpClient';
-import { UserscriptManager, UserscriptInfo } from '../services/UserscriptManager';
 import { SniffRuleManager, SniffSiteOverride } from '../services/SniffRuleManager';
-import { DownloadEngine } from '../services/DownloadEngine';
+import { tryRouteShareUrl } from '../services/ShareRoute';
+import { ShareParser, ShareParseResult } from '../services/ShareParser';
+import { ShareParseSession } from '../services/ShareParseSession';
+import { ShareCandidateDispatcher } from '../services/ShareCandidateDispatcher';
+import { ShareParseDialog, ShareResultDialog } from '../components/TaskDialogs';
+import { StrongSniffStore } from '../services/StrongSniff';
+import { DouyuLive, DouyuRateCandidate } from '../services/DouyuLive';
+import { HuyaLive, HuyaRateInfo } from '../services/HuyaLive';
 import { WebViewFetcher } from '../services/WebViewFetcher';
 import { BrowserGateHosts } from '../services/BrowserGateHosts';
 import { NavWebFetcher } from '../services/NavWebFetcher';
-import { formatSize, isHashLikeName, isGenericMediaName, fallbackMediaName, guessFileName, hostOf, registrableDomain, redirectorTarget, sameUrl, isMediaContentType, isM3u8ContentType, encodeUrlForLoad, isHlsTechName, hlsTitleFileName, titleAsPrefix, isStubMediaName } from '../utils/UrlUtils';
-import { logInfo, logWarn } from '../utils/Logger';
+import { formatSize, isHashLikeName, isGenericMediaName, fallbackMediaName, guessFileName, hostOf, registrableDomain, redirectorTarget, sameUrl, isMediaContentType, isM3u8ContentType, encodeUrlForLoad, isHlsTechName, hlsTitleFileName, titleAsPrefix, isStubMediaName, hostnameOf } from '../utils/UrlUtils';
+import { logInfo, logWarn, redactUrlForLog } from '../utils/Logger';
 import { MountTrace } from '../utils/MountTrace';
 import { Immersive, AvoidAreaSize } from '../services/Immersive';
 
@@ -121,17 +126,26 @@ const SNIFF_SCRIPT: string = `(function () {
     var _cb = '';
     try { _cb = (document.body && document.body.innerText) || ''; } catch (e) {}
     if (!_cb) { try { _cb = (document.documentElement && document.documentElement.innerText) || ''; } catch (e2) {} }
-    var _isCf = _ct.indexOf('Cloudflare') >= 0 || _ct.indexOf('安全验证') >= 0 ||
+    // B-M10：正文仅出现 Cloudflare 字样（如页脚）不算验证页，须与验证特征同现；
+    // 标题命中或正文强特征（正在进行安全验证/Checking your browser 等）才跳过钩子。
+    var _cbf = _cb.substring(0, 2000);
+    var _isCf = _ct.indexOf('安全验证') >= 0 ||
       _ct.indexOf('Just a moment') >= 0 || _ct.indexOf('Attention Required') >= 0 ||
-      _cb.indexOf('Cloudflare') >= 0 || _cb.indexOf('正在进行安全验证') >= 0 ||
-      _cb.indexOf('Ray ID') >= 0 || _cb.indexOf('Checking your browser') >= 0 ||
-      _cb.indexOf('验证您不是自动程序') >= 0;
+      _cbf.indexOf('正在进行安全验证') >= 0 ||
+      _cbf.indexOf('Checking your browser') >= 0 ||
+      _cbf.indexOf('验证您不是自动程序') >= 0 ||
+      (_cbf.indexOf('Cloudflare') >= 0 &&
+        (_cbf.indexOf('Ray ID') >= 0 || _cbf.indexOf('Just a moment') >= 0 ||
+         _cbf.indexOf('Attention Required') >= 0));
     if (_isCf) return;
   } catch (e) {}
   window.__onedmHooked = true;
+  var __onedmFetchAborts = {};
   // 报一次浏览器真实 UA 给下载器（备份：onPageEnd 的 runJavaScript 万一抓不到，这里还有一道）
   try { if (navigator.userAgent) { JSInterface.onUserAgent(navigator.userAgent); } } catch (e) {}
   var reported = {};
+  // B-M13：嗅探缓存上限 256 条 FIFO 淘汰，直播长开不再无限累积请求头/清单正文。
+  var reportedKeys = [];
   function headersToJson(h) {
     try {
       if (!h) return '';
@@ -162,7 +176,10 @@ const SNIFF_SCRIPT: string = `(function () {
       var _path = url.split('?')[0].split('#')[0].toLowerCase();
       var _base = _path.substring(_path.lastIndexOf('/') + 1);
       var _stem = _base.replace(/\\.(ts|m4s)$/, '');
-      if (/(seg|segment|chunk|frag|part)[-_]\\d+/.test(_stem) ||
+      // B-M11：seg001/chunk12/part01 等无分隔符分片名同样排除；词首锚定
+      // （行首或 -/_ 后）防 depart1 类整文件误伤，video2024.ts 仍上报。
+      if (/(^|[-_])(seg|segment|chunk|frag|fragment|part)[-_]\\d+/.test(_stem) ||
+          /(^|[-_])(seg|segment|chunk|frag|fragment|part)\\d+([-_]|$)/.test(_stem) ||
           /^\\d+$/.test(_stem) ||
           /[-_]\\d{1,6}$/.test(_stem) ||
           _path.indexOf('/segments/') >= 0 || _path.indexOf('/chunks/') >= 0) return false;
@@ -173,24 +190,41 @@ const SNIFF_SCRIPT: string = `(function () {
     // 正文是 #EXTM3U 清单就是 HLS，哪怕地址里不带 .m3u8 后缀也要认：
     // 有些站的流地址是无后缀的干净地址（带签名的动态地址），只看后缀会把正片漏掉，
     // 只嗅到带后缀的预览片。没正文时仍按后缀认，避免把所有请求都报上来。
-    var isPlaylist = typeof playlistText === 'string' && playlistText.trim().indexOf('#EXTM3U') === 0;
-    if (!isMediaUrl(url) && !isPlaylist) return;
+    // 593第7批B(原185)：非空内容变化才重报，保留未随本次请求传入的旧字段。
     headersJson = headersJson || '';
     playlistText = playlistText || '';
     var prev = reported[url];
+    var isPlaylist = typeof playlistText === 'string' && playlistText.trim().indexOf('#EXTM3U') === 0;
+    var wasPlaylist = prev && typeof prev.p === 'string' && prev.p.trim().indexOf('#EXTM3U') === 0;
+    if (!isMediaUrl(url) && !isPlaylist && !wasPlaylist) return;
     if (prev) {
-      // 已上报过：只有新带了请求头或清单正文（且之前没记过）时才再报一次
-      var needUpdate = false;
-      if (headersJson.length > 0 && prev.h.length === 0) { prev.h = headersJson; needUpdate = true; }
-      if (playlistText.length > 0 && prev.p.length === 0) { prev.p = playlistText; needUpdate = true; }
-      if (!needUpdate) return;
-      headersJson = prev.h;
-      playlistText = prev.p;
+      // B-M12：只发送本次真正变化的字段——仅请求头更新时不再重报旧清单
+      // 正文（原生侧非空才合并，空串不覆盖已有值）；type 仍按缓存清单判定。
+      var sendHeaders = '';
+      var sendPlaylist = '';
+      if (headersJson.length > 0 && headersJson !== prev.h) {
+        prev.h = headersJson;
+        sendHeaders = headersJson;
+      }
+      if (playlistText.length > 0 && playlistText !== prev.p) {
+        prev.p = playlistText;
+        sendPlaylist = playlistText;
+      }
+      if (!sendHeaders && !sendPlaylist) return;
+      headersJson = sendHeaders;
+      playlistText = sendPlaylist;
     } else {
       reported[url] = { h: headersJson, p: playlistText };
+      reportedKeys.push(url);
+      while (reportedKeys.length > 256) {
+        var evicted = reportedKeys.shift();
+        if (evicted !== url) delete reported[evicted];
+      }
     }
     try {
-      var type = (url.indexOf('.m3u8') >= 0 || (typeof playlistText === 'string' && playlistText.trim().indexOf('#EXTM3U') === 0)) ? 'm3u8' : 'video';
+      // B-L3：.M3U8 大写扩展名同样判 HLS（与 isMediaUrl 的 i 标志一致）
+      var knownPlaylist = playlistText || (prev ? prev.p : '');
+      var type = (/\\.m3u8(\\?|#|$)/i.test(url) || (typeof knownPlaylist === 'string' && knownPlaylist.trim().indexOf('#EXTM3U') === 0)) ? 'm3u8' : 'video';
       if (type === 'm3u8' || url.split('?')[0].toLowerCase().indexOf('.mpd') >= 0) { window.__onedmSawManifest = true; }
       JSInterface.onMediaFound(url, type, headersJson, playlistText);
     } catch (e) {}
@@ -204,9 +238,16 @@ const SNIFF_SCRIPT: string = `(function () {
     if (!url || url.indexOf('blob:') === 0 || url.indexOf('data:') === 0) return;
     try {
       if (el) {
+        // B-M17：source 元素自身宽度恒 0，按所属 video 判定小尺寸。
+        var owner = el;
+        try {
+          if (el.tagName === 'SOURCE' && el.parentElement) owner = el.parentElement;
+        } catch (eOwner) {}
         var w = 0;
-        try { w = el.getBoundingClientRect ? el.getBoundingClientRect().width : (el.clientWidth || 0); } catch (e) {}
-        if (w > 0 && window.innerWidth > 0 && w < window.innerWidth * 0.33) return;
+        try { w = owner.getBoundingClientRect ? owner.getBoundingClientRect().width : (owner.clientWidth || 0); } catch (e) {}
+        // B-M14：窄布局主播放器（宽视口下不足 1/3 但绝对宽度不小）不再误杀；
+        // 仅相对窄且绝对宽 <200 的缩略播放器才丢，未布局 w=0 照常上报。
+        if (w > 0 && w < 200 && window.innerWidth > 0 && w < window.innerWidth * 0.33) return;
       }
     } catch (e) {}
     // r537：type 报 'domvideo' 带上来源——这是 <video> 元素真正在用的源，
@@ -217,10 +258,89 @@ const SNIFF_SCRIPT: string = `(function () {
   // 只挖 http(s) 直链且后缀是媒体格式（含无后缀 .m3u8 内容另走 isPlaylist 判定），
   // 去重后逐条走 report()，天然继承 report 的后缀/清单检查与原生侧去重节流。
   var minedSeen = {};
+  var minedSeenKeys = [];
   // r637：深度嗅探——仅文本/JSON 类 Content-Type 才扫描（图片/字体/视频二进制
   // 绝不转字符串扫，防卡顿）；无 CT 时靠下方 NUL 检测兜底。正则来自规则库
   // bodyScanRegex（注入时替换占位符），编译失败回退内置式；try-catch+次数上限防 ReDoS。
-  function mineBodyUrls(text, headersJson, contentType) {
+  // r691-28：正文挖出的地址仅同源时完整继承原请求头
+  // r691-28：不同协议、主机、端口均按跨源处理，同站子域不再豁免
+  // r691-28：复用 scopedFinalHeaders 的敏感头过滤规则，解析异常返回空串
+  function scopedMinedHeaders(headersJson, sourceUrl, targetUrl) {
+    try {
+      if (!headersJson ||
+          typeof sourceUrl !== 'string' ||
+          typeof targetUrl !== 'string' ||
+          !sourceUrl.trim() ||
+          !targetUrl.trim()) {
+        return '';
+      }
+      var src = new URL(sourceUrl, location.href);
+      var dst = new URL(targetUrl, src.href);
+      // r691-28：拒绝不透明源，避免两个 null origin 被误判为同源
+      if (!src.origin || !dst.origin ||
+          src.origin === 'null' || dst.origin === 'null') {
+        return '';
+      }
+      return scopedFinalHeaders(headersJson, src.href, dst.href);
+    } catch (e) {
+      return '';
+    }
+  }
+  // 自检修复A组：跨源重定向必须剥敏感头，即使同站也不能把原请求凭据错绑到新目标。
+  function scopedFinalHeaders(headersJson, origUrl, finalUrl) {
+    try {
+      if (!headersJson) return '';
+      if (!finalUrl || finalUrl === origUrl) return headersJson;
+      var src = new URL(origUrl, location.href);
+      var dst = new URL(finalUrl, src.href);
+      if (src.origin === dst.origin) return headersJson;
+      var obj = JSON.parse(headersJson);
+      if (!obj || typeof obj !== 'object' || Array.isArray(obj)) return '';
+      var out = Object.create(null);
+      Object.keys(obj).forEach(function (k) {
+        var n = k.trim().toLowerCase();
+        var sensitive = n === 'cookie' || n === 'authorization' ||
+          n === 'proxy-authorization' || n.indexOf('token') >= 0 ||
+          n.indexOf('secret') >= 0 || n.indexOf('password') >= 0 ||
+          n.indexOf('api-key') >= 0 || n.indexOf('auth') >= 0;
+        if (!sensitive) out[k] = obj[k];
+      });
+      return JSON.stringify(out);
+    } catch (e) { return ''; }
+  }
+  // B-M23：有界提取 JSON 字符串叶子供挖 URL——限深/限节点/限长，
+  // 不再对大嵌套对象全量 JSON.stringify 后才截断。
+  function boundedJsonText(data) {
+    var parts = [];
+    var total = 0;
+    var budget = 2000;
+    function walk(val, depth) {
+      if (budget <= 0 || total > 524288 || depth > 6 || val === null || val === undefined) return;
+      budget--;
+      if (typeof val === 'string') {
+        var t = val.length > 4096 ? val.substring(0, 4096) : val;
+        parts.push(t);
+        total += t.length + 1;
+        return;
+      }
+      if (typeof val !== 'object') return;
+      if (Array.isArray(val)) {
+        for (var i = 0; i < val.length && budget > 0; i++) walk(val[i], depth + 1);
+        return;
+      }
+      var seen = 0;
+      for (var k in val) {
+        if (budget <= 0 || seen >= 200) break;
+        seen++;
+        if (k.length <= 4096) { parts.push(k); total += k.length + 1; }
+        walk(val[k], depth + 1);
+      }
+    }
+    try { walk(data, 0); } catch (e) {}
+    var out = parts.join(' ');
+    return out.length > 524288 ? out.substring(0, 524288) : out;
+  }
+  function mineBodyUrls(text, headersJson, contentType, sourceUrl) {
     if (!__BODY_MINE__ || typeof text !== 'string' || text.length < 8) return;
     try {
       var ct = String(contentType || '').split(';')[0].trim().toLowerCase();
@@ -247,17 +367,28 @@ const SNIFF_SCRIPT: string = `(function () {
         if (scanReSrc) re = new RegExp(scanReSrc, 'gi');
       } catch (eRe) { re = null; }
       if (!re) {
-        re = /https?:\\\/\\\/[^\\s"'<>\\\\]+?\\.(m3u8|mpd|mp4|flv|m4s)(?:\\?[^\\s"'<>\\\\]*)?/gi;
+        re = /https?:\\/\\/[^\\s"'<>\\\\]+?\\.(m3u8|mpd|mp4|flv|m4s)(?:\\?[^\\s"'<>\\\\]*)?/gi;
       }
       var m;
       var count = 0;
-      while ((m = re.exec(body)) !== null && count < 8) {
+      var iter = 0;
+      while ((m = re.exec(body)) !== null && count < 8 && iter < 64) {
+        iter++;
         var u = m[0];
-        if (minedSeen[u]) continue;
-        minedSeen[u] = 1;
+        if (!u) { re.lastIndex++; continue; }
+        // B-M15：去重记已报请求头签名——后到接口带更新的头时重报，
+        // 不再被首次无头上报永久挡住；同头重复仍去重。
+        var minedHeaders = scopedMinedHeaders(headersJson || '', sourceUrl || '', u);
+        if (minedSeen[u] !== undefined &&
+            (!minedHeaders || minedSeen[u] === minedHeaders)) continue;
+        if (minedSeen[u] === undefined) {
+          minedSeenKeys.push(u);
+          while (minedSeenKeys.length > 512) delete minedSeen[minedSeenKeys.shift()];
+        }
+        minedSeen[u] = minedHeaders;
         count++;
         // 带原请求头上报：签名站挖出的地址没头容易 403
-        report(u, headersJson || '', '');
+        report(u, minedHeaders, '');
       }
     } catch (e) {}
   }
@@ -278,8 +409,11 @@ const SNIFF_SCRIPT: string = `(function () {
   }
   function reportMedia(url, contentType, headersJson) {
     if (!url || !isMediaContentType(contentType)) return;
+    // B-M16：按 MIME 上报同样过分片过滤——video/mp2t 的 .ts/.m4s 分片
+    // 不再逐片调原生桥（与 report/isMediaUrl 同口径）。
+    if (/\\.(ts|m4s)(\\?|#|$)/i.test(url) && !isMediaUrl(url)) return;
     try {
-      var t = String(contentType).toLowerCase().indexOf('mpegurl') >= 0 || url.indexOf('.m3u8') >= 0 ? 'm3u8' : 'video';
+      var t = String(contentType).toLowerCase().indexOf('mpegurl') >= 0 || /\\.m3u8(\\?|#|$)/i.test(url) ? 'm3u8' : 'video';
       if (t === 'm3u8' || String(contentType).toLowerCase().indexOf('dash') >= 0 ||
           url.split('?')[0].toLowerCase().indexOf('.mpd') >= 0) { window.__onedmSawManifest = true; }
       JSInterface.onMediaFound(url, t, headersJson || '', '', contentType);
@@ -301,10 +435,14 @@ const SNIFF_SCRIPT: string = `(function () {
         c === 'application/x-tar' || c === 'application/gzip';
       if (!isAttach && !(binaryMime && len > 1048576)) return;
       if (!isAttach && (c.indexOf('text/') === 0 || c.indexOf('image/') === 0)) return;
+      // 593第7批B(原305)：模板字符串中的正则反斜杠双重转义。
       var fileName = '';
-      var mStar = /filename\*\s*=\s*[^']*'[^']*'([^;]+)/i.exec(cd || '');
-      var mPlain = /filename\s*=\s*"?([^";]+)"?/i.exec(cd || '');
+      var mStar = /filename\\*\\s*=\\s*[^']*'[^']*'([^;]+)/i.exec(cd || '');
+      // B-L4：引号内的分号是文件名的一部分（filename="part;01.zip"），先认带引号形式并反转义
+      var mQuoted = /filename\\s*=\\s*"((?:\\\\.|[^"\\\\])*)"/i.exec(cd || '');
+      var mPlain = /filename\\s*=\\s*([^";]+)/i.exec(cd || '');
       if (mStar) { try { fileName = decodeURIComponent(mStar[1].trim()); } catch (e) { fileName = mStar[1].trim(); } }
+      else if (mQuoted) { fileName = mQuoted[1].replace(/\\\\(.)/g, '$1').trim(); }
       else if (mPlain) { fileName = mPlain[1].trim(); }
       attachSeen[url] = 1;
       JSInterface.onAttachmentFound(url, fileName, headersJson || '', c, len || 0);
@@ -323,7 +461,17 @@ const SNIFF_SCRIPT: string = `(function () {
     XMLHttpRequest.prototype.setRequestHeader = function (header, value) {
       try {
         if (!this.headers) this.headers = {};
-        this.headers[header] = value;
+        // B-M18：同名请求头（大小写不敏感）按浏览器实际发送口径逗号合并，
+        // 不再只保留最后一次值。
+        var existingKey = null;
+        for (var hk in this.headers) {
+          if (hk.toLowerCase() === String(header).toLowerCase()) { existingKey = hk; break; }
+        }
+        if (existingKey !== null) {
+          this.headers[existingKey] = this.headers[existingKey] + ', ' + value;
+        } else {
+          this.headers[header] = value;
+        }
       } catch (e) {}
       return origSetHeader.apply(this, arguments);
     };
@@ -333,10 +481,24 @@ const SNIFF_SCRIPT: string = `(function () {
         var self = this;
         var u0 = typeof url === 'string' ? url : String(url);
         report(u0, '', '');
+        // 593第3批B(337)：同一 XHR 复用 open 时先摘旧监听、清旧请求头，
+        // 代次隔离响应，避免正文/头与历史 URL 错绑。
+        if (this.__onedmLoadHandler) {
+          try { this.removeEventListener('load', this.__onedmLoadHandler); } catch (e) {}
+        }
+        this.headers = {};
+        var xhrGen = (this.__onedmGen || 0) + 1;
+        this.__onedmGen = xhrGen;
         // 响应回来时请求头已齐全，还能拿到清单正文，再报一次
-        this.addEventListener('load', function () {
+        this.__onedmLoadHandler = function () {
+          if (self.__onedmGen !== xhrGen) return;
           try {
+            // 593第5批C(B368)：原始地址在相对请求或重定向后会导致清单分片解析错基。
+            var finalUrl = u0;
+            try { finalUrl = self.responseURL || u0; } catch (eUrl) {}
             var h = self.headers ? JSON.stringify(self.headers) : '';
+            // 自检修复A组：XHR 响应上报统一使用与最终地址匹配的请求头。
+            var hFinal = scopedFinalHeaders(h, u0, finalUrl);
             var text = '';
             var bodyText = '';
             try {
@@ -356,7 +518,10 @@ const SNIFF_SCRIPT: string = `(function () {
               try {
                 var resp = self.response;
                 if (resp && resp instanceof ArrayBuffer && resp.byteLength >= 7) {
-                  var headBytes = new Uint8Array(resp, 0, 7);
+                  // B-M20：跳过 UTF-8 BOM（EF BB BF）再认 #EXTM3U 头
+                  var _bom = (resp.byteLength >= 10 && new Uint8Array(resp, 0, 3)[0] === 0xEF &&
+                    new Uint8Array(resp, 0, 3)[1] === 0xBB && new Uint8Array(resp, 0, 3)[2] === 0xBF) ? 3 : 0;
+                  var headBytes = new Uint8Array(resp, _bom, 7);
                   var head = '';
                   for (var i = 0; i < 7; i++) { head += String.fromCharCode(headBytes[i]); }
                   if (head === '#EXTM3U') {
@@ -365,22 +530,30 @@ const SNIFF_SCRIPT: string = `(function () {
                 }
               } catch (e3) {}
             }
-            report(u0, h, text);
+            report(finalUrl, hFinal, text);
             // r716②+r583：正文过筛——传全量 responseText（JSON/HTML 接口），
             // 此前只传清单正文、JSON 响应传的是空串，等于没挖。清单正文已 report 过，不重复挖。
-            if (bodyText && bodyText !== text) mineBodyUrls(bodyText, h, (function () { try { return self.getResponseHeader('content-type') || ''; } catch (eCt) { return ''; } })());
+            if (bodyText && bodyText !== text) mineBodyUrls(bodyText, hFinal, (function () { try { return self.getResponseHeader('content-type') || ''; } catch (eCt) { return ''; } })(), finalUrl);
+            // B-M19：responseType=json 时 responseText 不可用，序列化 response 对象再挖；
+            // 数组先截前 2000 项防大对象全量序列化（与 fetch json() 同口径）。
+            if (self.responseType === 'json' && self.response) {
+              try {
+                mineBodyUrls(boundedJsonText(self.response), hFinal, 'application/json', finalUrl);
+              } catch (eJson) {}
+            }
             // r86：响应一到就按 Content-Type 报（不等正文），无后缀清单靠它认
             try {
               var ct0 = '';
               try { ct0 = self.getResponseHeader('content-type') || ''; } catch (e4) {}
-              if (ct0) reportMedia(u0, ct0, h);
+              if (ct0) reportMedia(finalUrl, ct0, hFinal);
               var cd0 = ''; var cl0 = 0;
               try { cd0 = self.getResponseHeader('content-disposition') || ''; } catch (e6) {}
               try { cl0 = parseInt(self.getResponseHeader('content-length') || '0', 10) || 0; } catch (e7) {}
-              reportAttachment(u0, cd0, ct0, cl0, h);
+              reportAttachment(finalUrl, cd0, ct0, cl0, hFinal);
             } catch (e5) {}
           } catch (e) {}
-        });
+        };
+        this.addEventListener('load', this.__onedmLoadHandler);
       } catch (e) {}
       return origOpen.apply(this, arguments);
     };
@@ -390,18 +563,38 @@ const SNIFF_SCRIPT: string = `(function () {
       var u = '';
       var h = '';
       try {
-        u = typeof resource === 'string' ? resource : (resource && resource.url ? resource.url : '');
-        if (init && init.headers) { h = headersToJson(init.headers); }
-        report(u, h, '');
+        // 593第5批C(B392)：旧逻辑漏取 URL 对象地址和 Request 自带请求头。
+        if (typeof resource === 'string') {
+          u = resource;
+        } else if (typeof URL !== 'undefined' && resource instanceof URL) {
+          u = resource.href;
+        } else {
+          u = resource && resource.url ? resource.url : '';
+        }
+        if (init && init.headers) {
+          h = headersToJson(init.headers);
+        } else if (resource && resource.headers) {
+          h = headersToJson(resource.headers);
+        }
+        // B-M21：请求前不上报——404/取消的地址不成候选，响应 ok 后再报。
       } catch (e) {}
+      // 自检修复A组：等待响应前保存原地址，跨源重定向后剥敏感头。
+      var origU = u;
       var response = await origFetch.apply(this, arguments);
+      // 593第5批C(B368)：原始地址可能错基，响应上报和正文闭包统一使用最终地址。
+      try { u = (response && response.url) || u; } catch (eUrl) {}
+      var hFinal = scopedFinalHeaders(h, origU, u);
+      // B-M21：仅 2xx 响应上报媒体地址（最终 URL + 按最终地址过滤的头）
+      try {
+        if (response && response.ok) report(u, hFinal, '');
+      } catch (eOk) {}
       // r86：响应一到就按 Content-Type 报（不等 body 被读），无后缀清单靠它认
       try {
-        if (response && response.headers && response.headers.get) {
+        if (response && response.ok && response.headers && response.headers.get) {
           var ctf = response.headers.get('content-type') || '';
-          if (ctf) reportMedia(u, ctf, h);
+          if (ctf) reportMedia(u, ctf, hFinal);
           reportAttachment(u, response.headers.get('content-disposition') || '', ctf,
-            parseInt(response.headers.get('content-length') || '0', 10) || 0, h);
+            parseInt(response.headers.get('content-length') || '0', 10) || 0, hFinal);
         }
       } catch (e3) {}
       try {
@@ -411,10 +604,12 @@ const SNIFF_SCRIPT: string = `(function () {
             var textData = await origText();
             try {
               if (typeof textData === 'string' && textData.trim().indexOf('#EXTM3U') === 0) {
-                report(u, h, textData);
+                report(u, hFinal, textData);
+              } else {
+                // B-M22：清单正文不再挖掘，清单内分片不当独立媒体上报
+                // r716②：正文过筛——从 fetch 响应正文挖嵌着的流直链
+                mineBodyUrls(textData, hFinal, ctf, u);
               }
-              // r716②：正文过筛——从 fetch 响应正文挖嵌着的流直链
-              mineBodyUrls(textData, h, ctf);
             } catch (e2) {}
             return textData;
           };
@@ -423,7 +618,13 @@ const SNIFF_SCRIPT: string = `(function () {
           var origJson = response.json.bind(response);
           response.json = async function () {
             var data = await origJson();
-            try { mineBodyUrls(JSON.stringify(data), h, 'application/json'); } catch (e2) {}
+            // 593第8批B(原426行)：关闭正文挖掘时跳过序列化，大数组仅挖掘前2000项
+            if (!__BODY_MINE__) {
+              return data;
+            }
+            try {
+              mineBodyUrls(boundedJsonText(data), hFinal, 'application/json', u);
+            } catch (e2) {}
             return data;
           };
           // 播放器用 arrayBuffer() 读清单时 text() 不会被调，正文就拿不到：也包上 arrayBuffer()
@@ -432,11 +633,14 @@ const SNIFF_SCRIPT: string = `(function () {
             var buf = await origArrayBuffer();
             try {
               if (buf && buf.byteLength >= 7) {
-                var headBytes = new Uint8Array(buf, 0, 7);
+                // B-M24：跳过 UTF-8 BOM 再认 #EXTM3U 头（同 B-M20）
+                var _fbom = (buf.byteLength >= 10 && new Uint8Array(buf, 0, 3)[0] === 0xEF &&
+                  new Uint8Array(buf, 0, 3)[1] === 0xBB && new Uint8Array(buf, 0, 3)[2] === 0xBF) ? 3 : 0;
+                var headBytes = new Uint8Array(buf, _fbom, 7);
                 var head = '';
                 for (var i = 0; i < 7; i++) { head += String.fromCharCode(headBytes[i]); }
                 if (head === '#EXTM3U') {
-                  report(u, h, new TextDecoder().decode(buf));
+                  report(u, hFinal, new TextDecoder().decode(buf));
                 } else if (buf.byteLength <= 524288) {
                   // r716②+r583：arrayBuffer 读 JSON 接口时补正文过筛；只解码文本类
                   // Content-Type（或无 CT 时靠 mineBodyUrls 的 NUL 检测兜底），
@@ -446,7 +650,7 @@ const SNIFF_SCRIPT: string = `(function () {
                   var ctl = String(ctab).toLowerCase();
                   if (!ctl || ctl.indexOf('json') >= 0 || ctl.indexOf('text/') === 0 ||
                       ctl.indexOf('javascript') >= 0 || ctl.indexOf('xml') >= 0) {
-                    mineBodyUrls(new TextDecoder().decode(buf), h, ctab);
+                    mineBodyUrls(new TextDecoder().decode(buf), hFinal, ctab, u);
                   }
                 }
               }
@@ -466,6 +670,8 @@ const SNIFF_SCRIPT: string = `(function () {
           !MediaSource.prototype.__onedmHooked) {
         var origAddSourceBuffer = MediaSource.prototype.addSourceBuffer;
         MediaSource.prototype.addSourceBuffer = function (mimeType) {
+          // B-L5：原调用成功后才记录 MSE 状态——不支持的 MIME 抛错时不误报、不起提示定时器
+          var result = origAddSourceBuffer.apply(this, arguments);
           try {
             if (!window.__onedmMseSeen) {
               window.__onedmMseSeen = true;
@@ -479,7 +685,7 @@ const SNIFF_SCRIPT: string = `(function () {
               }, 6000);
             }
           } catch (e) {}
-          return origAddSourceBuffer.apply(this, arguments);
+          return result;
         };
         MediaSource.prototype.__onedmHooked = true;
       }
@@ -617,47 +823,217 @@ const SNIFF_SCRIPT: string = `(function () {
     // credentials 用 same-origin（默认）：跨站不带 Cookie——播放器本身就是裸拉签名地址；写 include 会要求
     // CDN 回 Access-Control-Allow-Credentials，视频 CDN 一般不回，浏览器直接以 CORS 失败拒掉（Failed to fetch）。
     // 带头拉失败时再裸拉一次（自定义头可能触发 CORS 预检被拒，裸拉没有预检）。
-    window.__onedmWebFetch = function (id, url, headersJson) {
+    // 593修复第9批：分片和错误回调原样透传请求令牌，由 WebViewFetcher 统一校验。
+    var __onedmWebFetchFn = function (id, token, url, headersJson) {
       var headers = {};
       try { headers = JSON.parse(headersJson); } catch (e) {}
       var doFetch = window.__onedmOrigFetch || window.fetch;
+      /* B-M280：AbortController 注册表（重复注入不重置），原生超时/清理时按 id 终止。 */
+      if (!__onedmFetchAborts) { __onedmFetchAborts = {}; }
+      var abortCtrl = null;
+      try { abortCtrl = new AbortController(); } catch (e) {}
+      if (abortCtrl) { __onedmFetchAborts[id] = abortCtrl; }
       function tryFetch(hdrs) {
-        return doFetch(url, { headers: hdrs, credentials: 'same-origin' });
+        var opts = { headers: hdrs, credentials: 'same-origin' };
+        if (abortCtrl) { opts.signal = abortCtrl.signal; }
+        return doFetch(url, opts);
+      }
+      /* B-M275：裸重试只保留 Range/If-Range，保字节区间语义，其余头丢弃绕 CORS 预检。 */
+      function rangeOnlyHeaders() {
+        var kept = {};
+        for (var k in headers) {
+          var lk = String(k).toLowerCase();
+          if (lk === 'range' || lk === 'if-range') { kept[k] = headers[k]; }
+        }
+        return kept;
+      }
+      // r692-B：跨 chunk 嗅探响应开头，跳过 UTF-8 BOM 与前导空白，不依赖 Content-Type。
+      var sniffPos = 0;
+      var sniffHead = '';
+      function checkWebFetchHead(bytes, reader) {
+        var bom = [239, 187, 191];
+        for (var i = 0; i < bytes.length; i++) {
+          var b = bytes[i];
+          var pos = sniffPos++;
+          if (pos === 0 && b === bom[0]) { continue; }
+          if (pos > 0 && pos < 3 && sniffHead.length === 0 && bytesBomPending) {
+            if (b !== bom[pos]) { return true; }
+            if (pos === 2) { bytesBomPending = false; }
+            continue;
+          }
+          bytesBomPending = false;
+          if (sniffHead.length === 0) {
+            if (b === 32 || (b >= 9 && b <= 13)) { continue; }
+            if (b !== 60) { return true; }
+          }
+          sniffHead += String.fromCharCode(b >= 65 && b <= 90 ? b + 32 : b);
+          var isXml = sniffHead.indexOf('<?xml') === 0;
+          if (sniffHead.indexOf('<!doctype html') === 0 ||
+              sniffHead.indexOf('<html') === 0 ||
+              sniffHead.indexOf('<head') === 0 ||
+              sniffHead.indexOf('<body') === 0 ||
+              sniffHead.indexOf('<title') === 0 ||
+              (isXml && sniffPos <= 512 && sniffHead.indexOf('<html') >= 0)) {
+            if (reader) {
+              try { reader.cancel().catch(function () {}); } catch (e) {}
+            }
+            throw new Error('WEBFETCH_HTML_LANDING');
+          }
+          // r692-B：普通标志扣至 16 字节，XML 扣至响应前 512 字节，短前缀继续等待。
+          if (isXml ? sniffPos >= 512 : sniffHead.length >= 16) {
+            return true;
+          }
+        }
+        return false;
+      }
+      var bytesBomPending = true;
+      /* 593修复⑩：流式读响应体分块回传 + 累计字节上限（旧口径 arrayBuffer
+         整文件入内存，大文件可耗尽渲染进程）；getReader 不可用时才回落
+         arrayBuffer 且限 8MB（Content-Length 预检 + 实际长度复核）。 */
+      var MAX_WEBFETCH_BYTES = 134217728;
+      function sendBytes(bytes, isLast) {
+        var CHUNK = 32768;
+        if (bytes.length === 0) {
+          if (isLast) { JSInterface.onWebFetchChunk(id, token, '', true); }
+          return;
+        }
+        for (var i = 0; i < bytes.length; i += CHUNK) {
+          var end = Math.min(i + CHUNK, bytes.length);
+          var slice = bytes.subarray(i, end);
+          var binary = '';
+          var APPLY = 0x8000;
+          for (var k = 0; k < slice.length; k += APPLY) {
+            binary += String.fromCharCode.apply(null, slice.subarray(k, Math.min(k + APPLY, slice.length)));
+          }
+          var b64 = btoa(binary);
+          // 593第3批B(653)：分块桥接失败必须抛错走 onWebFetchError，
+          // 不得吞掉后仍发成功结束标记造成静默损坏。
+          JSInterface.onWebFetchChunk(id, token, b64, isLast && end >= bytes.length);
+        }
       }
       tryFetch(headers)
         .catch(function (e) {
-          return tryFetch({});
+          /* B-M275/M280：已 abort 不得重试（否则终止反而启动第二次请求）。 */
+          if (abortCtrl && abortCtrl.signal.aborted) { throw e; }
+          return tryFetch(rangeOnlyHeaders());
         })
         .then(function (r) {
           if (!r.ok) { throw new Error('HTTP ' + r.status); }
-          return r.arrayBuffer();
-        })
-        .then(function (buf) {
-          var bytes = new Uint8Array(buf);
-          var CHUNK = 32768;
-          if (bytes.length === 0) {
-            try { JSInterface.onWebFetchChunk(id, '', true); } catch (e) {}
-            return;
-          }
-          // base64 编码：分块 String.fromCharCode.apply 一次转一截，别逐字节拼字符串
-          // （逐字节拼几 MB 要几百万次字符串拼接，是之前最慢的一环）。
-          for (var i = 0; i < bytes.length; i += CHUNK) {
-            var end = Math.min(i + CHUNK, bytes.length);
-            var slice = bytes.subarray(i, end);
-            var binary = '';
-            var APPLY = 0x8000;
-            for (var k = 0; k < slice.length; k += APPLY) {
-              binary += String.fromCharCode.apply(null, slice.subarray(k, Math.min(k + APPLY, slice.length)));
+          // r691-23：严格解析 Content-Length，缺失、非法、NaN、溢出均视为未知
+          var declared = -1;
+          try {
+            var cl = r.headers && r.headers.get ? r.headers.get('content-length') : null;
+            if (typeof cl === 'string') {
+              cl = cl.trim();
+              if (/^[0-9]+$/.test(cl)) {
+                var parsedLength = Number(cl);
+                if (Number.isSafeInteger(parsedLength) && parsedLength >= 0) {
+                  declared = parsedLength;
+                }
+              }
             }
-            var b64 = btoa(binary);
-            try { JSInterface.onWebFetchChunk(id, b64, end >= bytes.length); } catch (e) {}
+          } catch (e) {
+            declared = -1;
           }
+          // r692-B：明确声明空响应时直接报错，不发送成功结束标记。
+          if (declared === 0) {
+            throw new Error('WEBFETCH_EMPTY');
+          }
+          // r691-23：无流式读取能力时，必须先确认声明长度已知且不超过 8MB
+          var canStream = !!(r.body && typeof r.body.getReader === 'function');
+          var fallbackLimit = 8388608;
+          if (!canStream && (declared < 0 || declared > fallbackLimit)) {
+            throw new Error('WEBFETCH_STREAM_UNSUPPORTED: ' + declared);
+          }
+          // r691-23：保留全局响应大小限制
+          if (declared > MAX_WEBFETCH_BYTES) {
+            throw new Error('WEBFETCH_SIZE_LIMIT: ' + declared);
+          }
+          if (canStream) {
+            var reader = r.body.getReader();
+            var total = 0;
+            // r692-B：首部判定完成前扣住所有非空 chunk，避免短前缀提前回传。
+            var headChecked = false;
+            var pending = [];
+            function flushPending() {
+              for (var j = 0; j < pending.length; j++) {
+                sendBytes(pending[j], false);
+              }
+              pending = [];
+              headChecked = true;
+            }
+            var pump = function () {
+              return reader.read().then(function (res) {
+                if (res.done) {
+                  // r692-B：空流报错；非空短流未命中完整 HTML 标志才放行。
+                  if (total === 0) {
+                    throw new Error('WEBFETCH_EMPTY');
+                  }
+                  if (!headChecked) { flushPending(); }
+                  JSInterface.onWebFetchChunk(id, token, '', true);
+                  return;
+                }
+                var value = res.value;
+                total += value.byteLength;
+                if (total > MAX_WEBFETCH_BYTES) {
+                  try { reader.cancel(); } catch (e) {}
+                  throw new Error('WEBFETCH_SIZE_LIMIT: ' + total);
+                }
+                if (value.byteLength === 0) { return pump(); }
+                var bytes = new Uint8Array(value.buffer, value.byteOffset, value.byteLength);
+                if (!headChecked) {
+                  pending.push(bytes);
+                  if (checkWebFetchHead(bytes, reader)) {
+                    flushPending();
+                  }
+                } else {
+                  sendBytes(bytes, false);
+                }
+                return pump();
+              });
+            };
+            // B-M25：分块桥接抛错也要取消 reader（cancel 的异步拒绝一并吞掉，
+            // 不掩盖原始错误），否则流连接悬着继续下载。
+            return pump().catch(function (e) {
+              try {
+                var cancelPromise = reader.cancel();
+                if (cancelPromise && cancelPromise.catch) { cancelPromise.catch(function () {}); }
+              } catch (e2) {}
+              throw e;
+            });
+          }
+          // r691-23：非流式回退二次守卫，未知长度绝不调用 arrayBuffer
+          if (!Number.isSafeInteger(declared) ||
+              declared < 0 ||
+              declared > fallbackLimit) {
+            throw new Error('WEBFETCH_STREAM_UNSUPPORTED: ' + declared);
+          }
+          return r.arrayBuffer().then(function (buf) {
+            // r691-23：声明长度可能偏小，发送前按实际字节数复核
+            var actual = buf.byteLength;
+            if (actual > fallbackLimit || actual > MAX_WEBFETCH_BYTES) {
+              throw new Error('WEBFETCH_SIZE_LIMIT: ' + actual);
+            }
+            // r692-B：非流式空响应报错，首部嗅探通过后才允许回传。
+            if (actual === 0) {
+              throw new Error('WEBFETCH_EMPTY');
+            }
+            var bytes = new Uint8Array(buf);
+            checkWebFetchHead(bytes, null);
+            sendBytes(bytes, false);
+            JSInterface.onWebFetchChunk(id, token, '', true);
+          });
         })
         .catch(function (e) {
-          try { JSInterface.onWebFetchError(id, (e && e.message) ? e.message : String(e)); } catch (e2) {}
+          try { JSInterface.onWebFetchError(id, token, (e && e.message) ? e.message : String(e)); } catch (e2) {}
+        })
+        .then(function () {
+          /* B-M280：结算后删 abort 注册，防注册表累积。 */
+          try { delete __onedmFetchAborts[id]; } catch (e) {}
         });
     };
   } catch (e) {}
+  try { Object.defineProperty(window, '__onedmWebFetch', { value: __onedmWebFetchFn, writable: false, configurable: false, enumerable: false }); } catch (e) {}
 })();`;
 
 /** 密码检测脚本：监听表单提交，抓到账号密码后通过 JS 桥问用户是否保存 */
@@ -670,7 +1046,38 @@ const PASSWORD_SCRIPT: string = `(function () {
       if (!form || form.tagName !== 'FORM') return;
       var pwd = form.querySelector('input[type="password"]');
       if (!pwd || !pwd.value) return;
-      var user = form.querySelector('input[type="text"], input[type="email"], input[name*="user" i], input[name*="email" i], input[name*="account" i]');
+      // B-L6：账号框分级打分选，不按 DOM 序取首个文本框（验证码框排前面会被误认成账号）。
+      // autocomplete 语义最准，其次 email 类型/账号语义字段；验证码类字段排除
+      // （code/verify 仅在无账号语义时排除，不误伤 userCode 类字段）；同分优先密码框之前最近者。
+      var inputs = form.querySelectorAll('input');
+      var pwdIdx = -1;
+      for (var i = 0; i < inputs.length; i++) {
+        if (inputs[i] === pwd) { pwdIdx = i; break; }
+      }
+      var user = null;
+      var bestScore = -1;
+      for (var j = 0; j < inputs.length; j++) {
+        var el = inputs[j];
+        var type = String(el.type || 'text').toLowerCase();
+        if (type !== 'text' && type !== 'email' && type !== 'tel' && type !== '') continue;
+        if (!el.value) continue;
+        var ac = String(el.getAttribute('autocomplete') || '').toLowerCase();
+        var hint = (String(el.name || '') + ' ' + String(el.id || '') + ' ' +
+          String(el.placeholder || '')).toLowerCase();
+        var score = 10;
+        if (ac === 'username') score = 100;
+        else if (ac === 'email') score = 90;
+        else if (type === 'email') score = 80;
+        else if (/(^|[^a-z])(user|username|account|login|email|mail|phone|mobile)([^a-z]|$)/.test(hint) ||
+          hint.indexOf('账号') >= 0 || hint.indexOf('邮箱') >= 0 || hint.indexOf('手机') >= 0) score = 70;
+        else if (type === 'tel') score = 40;
+        var isCode = hint.indexOf('captcha') >= 0 || hint.indexOf('otp') >= 0 ||
+          hint.indexOf('验证码') >= 0 ||
+          (/(^|[^a-z])(code|verify|verification|sms)([^a-z]|$)/.test(hint) && score < 70);
+        if (isCode && score < 90) continue;
+        if (pwdIdx >= 0 && j < pwdIdx) score += 5 - Math.min(4, (pwdIdx - j) * 0.1);
+        if (score > bestScore) { bestScore = score; user = el; }
+      }
       var username = user ? user.value : '';
       if (username.length === 0) return;
       JSInterface.onLoginForm(location.hostname, username, pwd.value);
@@ -699,13 +1106,26 @@ const FIND_SCRIPT: string = `(function () {
     window.__onedmFindTotal = 0;
     window.__onedmFindCurrent = -1;
     if (!q) return 0;
-    var query = String(q).toLowerCase();
+    // B-L7：用不区分大小写的字面量正则直接匹配原文并取原始下标，不再用
+    // toLowerCase() 后的下标切原文（İ 等字符小写后长度变化会高亮错位/越界）。
+    var query = String(q);
+    var esc = '';
+    var specials = '.*+?^$()|[]{}';
+    for (var k = 0; k < query.length; k++) {
+      var ch = query.charAt(k);
+      if (specials.indexOf(ch) >= 0 || ch === String.fromCharCode(92)) {
+        esc += String.fromCharCode(92);
+      }
+      esc += ch;
+    }
+    var re = new RegExp(esc, 'gi');
     var walker = document.createTreeWalker(document.body, NodeFilter.SHOW_TEXT, {
       acceptNode: function (node) {
         if (!node.nodeValue) return NodeFilter.FILTER_REJECT;
         var p = node.parentNode;
         if (p && (p.tagName === 'SCRIPT' || p.tagName === 'STYLE' || p.tagName === 'TEXTAREA' || p.tagName === 'INPUT')) return NodeFilter.FILTER_REJECT;
-        if (node.nodeValue.toLowerCase().indexOf(query) === -1) return NodeFilter.FILTER_REJECT;
+        re.lastIndex = 0;
+        if (!re.test(node.nodeValue)) return NodeFilter.FILTER_REJECT;
         return NodeFilter.FILTER_ACCEPT;
       }
     });
@@ -716,19 +1136,24 @@ const FIND_SCRIPT: string = `(function () {
     for (var i = nodes.length - 1; i >= 0; i--) {
       var node = nodes[i];
       var text = node.nodeValue;
-      var lower = text.toLowerCase();
-      var idx = lower.lastIndexOf(query);
-      while (idx !== -1) {
+      var matches = [];
+      var mm;
+      re.lastIndex = 0;
+      while ((mm = re.exec(text)) !== null) {
+        if (mm[0].length === 0) { re.lastIndex++; continue; }
+        matches.push([mm.index, mm[0].length]);
+      }
+      // 从后往前切分，前面的匹配下标不受切分影响
+      for (var mi = matches.length - 1; mi >= 0; mi--) {
         var mark = document.createElement('mark');
         mark.className = '__onedm-find';
         mark.style.backgroundColor = '#FFEB3B';
         mark.style.color = '#000000';
-        var mid = node.splitText(idx);
-        var rest = mid.splitText(query.length);
+        var mid = node.splitText(matches[mi][0]);
+        var rest = mid.splitText(matches[mi][1]);
         mid.parentNode.replaceChild(mark, mid);
         mark.appendChild(mid);
         count++;
-        idx = lower.lastIndexOf(query, idx - 1);
       }
     }
     window.__onedmFindTotal = count;
@@ -890,6 +1315,36 @@ interface PendingMedia {
   gen: number;
 }
 
+
+class PlaylistFetchTask { link: GrabbedLink | null = null; resolve: (() => void) | null = null; }
+class ProbeQueueEntry { item: GrabItem | null = null; generation: number = 0; }
+class PendingPasswordSnapshot { host: string = ''; username: string = ''; password: string = ''; generation: number = 0; }
+class GrabSourceSnapshot { tabId: number = 0; url: string = ''; sniffGeneration: number = 0; grabGeneration: number = 0; }
+function normalizedStreamKey(url: string): string {
+  let u: string = (url ?? '').split('#')[0]; const q: number = u.indexOf('?');
+  if (q >= 0) { u = u.substring(0, q); }
+  return u.toLowerCase().replace(/[-_](\d{3,4}p|\d+x\d+|4k|2k|hd|sd|uhd)(?=\.|$)/g, '');
+}
+function isMirrorStreamUrl(a: string, b: string): boolean { return a.length > 0 && b.length > 0 && normalizedStreamKey(a) === normalizedStreamKey(b); }
+function imageFormatOf(url: string): string {
+  const path: string = (url ?? '').split('?')[0].split('#')[0].toLowerCase();
+  const m: RegExpMatchArray | null = path.match(/\.(jpg|jpeg|png|gif|webp|avif|bmp|svg)$/);
+  return m ? m[1] : '';
+}
+function isImageLink(url: string, contentType: string = ''): boolean { return imageFormatOf(url).length > 0 || (contentType ?? '').toLowerCase().startsWith('image/'); }
+function isExcludedImageUrl(url: string): boolean { const u: string = (url ?? '').toLowerCase(); return u.includes('favicon') || u.includes('/icon') || u.includes('sprite') || u.includes('avatar') || u.includes('logo'); }
+function normalizeTwitterImageUrl(url: string): string {
+  if (!hostnameOf(url).endsWith('twimg.com')) { return url; }
+  return url.replace(/([?&]name=)[^&]*/i, '$1orig').replace(/:(small|medium|large|thumb)(?=($|[?#]))/i, ':orig');
+}
+function imageDedupKey(url: string): string { return normalizedStreamKey(normalizeTwitterImageUrl(url)); }
+function fragmentOf(url: string): string { const i: number = (url ?? '').indexOf('#'); return i >= 0 ? url.substring(i + 1) : ''; }
+function identityQuerySuffix(url: string): string {
+  const q: string = (url ?? '').split('#')[0].split('?')[1] ?? ''; const keep: string[] = [];
+  for (const part of q.split('&')) { const k: string = part.split('=')[0].toLowerCase(); if (k === 'id' || k === 'vid' || k === 'video_id' || k === 'room_id') { keep.push(part); } }
+  return keep.length > 0 ? '?' + keep.join('&') : '';
+}
+
 /** JS 桥：页面 JS 通过 JSInterface 回调到 ArkTS */
 class JsBridge {
   handler: ((url: string, type: string, headersJson: string, playlistText: string, contentType: string) => void) | null = null;
@@ -897,8 +1352,8 @@ class JsBridge {
   themeHandler: ((isDark: boolean, bgCss: string) => void) | null = null;
   linkClickHandler: ((href: string) => void) | null = null;
   userAgentHandler: ((ua: string) => void) | null = null;
-  webFetchChunkHandler: ((id: number, b64: string, isLast: boolean) => void) | null = null;
-  webFetchErrorHandler: ((id: number, msg: string) => void) | null = null;
+  webFetchChunkHandler: ((id: number, token: string, b64: string, isLast: boolean) => void) | null = null;
+  webFetchErrorHandler: ((id: number, token: string, msg: string) => void) | null = null;
   widthReportHandler: ((json: string) => void) | null = null;
   mseHandler: ((mime: string) => void) | null = null;
   attachmentHandler: ((url: string, fileName: string, headersJson: string, contentType: string, size: number) => void) | null = null;
@@ -934,15 +1389,15 @@ class JsBridge {
     }
   }
 
-  onWebFetchChunk(id: number, b64: string, isLast: boolean): void {
+  onWebFetchChunk(id: number, token: string, b64: string, isLast: boolean): void {
     if (this.webFetchChunkHandler) {
-      this.webFetchChunkHandler(id, b64, isLast);
+      this.webFetchChunkHandler(id, token, b64, isLast);
     }
   }
 
-  onWebFetchError(id: number, msg: string): void {
+  onWebFetchError(id: number, token: string, msg: string): void {
     if (this.webFetchErrorHandler) {
-      this.webFetchErrorHandler(id, msg);
+      this.webFetchErrorHandler(id, token, msg);
     }
   }
 
@@ -968,85 +1423,6 @@ class JsBridge {
     if (this.workerClueHandler) {
       this.workerClueHandler(url, kind ?? '');
     }
-  }
-}
-
-/** r632：GM_download 垫片回传的载荷（JSON） */
-interface GmDownloadPayload {
-  url: string;
-  name: string;
-  referer: string;
-  cookie: string;
-  headersJson: string;
-}
-
-/** r632：GM_xmlhttpRequest 结果（回传页内 onload/onerror） */
-interface GmXhrResult {
-  ok: boolean;
-  status: number;
-  statusText: string;
-  responseText: string;
-  response: string;
-  responseHeaders: string;
-  finalUrl: string;
-}
-
-/** r632：GM_xmlhttpRequest 垫片回传的载荷（JSON） */
-interface GmXhrPayload {
-  id: number;
-  method: string;
-  url: string;
-  headersJson: string;
-  data: string;
-}
-
-/**
- * r632：油猴桥 OneDMBridge。每次页面注入生成随机 32 位 bridgeToken，
- * 只写进注入脚本的闭包变量，网页自身拿不到；所有方法先验 Token，
- * 未携带合法 Token 的网页直接调用一律拒绝。
- */
-class OneDMBridge {
-  token: string = '';
-  downloadHandler: ((payloadJson: string) => void) | null = null;
-  xhrHandler: ((payloadJson: string) => void) | null = null;
-
-  private check(token: string): boolean {
-    return this.token.length === 32 && token === this.token;
-  }
-
-  gmDownload(token: string, payloadJson: string): void {
-    if (!this.check(token)) {
-      logWarn('OneDMBridge.gmDownload 拒绝：Token 不合法');
-      return;
-    }
-    if (this.downloadHandler) {
-      this.downloadHandler(payloadJson);
-    }
-  }
-
-  gmXmlHttpRequest(token: string, payloadJson: string): void {
-    if (!this.check(token)) {
-      logWarn('OneDMBridge.gmXmlHttpRequest 拒绝：Token 不合法');
-      return;
-    }
-    if (this.xhrHandler) {
-      this.xhrHandler(payloadJson);
-    }
-  }
-
-  /** 同步读 GM 值，返回 JSON 编码字符串；无值/Token 不合法返回空串 */
-  gmGetValue(token: string, scriptId: string, key: string): string {
-    if (!this.check(token)) {
-      return '';
-    }
-    return UserscriptManager.getInstance().gmGetValueJson(scriptId, key);
-  }
-
-  gmSetValue(token: string, scriptId: string, key: string, valueJson: string): void {
-    if (!this.check(token)) {
-      return;
-    }
-    UserscriptManager.getInstance().gmSetValueJson(scriptId, key, valueJson);
   }
 }
 
@@ -1092,11 +1468,10 @@ const AD_MEDIA_HOSTS: string[] = [
 
 /** 这个地址是不是已知广告域 */
 function isKnownAdHost(url: string): boolean {
-  const lower: string = (url ?? '').toLowerCase();
+  const host: string = hostnameOf(url).toLowerCase().replace(/\.$/, '');
+  if (host.length === 0) { return false; }
   for (const d of AD_MEDIA_HOSTS) {
-    if (lower.includes(`//${d}/`) || lower.includes(`.${d}/`) || lower.includes(`//${d}.`)) {
-      return true;
-    }
+    if (host === d || host.endsWith('.' + d)) { return true; }
   }
   return false;
 }
@@ -1108,19 +1483,14 @@ function isKnownAdHost(url: string): boolean {
  * pre_videos + 广告联盟名 adroll 才是特征）。全部小写子串匹配整条 URL；
  * 词都带明确广告语义，正片路径不会含。
  */
-const AD_PATH_WORDS: string[] = [
-  'pre_videos', 'preroll', 'pre-roll', 'adroll', 'outstream', 'ads_batch',
-  '/ads/', '/ad/', 'advert', 'adserv', 'vast', 'vpaid'
+const AD_PATH_RES: RegExp[] = [
+  /(^|\/)ads?(\/|$)/,
+  /(^|[^a-z0-9])(pre_videos|prerolls?|pre-rolls?|adroll|outstreaming|outstreams?|ads_batch|vast|vpaid|adserv|adservers?|adserving)([^a-z0-9]|$)/,
+  /(^|[^a-z0-9])(advert|adverts|advertisements?|advertising)([^a-z0-9]|$)/
 ];
-
-/** 这个地址的路径是不是广告素材（isKnownAdHost 的路径版） */
 function isAdMediaPath(url: string): boolean {
-  const lower: string = (url ?? '').toLowerCase();
-  for (const w of AD_PATH_WORDS) {
-    if (lower.includes(w)) {
-      return true;
-    }
-  }
+  const path: string = (url ?? '').split('?')[0].split('#')[0].toLowerCase();
+  for (const re of AD_PATH_RES) { if (re.test(path)) { return true; } }
   return false;
 }
 
@@ -1165,7 +1535,7 @@ function isSegmentLikeTs(url: string): boolean {
   const path: string = url.split('?')[0].split('#')[0].toLowerCase();
   const base: string = path.substring(path.lastIndexOf('/') + 1);
   const stem: string = base.replace(/\.(ts|m4s)$/, '');
-  return /(seg|segment|chunk|frag|part)[-_]\d+/.test(stem) ||
+  return /(seg|segment|chunk|frag|part)[-_]\d+/.test(stem) || /^(seg|segment|chunk|frag|part)\d+$/.test(stem) ||
     /^\d+$/.test(stem) ||
     /[-_]\d{1,6}$/.test(stem) ||
     path.includes('/segments/') || path.includes('/chunks/');
@@ -1173,19 +1543,10 @@ function isSegmentLikeTs(url: string): boolean {
 
 /** 是否为视频链接（m3u8 或视频扩展名） */
 function isVideoLink(link: GrabbedLink): boolean {
-  if (link.isM3u8 || link.isMpd) {
-    return true;
-  }
-  // r86：响应 Content-Type 是 video/audio/m3u8/DASH 也算视频（原版 1DM 的做法），
-  // 无后缀流地址靠它才进抓取列表。
-  if (isMediaContentType(link.contentType)) {
-    return true;
-  }
-  // r583：与 JS 层扩展名表对齐（flv/3gp/wmv/mpg 等此前上报了也进不了候选/★判定）；
-  // .ts/.m4s 只认整文件，分片特征的排除防灌候选池。
-  if (/\.(ts|m4s)(\?|#|$)/i.test(link.url)) {
-    return !isSegmentLikeTs(link.url);
-  }
+  if (/\.(ts|m4s)(\?|#|$)/i.test(link.url) && isSegmentLikeTs(link.url)) { return false; }
+  if (link.isM3u8 || link.isMpd) { return true; }
+  if (isMediaContentType(link.contentType)) { return true; }
+  if (/\.(ts|m4s)(\?|#|$)/i.test(link.url)) { return !isSegmentLikeTs(link.url); }
   return /\.(mp4|webm|mov|mkv|avi|m4v|flv|3gp|3g2|mpg|mpeg|wmv)(\?|#|$)/i.test(link.url);
 }
 
@@ -1224,7 +1585,7 @@ function isHlsInitSegment(link: GrabbedLink): boolean {
   const path: string = link.url.split('?')[0].split('#')[0];
   const slash: number = path.lastIndexOf('/');
   const base: string = slash >= 0 ? path.substring(slash + 1) : path;
-  return /^init(-|\.|$)/i.test(base);
+  return /^init(?:[-_]?(?:\d+p?|\d+x\d+|[va]\d*|audio|video|stream\d*)(?:[-_](?:\d+p?|\d+x\d+|audio|video))?)?\.(?:mp4|m4s|m4v)$/i.test(base);
 }
 
 /** 同一视频的归一 key：取路径里最后一段纯数字（≥5 位，如视频 ID），没有就取文件名开头的数字，再没有就用 URL 本身 */
@@ -1270,10 +1631,13 @@ function grabVideoKey(url: string): string {
     if (m) {
       return m[1];
     }
+    const stem: string = name.replace(/\.[a-z0-9]+$/i, '')
+      .replace(/[-_]\d{3,4}p$/i, '').replace(/^\d{3,4}p$/i, '').replace(/^\d+x\d+$/i, '');
+    if (stem.length > 0 && stem !== name) { return normalizedStreamKey(url); }
   } catch (e) {
     // 忽略
   }
-  return url;
+  return normalizedStreamKey(url) + identityQuerySuffix(url);
 }
 
 /** 视频链接的优劣分：master 清单最优，其次最高清晰度，m3u8 优先于 mp4 */
@@ -1366,11 +1730,7 @@ function primaryQualityOf(link: GrabbedLink): number {
   if (fromName > 0) {
     return fromName;
   }
-  const fromUrl: number = qualityNumOf(link.url);
-  if (fromUrl > 0) {
-    return fromUrl;
-  }
-  return playlistMaxQualityNum(link.playlistText);
+  return Math.max(qualityNumOf(link.url), playlistMaxQualityNum(link.playlistText));
 }
 
 /**
@@ -1436,7 +1796,7 @@ function estimateHlsBytes(link: GrabbedLink): number {
     if (!line.startsWith('#EXT-X-STREAM-INF')) {
       continue;
     }
-    const bm: RegExpExecArray | null = /BANDWIDTH=(\d+)/.exec(line);
+    const bm: RegExpExecArray | null = /(?:^|[,:\\s])BANDWIDTH=(\d+)/.exec(line);
     if (!bm) {
       continue;
     }
@@ -1476,9 +1836,11 @@ function estimateHlsBytes(link: GrabbedLink): number {
  * 之所以 HLS 不能再用 grabVideoScore：它给无时长 master 清单兜底 3600 秒（360 万分），
  * 会把显示 144P、无时长的主清单顶成 ★，而 323 秒的 1080p 正片变体反被压后面。 */
 function grabPrimaryCompare(a: GrabbedLink, b: GrabbedLink): number {
-  if (a.isM3u8 && b.isM3u8) {
-    return hlsPrimaryCompare(a, b);
-  }
+  const durA: number = playlistDurationSeconds(a.playlistText);
+  const durB: number = playlistDurationSeconds(b.playlistText);
+  const keyA: number = (isFinite(durA) ? durA : 0) * 100000 + primaryQualityOf(a) * 10 + (a.isM3u8 ? 5 : 0);
+  const keyB: number = (isFinite(durB) ? durB : 0) * 100000 + primaryQualityOf(b) * 10 + (b.isM3u8 ? 5 : 0);
+  if (keyA !== keyB) { return keyA - keyB; }
   return grabVideoScore(a) - grabVideoScore(b);
 }
 
@@ -1608,7 +1970,6 @@ struct MoreMenuDialog {
   onBookmark: () => void = () => {};
   onCopyLink: () => void = () => {};
   onRefresh: () => void = () => {};
-  onUserscripts: () => void = () => {};
   onDismiss: () => void = () => {};
 
   aboutToDisappear(): void {
@@ -1676,7 +2037,7 @@ struct MoreMenuDialog {
         this.gridCellImage($r('app.media.ic_find_in_page'), '查找页内', false, this.onFind)
         this.gridCellImage($r('app.media.ic_settings'), '设置', false, this.onSettings)
         this.gridCellImage($r('app.media.ic_save_page'), '保存网页', false, this.onSavePage)
-        this.gridCell($r('sys.symbol.doc_text_fill'), '脚本', false, this.onUserscripts)
+        Column() {}.layoutWeight(1)
       }.width('100%')
     }
     .padding(16)
@@ -1703,6 +2064,9 @@ struct GrabListDialog {
   @Prop @Watch('onItemsChanged') items: GrabItem[] = [];
   @Prop hint: string = '';
   @Prop loading: boolean = false;
+  @Prop pageTitle: string = '';
+  private selectionTouched: boolean = false;
+  private knownKeys: Set<string> = new Set<string>();
   /** 确认：回传选中的链接对象（带请求头/清单正文/文件名）。以前只传 URL、页面再按 URL 回查 grabItems，
    * 后台抓回来一旦换了新签名地址就对不上、查不到报“没有选中任何链接”。直接传对象就不存在回查。 */
   onDownload: (links: GrabbedLink[]) => void = () => {};
@@ -1723,10 +2087,22 @@ struct GrabListDialog {
 
   /** items 变化时触发（@Watch 挂在变量上，回调方法名写在括号里） */
   onItemsChanged(): void {
-    // 列表数据换了：保留用户已勾选的 URL，其余按新数据重置
-    const keep: string[] = this.localItems.filter((it: GrabItem) => it.selected).map((it: GrabItem) => it.link.url);
+    const selectedKeys: Set<string> = new Set<string>();
+    const unselectedKeys: Set<string> = new Set<string>();
+    for (const it of this.localItems) {
+      const k: string = normalizedStreamKey(it.link.url);
+      if (it.selected) { selectedKeys.add(k); } else { unselectedKeys.add(k); }
+    }
     this.localItems = this.items.map((it: GrabItem) => {
-      const n: GrabItem = new GrabItem(it.link, keep.length === 0 ? it.selected : keep.includes(it.link.url));
+      const k: string = normalizedStreamKey(it.link.url);
+      let sel: boolean = it.selected;
+      if (this.knownKeys.has(k)) {
+        sel = selectedKeys.has(k) && !unselectedKeys.has(k);
+      } else if (this.selectionTouched && selectedKeys.size === 0) {
+        sel = false;
+      }
+      this.knownKeys.add(k);
+      const n: GrabItem = new GrabItem(it.link, sel);
       n.meta = it.meta;
       return n;
     });
@@ -1801,6 +2177,7 @@ struct GrabListDialog {
   }
 
   private setAll(selected: boolean): void {
+    this.selectionTouched = true;
     this.localItems = this.localItems.map((it: GrabItem) => {
       const n: GrabItem = new GrabItem(it.link, selected);
       n.meta = it.meta;
@@ -1809,6 +2186,7 @@ struct GrabListDialog {
   }
 
   private toggle(index: number, selected: boolean): void {
+    this.selectionTouched = true;
     const it: GrabItem | undefined = this.localItems[index];
     if (!it) {
       return;
@@ -1881,7 +2259,7 @@ struct GrabListDialog {
                     .borderRadius(8)
                     .padding({ left: 8, right: 8, top: 4, bottom: 4 })
                     .margin({ top: 2 })
-                  Text(item.link.url.substring(0, 120))
+                  Text(redactUrlForLog(item.link.url))
                     .fontSize(10)
                     .fontColor('#E8E8E8')
                     .backgroundColor('rgba(28, 26, 20, 0.72)')
@@ -1894,7 +2272,7 @@ struct GrabListDialog {
               }.layoutWeight(1).alignItems(HorizontalAlign.Start)
               // r181 M-09：预览按钮（只给非 HLS 的视频，Video 组件不支持 m3u8）；
               // r253：主视频那行不显示（星标已经说明它是主视频，“预览”按钮会让人以为它是预览片），广告/预览照旧
-              if (this.previewEnabled && isVideoLink(item.link) && !item.link.isM3u8 && !this.isPrimary(item, index)) {
+              if (this.previewEnabled && isVideoLink(item.link) && !this.isPrimary(item, index)) {
                 Button('预览').border({ width: 1, color: Theme.controlBorder() }).systemMaterial(Theme.material()).padding({ left: 12, right: 12 }).height(32).fontSize(13)
                   .backgroundColor('rgba(128, 128, 128, 0.18)').fontColor($r('sys.color.font_primary')).borderRadius(16)
                   .onClick(() => {
@@ -1905,7 +2283,7 @@ struct GrabListDialog {
             }.padding(8)
           }
         })
-      }.layoutWeight(1).padding({ left: 16, right: 16 })
+      }.layoutWeight(1).padding({ left: 16, right: 16 }).scrollBarWidth(4)
       Row({ space: 8 }) {
         Button(`下载选中（${this.selectedUrls().length}）`).border({ width: 1, color: Theme.controlBorder() }).systemMaterial(Theme.material()).height(40).fontSize(14)
           .backgroundColor('rgba(128, 128, 128, 0.18)').fontColor($r('sys.color.font_primary')).borderRadius(20).layoutWeight(1)
@@ -2053,7 +2431,7 @@ struct TabsManagerDialog {
           }.draggable(true)
         })
       }
-      .layoutWeight(1).padding({ left: 16, right: 16 })
+      .layoutWeight(1).padding({ left: 16, right: 16 }).scrollBarWidth(4)
       // r178 M-01：拖拽排序——拖动时实时换位（返回 true 才允许落下），松手后把新顺序回传给页面保存
       .onItemMove((from: number, to: number) => {
         if (from < 0 || to < 0 || from >= this.localTabs.length || to >= this.localTabs.length || from === to) {
@@ -2188,6 +2566,8 @@ struct SiteSettingsDialog {
     this.onDismiss();
   }
 
+  private nextTriState(v: boolean | null): boolean | null { return v === null ? true : v === true ? false : null; }
+  private triStateText(v: boolean | null): string { return v === null ? '跟随全局' : v ? '开' : '关'; }
   /** r183 M-25：三态行（跟随全局 / 开 / 关），点按钮循环切换 */
   @Builder triRow(label: string, value: boolean | null, onChange: (v: boolean | null) => void) {
     Row() {
@@ -2195,20 +2575,22 @@ struct SiteSettingsDialog {
         .fontSize(15)
         .fontColor($r('sys.color.font_primary'))
         .layoutWeight(1)
-      Button(value === null ? '跟随全局' : value ? '开' : '关').border({ width: 1, color: Theme.controlBorder() }).padding({ left: 18, right: 18 })
+        .margin({ right: 8 })
+      Button(this.triStateText(value)).border({ width: 1, color: Theme.controlBorder() }).padding({ left: 8, right: 8 })
         .height(40)
         .fontSize(14)
-        .constraintSize({ minWidth: 96 })
+        .width(104).flexShrink(0)
         .backgroundColor('rgba(128, 128, 128, 0.18)')
         .fontColor($r('sys.color.font_primary'))
         .borderRadius(20)
         .onClick(() => {
-          onChange(value === null ? true : value === true ? false : null);
+          onChange(this.nextTriState(value));
         })
         .systemMaterial(Theme.material())
     }
     .width('100%')
-    .height(46)
+    .constraintSize({ minHeight: 46 })
+    .padding({ top: 3, bottom: 3 })
     .justifyContent(FlexAlign.SpaceBetween)
     .alignItems(VerticalAlign.Center)
   }
@@ -2220,30 +2602,38 @@ struct SiteSettingsDialog {
         .fontWeight(FontWeight.Bold)
         .fontColor($r('sys.color.font_primary'))
         .width('100%')
+        .maxLines(1)
+        .textOverflow({ overflow: TextOverflow.Ellipsis })
       Text('点右侧按钮在 跟随全局 / 开 / 关 之间切换')
         .fontSize(12)
         .fontColor($r('sys.color.font_primary'))
         .width('100%')
         .margin({ top: 6, bottom: 12 })
+      // 12 项三态行 + UA 行总高超过弹窗可用高：中间区滚动，标题与保存按钮固定，
+      // 否则底部行被裁、保存按钮够不着（截图实证）
+      Scroll() {
+        Column() {
       Row() {
         Text('广告拦截')
           .fontSize(15)
           .fontColor($r('sys.color.font_primary'))
           .layoutWeight(1)
-        Button(this.localAdblock === null ? '跟随全局' : this.localAdblock ? '开' : '关').border({ width: 1, color: Theme.controlBorder() }).padding({ left: 18, right: 18 })
+          .margin({ right: 8 })
+        Button(this.triStateText(this.localAdblock)).border({ width: 1, color: Theme.controlBorder() }).padding({ left: 8, right: 8 })
           .height(40)
           .fontSize(14)
-          .constraintSize({ minWidth: 96 })
+          .width(104).flexShrink(0)
           .backgroundColor('rgba(128, 128, 128, 0.18)')
           .fontColor($r('sys.color.font_primary'))
           .borderRadius(20)
           .onClick(() => {
-            this.localAdblock = this.localAdblock === null ? true : this.localAdblock === true ? false : null;
+            this.localAdblock = this.nextTriState(this.localAdblock);
           })
           .systemMaterial(Theme.material())
       }
       .width('100%')
-      .height(46)
+      .constraintSize({ minHeight: 46 })
+      .padding({ top: 3, bottom: 3 })
       .justifyContent(FlexAlign.SpaceBetween)
       .alignItems(VerticalAlign.Center)
       Row() {
@@ -2251,20 +2641,22 @@ struct SiteSettingsDialog {
           .fontSize(15)
           .fontColor($r('sys.color.font_primary'))
           .layoutWeight(1)
-        Button(this.localDesktop === null ? '跟随全局' : this.localDesktop ? '开' : '关').border({ width: 1, color: Theme.controlBorder() }).padding({ left: 18, right: 18 })
+          .margin({ right: 8 })
+        Button(this.triStateText(this.localDesktop)).border({ width: 1, color: Theme.controlBorder() }).padding({ left: 8, right: 8 })
           .height(40)
           .fontSize(14)
-          .constraintSize({ minWidth: 96 })
+          .width(104).flexShrink(0)
           .backgroundColor('rgba(128, 128, 128, 0.18)')
           .fontColor($r('sys.color.font_primary'))
           .borderRadius(20)
           .onClick(() => {
-            this.localDesktop = this.localDesktop === null ? true : this.localDesktop === true ? false : null;
+            this.localDesktop = this.nextTriState(this.localDesktop);
           })
           .systemMaterial(Theme.material())
       }
       .width('100%')
-      .height(46)
+      .constraintSize({ minHeight: 46 })
+      .padding({ top: 3, bottom: 3 })
       .justifyContent(FlexAlign.SpaceBetween)
       .alignItems(VerticalAlign.Center)
       Row() {
@@ -2272,20 +2664,22 @@ struct SiteSettingsDialog {
           .fontSize(15)
           .fontColor($r('sys.color.font_primary'))
           .layoutWeight(1)
-        Button(this.localJavascript === null ? '跟随全局' : this.localJavascript ? '开' : '关').border({ width: 1, color: Theme.controlBorder() }).padding({ left: 18, right: 18 })
+          .margin({ right: 8 })
+        Button(this.triStateText(this.localJavascript)).border({ width: 1, color: Theme.controlBorder() }).padding({ left: 8, right: 8 })
           .height(40)
           .fontSize(14)
-          .constraintSize({ minWidth: 96 })
+          .width(104).flexShrink(0)
           .backgroundColor('rgba(128, 128, 128, 0.18)')
           .fontColor($r('sys.color.font_primary'))
           .borderRadius(20)
           .onClick(() => {
-            this.localJavascript = this.localJavascript === null ? true : this.localJavascript === true ? false : null;
+            this.localJavascript = this.nextTriState(this.localJavascript);
           })
           .systemMaterial(Theme.material())
       }
       .width('100%')
-      .height(46)
+      .constraintSize({ minHeight: 46 })
+      .padding({ top: 3, bottom: 3 })
       .justifyContent(FlexAlign.SpaceBetween)
       .alignItems(VerticalAlign.Center)
       Row() {
@@ -2293,20 +2687,22 @@ struct SiteSettingsDialog {
           .fontSize(15)
           .fontColor($r('sys.color.font_primary'))
           .layoutWeight(1)
-        Button(this.localPopupBlock === null ? '跟随全局' : this.localPopupBlock ? '开' : '关').border({ width: 1, color: Theme.controlBorder() }).padding({ left: 18, right: 18 })
+          .margin({ right: 8 })
+        Button(this.triStateText(this.localPopupBlock)).border({ width: 1, color: Theme.controlBorder() }).padding({ left: 8, right: 8 })
           .height(40)
           .fontSize(14)
-          .constraintSize({ minWidth: 96 })
+          .width(104).flexShrink(0)
           .backgroundColor('rgba(128, 128, 128, 0.18)')
           .fontColor($r('sys.color.font_primary'))
           .borderRadius(20)
           .onClick(() => {
-            this.localPopupBlock = this.localPopupBlock === null ? true : this.localPopupBlock === true ? false : null;
+            this.localPopupBlock = this.nextTriState(this.localPopupBlock);
           })
           .systemMaterial(Theme.material())
       }
       .width('100%')
-      .height(46)
+      .constraintSize({ minHeight: 46 })
+      .padding({ top: 3, bottom: 3 })
       .justifyContent(FlexAlign.SpaceBetween)
       .alignItems(VerticalAlign.Center)
       Row() {
@@ -2314,20 +2710,22 @@ struct SiteSettingsDialog {
           .fontSize(15)
           .fontColor($r('sys.color.font_primary'))
           .layoutWeight(1)
-        Button(this.localCapture === null ? '跟随全局' : this.localCapture ? '开' : '关').border({ width: 1, color: Theme.controlBorder() }).padding({ left: 18, right: 18 })
+          .margin({ right: 8 })
+        Button(this.triStateText(this.localCapture)).border({ width: 1, color: Theme.controlBorder() }).padding({ left: 8, right: 8 })
           .height(40)
           .fontSize(14)
-          .constraintSize({ minWidth: 96 })
+          .width(104).flexShrink(0)
           .backgroundColor('rgba(128, 128, 128, 0.18)')
           .fontColor($r('sys.color.font_primary'))
           .borderRadius(20)
           .onClick(() => {
-            this.localCapture = this.localCapture === null ? true : this.localCapture === true ? false : null;
+            this.localCapture = this.nextTriState(this.localCapture);
           })
           .systemMaterial(Theme.material())
       }
       .width('100%')
-      .height(46)
+      .constraintSize({ minHeight: 46 })
+      .padding({ top: 3, bottom: 3 })
       .justifyContent(FlexAlign.SpaceBetween)
       .alignItems(VerticalAlign.Center)
       Row() {
@@ -2335,20 +2733,22 @@ struct SiteSettingsDialog {
           .fontSize(15)
           .fontColor($r('sys.color.font_primary'))
           .layoutWeight(1)
-        Button(this.localBlockWebsite === null ? '跟随全局' : this.localBlockWebsite ? '开' : '关').border({ width: 1, color: Theme.controlBorder() }).padding({ left: 18, right: 18 })
+          .margin({ right: 8 })
+        Button(this.triStateText(this.localBlockWebsite)).border({ width: 1, color: Theme.controlBorder() }).padding({ left: 8, right: 8 })
           .height(40)
           .fontSize(14)
-          .constraintSize({ minWidth: 96 })
+          .width(104).flexShrink(0)
           .backgroundColor('rgba(128, 128, 128, 0.18)')
           .fontColor($r('sys.color.font_primary'))
           .borderRadius(20)
           .onClick(() => {
-            this.localBlockWebsite = this.localBlockWebsite === null ? true : this.localBlockWebsite === true ? false : null;
+            this.localBlockWebsite = this.nextTriState(this.localBlockWebsite);
           })
           .systemMaterial(Theme.material())
       }
       .width('100%')
-      .height(46)
+      .constraintSize({ minHeight: 46 })
+      .padding({ top: 3, bottom: 3 })
       .justifyContent(FlexAlign.SpaceBetween)
       .alignItems(VerticalAlign.Center)
       // r183 M-25：新增的按站点项（ignoreSslErrors 平台不支持、thirdPartyCookies 无 Web API，不暴露）
@@ -2375,6 +2775,7 @@ struct SiteSettingsDialog {
           .fontSize(15)
           .fontColor($r('sys.color.font_primary'))
           .layoutWeight(1)
+          .margin({ right: 8 })
         TextInput({ text: this.localUserAgent, placeholder: '留空 = 跟随全局' })
           .height(40)
           .fontSize(13)
@@ -2385,9 +2786,17 @@ struct SiteSettingsDialog {
           })
       }
       .width('100%')
-      .height(46)
+      .constraintSize({ minHeight: 46 })
+      .padding({ top: 3, bottom: 3 })
       .justifyContent(FlexAlign.SpaceBetween)
       .alignItems(VerticalAlign.Center)
+        }.width('100%').alignItems(HorizontalAlign.Start)
+          // 右侧留滚动条位：滑轨不再压住「跟随全局」按钮右缘（真机截图）
+          .padding({ right: 14 })
+      }
+      .width('100%')
+      .layoutWeight(1)
+      .scrollBar(BarState.Auto)
       Row() {
         Button('保存').border({ width: 1, color: Theme.controlBorder() }).systemMaterial(Theme.material()).padding({ left: 18, right: 18 })
           .width('100%')
@@ -2405,6 +2814,7 @@ struct SiteSettingsDialog {
     }
     .padding({ left: 20, right: 20, top: 18, bottom: 18 })
     .width('88%')
+    .height('86%')
     .alignItems(HorizontalAlign.Start)
   }
 }
@@ -2475,7 +2885,8 @@ export struct BrowserLite {
   private grabStartedAt: number = 0;
   private grabGeneration: number = 0;
   /** r580：抓取候选探测并发闸（最多 4 路，余下排队） */
-  private probeQueue: string[] = [];
+  private probeQueue: ProbeQueueEntry[] = [];
+  private probeInFlight: Map<string, Promise<void>> = new Map<string, Promise<void>>();
   private probeRunning: number = 0;
   /** 抓取窗口里的提示行（抓取中/没抓到/失败原因） */
   @State grabHint: string = '';
@@ -2521,6 +2932,9 @@ export struct BrowserLite {
   /** r181 M-09：页内视频预览——预览层显隐、预览的视频地址 */
   @State showVideoPreview: boolean = false;
   @State previewVideoUrl: string = '';
+  @State previewAvPlaying: boolean = false;
+  @State previewUseAvPlayer: boolean = false;
+  private previewAvPlayer: media.AVPlayer | null = null;
   /** r181 M-09：视频预览控制器（关闭时停播） */
   private previewVideoController: VideoController = new VideoController();
   private lastClosedTab: TabInfo | null = null;
@@ -2578,16 +2992,28 @@ export struct BrowserLite {
    * 不显示、不参与浏览；挂上后 NavWebFetcher 才能走导航取流。 */
   private navWebController: webview.WebviewController = new webview.WebviewController();
   private jsBridge: JsBridge = new JsBridge();
-  /** r632：油猴桥（OneDMBridge），Token 每次注入刷新 */
-  private oneDmBridge: OneDMBridge = new OneDMBridge();
   /** 上次弹过映射提示的地址（同一地址只提示一次） */
   private lastMappingPromptUrl: string = '';
   private inputController: TextInputController = new TextInputController();
   private nextTabId: number = 2;
   /** JS 桥回调可能不在 UI 线程：先只记到普通字段，推迟到主线程再处理 */
-  private pendingPasswordHost: string = '';
-  private pendingPasswordUsername: string = '';
-  private pendingPasswordValue: string = '';
+  private pendingPasswordQueue: PendingPasswordSnapshot[] = [];
+  private activePasswordSnapshot: PendingPasswordSnapshot | null = null;
+  private passwordGeneration: number = 0;
+  private pendingBookmarklet: string = '';
+  private pendingBookmarkletUrl: string = '';
+  private normalSessionTabs: TabInfo[] = [];
+  private normalSessionCurrentTabId: number = 1;
+  private normalSessionUrl: string = '';
+  private shareSession: ShareParseSession = new ShareParseSession();
+  private shareResult: ShareParseResult | null = null;
+  private shareParseController: CustomDialogController | null = null;
+  private shareResultController: CustomDialogController | null = null;
+  private douyuRateLabel: string = '';
+  private huyaRateLabel: string = '';
+  private liveRateGeneration: number = 0;
+  private dnsAutoRetryTimer: number = -1;
+  private grabSource: GrabSourceSnapshot | null = null;
   private pendingMediaQueue: PendingMedia[] = [];
   private mediaDialogScheduled: boolean = false;
   /** r716①：本页是否已在导航早段补注过嗅探 Hook（换页清零，避免每帧进度回调重复注入） */
@@ -2789,13 +3215,17 @@ export struct BrowserLite {
         onBookmark: () => { this.showMoreMenu = false; this.toggleBookmarkCurrentPage(); },
         onCopyLink: () => { this.showMoreMenu = false; this.copyCurrentLink(); },
         onRefresh: () => { this.showMoreMenu = false; this.webController.refresh(); },
-        onUserscripts: () => { this.showMoreMenu = false; NavStore.push('Userscripts'); },
         onDismiss: () => { this.showMoreMenu = false; }
       }),
-      alignment: DialogAlignment.Bottom, // r254：原版底部弹出菜单，贴底弹出
+      alignment: DialogAlignment.Center, // 全部窗口居中
+      // 弹窗位置固定：不随键盘起落避让位移（开始嗅探收键盘后不跳变）
+      keyboardAvoidMode: KeyboardAvoidMode.NONE,
+      openAnimation: { duration: 0 },
+      closeAnimation: { duration: 0 },
       autoCancel: true,
       customStyle: false, // 关键：必须设为 false，系统背板才会渲染出整块圆角玻璃材质！
-      width: '100%',
+      // 与首页弹窗同宽悬浮卡（左右各约16vp、底部上抬16vp），不贴屏幕边框
+      width: '92%',
       cornerRadius: 24,
       backgroundColor: Color.Transparent, // 防止系统默认实心白/黑背景盖住光感
       maskColor: 'rgba(0, 0, 0, 0.22)',
@@ -2872,10 +3302,15 @@ export struct BrowserLite {
         }
       }),
       alignment: DialogAlignment.Center,
+      // 弹窗位置固定：不随键盘起落避让位移（开始嗅探收键盘后不跳变）
+      keyboardAvoidMode: KeyboardAvoidMode.NONE,
+      openAnimation: { duration: 0 },
+      closeAnimation: { duration: 0 },
       autoCancel: true,
       customStyle: false,
       backgroundColor: Color.Transparent,
       cornerRadius: 24,
+      width: '92%',
       maskColor: 'rgba(0, 0, 0, 0.25)',
       systemMaterial: Theme.materialOrFallback()
     });
@@ -2886,17 +3321,22 @@ export struct BrowserLite {
   private openPasswordPrompt(): void {
     this.passwordDialogController = new CustomDialogController({
       builder: SavePasswordDialog({
-        host: this.pendingPasswordHost,
-        username: this.pendingPasswordUsername,
+        host: this.activePasswordSnapshot ? this.activePasswordSnapshot.host : '',
+        username: this.activePasswordSnapshot ? this.activePasswordSnapshot.username : '',
         onSave: () => { this.passwordDialogController?.close(); this.savePendingPassword(); },
         onCancel: () => { this.passwordDialogController?.close(); },
-        onDismiss: () => { this.showPasswordPrompt = false; }
+        onDismiss: () => { this.showPasswordPrompt = false; this.clearPendingPassword(false); }
       }),
       alignment: DialogAlignment.Center,
+      // 弹窗位置固定：不随键盘起落避让位移（开始嗅探收键盘后不跳变）
+      keyboardAvoidMode: KeyboardAvoidMode.NONE,
+      openAnimation: { duration: 0 },
+      closeAnimation: { duration: 0 },
       autoCancel: true,
       customStyle: false,
       backgroundColor: Color.Transparent,
       cornerRadius: 24,
+      width: '92%',
       maskColor: 'rgba(0, 0, 0, 0.22)',
       systemMaterial: new uiMaterial.ImmersiveMaterial({
         style: uiMaterial.ImmersiveStyle.THICK,
@@ -2916,6 +3356,7 @@ export struct BrowserLite {
         tabs: this.tabs,
         currentTabId: this.currentTabId,
         onSwitch: (tabId: number) => {
+          this.grabGeneration++; this.clearPendingPassword(true);
           const tab: TabInfo | undefined = this.tabs.find((t: TabInfo) => t.id === tabId);
           if (tab) {
             this.currentTabId = tab.id;
@@ -2951,10 +3392,15 @@ export struct BrowserLite {
         onDismiss: () => { this.showTabsDialog = false; }
       }),
       alignment: DialogAlignment.Center,
+      // 弹窗位置固定：不随键盘起落避让位移（开始嗅探收键盘后不跳变）
+      keyboardAvoidMode: KeyboardAvoidMode.NONE,
+      openAnimation: { duration: 0 },
+      closeAnimation: { duration: 0 },
       autoCancel: true,
       customStyle: false,
       backgroundColor: Color.Transparent,
       cornerRadius: 24,
+      width: '92%',
       maskColor: 'rgba(0, 0, 0, 0.22)',
       systemMaterial: new uiMaterial.ImmersiveMaterial({
         style: uiMaterial.ImmersiveStyle.THICK,
@@ -2978,10 +3424,15 @@ export struct BrowserLite {
         onDismiss: () => { this.showUrlMappingPrompt = false; }
       }),
       alignment: DialogAlignment.Center,
+      // 弹窗位置固定：不随键盘起落避让位移（开始嗅探收键盘后不跳变）
+      keyboardAvoidMode: KeyboardAvoidMode.NONE,
+      openAnimation: { duration: 0 },
+      closeAnimation: { duration: 0 },
       autoCancel: true,
       customStyle: false,
       backgroundColor: Color.Transparent,
       cornerRadius: 24,
+      width: '92%',
       maskColor: 'rgba(0, 0, 0, 0.22)',
       systemMaterial: new uiMaterial.ImmersiveMaterial({
         style: uiMaterial.ImmersiveStyle.THICK,
@@ -3034,10 +3485,15 @@ export struct BrowserLite {
         onDismiss: () => { this.showSiteSettings = false; }
       }),
       alignment: DialogAlignment.Center,
+      // 弹窗位置固定：不随键盘起落避让位移（开始嗅探收键盘后不跳变）
+      keyboardAvoidMode: KeyboardAvoidMode.NONE,
+      openAnimation: { duration: 0 },
+      closeAnimation: { duration: 0 },
       autoCancel: true,
       customStyle: false,
       backgroundColor: Color.Transparent,
       cornerRadius: 24,
+      width: '92%',
       maskColor: 'rgba(0, 0, 0, 0.22)',
       systemMaterial: new uiMaterial.ImmersiveMaterial({
         style: uiMaterial.ImmersiveStyle.THICK,
@@ -3180,7 +3636,7 @@ export struct BrowserLite {
             this.currentTabId = this.tabs[curIdx].id;
             this.currentUrl = this.tabs[curIdx].url;
             this.addressText = this.tabs[curIdx].url;
-            logInfo(`恢复标签: 共 ${this.tabs.length} 个，回到第 ${curIdx + 1} 个 ${this.currentUrl}，返回栈 ${this.tabs[curIdx].history.length} 条`);
+            logInfo(`恢复标签: 共 ${this.tabs.length} 个，回到第 ${curIdx + 1} 个 ${this.urlForLog(this.currentUrl)}，返回栈 ${this.tabs[curIdx].history.length} 条`);
           }
         } else {
           // 默认打开主页
@@ -3191,7 +3647,7 @@ export struct BrowserLite {
           this.addressText = home;
         }
         // r141 诊断：记下这次要加载的初始标签（恢复开关 + 地址），再看闪退时到底在开哪个页面
-        logInfo(`浏览器启动标签: ${this.currentUrl}（共 ${this.tabs.length} 个，恢复开关 ${settings.restoreTabsOnStart ? '开' : '关'}）`);
+        logInfo(`浏览器启动标签: ${this.urlForLog(this.currentUrl)}（共 ${this.tabs.length} 个，恢复开关 ${settings.restoreTabsOnStart ? '开' : '关'}）`);
       }
       // 空白页（about:blank）实际渲染出来是白的：直接按浅色算，不等 JS 检测
       if (this.currentUrl === 'about:blank') {
@@ -3199,19 +3655,14 @@ export struct BrowserLite {
         this.topShieldColor = '#FFFFFF';
         this.syncStatusBarIcons();
       }
-      // 书签小程序：从书签页带过来的 JS，在当前页执行
       if (params && params.bookmarklet && params.bookmarklet.length > 0) {
-        const script: string = params.bookmarklet;
-        setTimeout(() => {
-          this.webController.runJavaScript(script).catch(() => {
-            // 忽略
-          });
-        }, 800);
+        this.pendingBookmarklet = params.bookmarklet;
+        this.pendingBookmarkletUrl = this.currentUrl;
       }
     } catch (e) {
       // 没有参数就按默认首页
     }
-    MountTrace.append(`标签已算 currentUrl=${this.currentUrl} 共${this.tabs.length}个`);
+    MountTrace.append(`标签已算 host=${hostnameOf(this.currentUrl)} 共${this.tabs.length}个`);
     this.shortcuts = ShortcutStore.getInstance().getAll();
     if (!settings.sniffEnabled) {
       logInfo('视频嗅探已在设置中关闭');
@@ -3237,11 +3688,11 @@ export struct BrowserLite {
         HttpClient.webUserAgent = ua;
       }
     };
-    this.jsBridge.webFetchChunkHandler = (id: number, b64: string, isLast: boolean) => {
-      WebViewFetcher.onWebFetchChunk(id, b64, isLast);
+    this.jsBridge.webFetchChunkHandler = (id: number, token: string, b64: string, isLast: boolean) => {
+      WebViewFetcher.onWebFetchChunk(id, token, b64, isLast);
     };
-    this.jsBridge.webFetchErrorHandler = (id: number, msg: string) => {
-      WebViewFetcher.onWebFetchError(id, msg);
+    this.jsBridge.webFetchErrorHandler = (id: number, token: string, msg: string) => {
+      WebViewFetcher.onWebFetchError(id, token, msg);
     };
     this.jsBridge.widthReportHandler = (json: string) => {
       logInfo(`页面宽度诊断: ${json}`);
@@ -3256,19 +3707,9 @@ export struct BrowserLite {
     this.jsBridge.workerClueHandler = (url: string, kind: string) => {
       this.onWorkerClue(url, kind);
     };
-    // r632：油猴脚本管理初始化（建表+载入缓存）+ GM 桥处理器
     try {
-      const usContext: common.UIAbilityContext = getContext(this) as common.UIAbilityContext;
-      UserscriptManager.getInstance().init(usContext).catch(() => {});
-    } catch (e) {
-      // 初始化失败不影响浏览，脚本功能本轮不可用
-    }
-    this.oneDmBridge.downloadHandler = (payloadJson: string) => {
-      this.onGmDownload(payloadJson);
-    };
-    this.oneDmBridge.xhrHandler = (payloadJson: string) => {
-      this.onGmXmlHttpRequest(payloadJson);
-    };
+      StrongSniffStore.getInstance().init(getContext(this) as Context).catch(() => {});
+    } catch (e) {}
     MountTrace.append('aboutToAppear 完成');
     // r192 M-70：文字大小初值（设置页改完回来由 onPageShow 同步）
     this.appliedTextSize = SettingsStore.getInstance().textSizePercent;
@@ -3296,11 +3737,7 @@ export struct BrowserLite {
     if (incognitoDefNow !== this.lastIncognitoDefault) {
       this.lastIncognitoDefault = incognitoDefNow;
       if ((incognitoDefNow || !this.incognitoParamForced) && this.incognito !== incognitoDefNow) {
-        this.incognito = incognitoDefNow;
-        this.webReady = false;
-        setTimeout(() => {
-          this.webReady = true;
-        }, 100);
+        this.setIncognitoMode(incognitoDefNow);
       }
     }
     // r146 临时诊断：里程碑（闪退停在 aboutToAppear 完成之后、webReady 之前，补这一环定位是渲染还是定时器）
@@ -3361,6 +3798,12 @@ export struct BrowserLite {
 
   aboutToDisappear(): void {
     Theme.offThemeChanged(this.themeListener);
+    this.restoreDnsAfterAutoRetry();
+    this.clearPendingPassword(true);
+    this.pendingBookmarklet = '';
+    this.pendingBookmarkletUrl = '';
+    this.grabGeneration++;
+    this.releasePreviewAvPlayer();
     // r576：清栏显隐防抖定时器，防销毁后回调改状态
     if (this.barToggleTimer !== -1) {
       clearTimeout(this.barToggleTimer);
@@ -3384,7 +3827,16 @@ export struct BrowserLite {
     // Web 还在 800ms 延后挂载里，accessBackward() 会直接闪退（APP_CRASH）。
     // 没挂上就跳过原生历史，走下面的返回栈 / 默认返回。
     if (this.controllerReady && this.webController.accessBackward()) {
-      this.webController.backward();
+      this.isGoingBack = true;
+      const idxB: number = this.tabs.findIndex((t: TabInfo) => t.id === this.currentTabId);
+      if (idxB >= 0 && this.tabs[idxB].history.length > 0) { this.tabs[idxB].history.pop(); }
+      try {
+        this.webController.backward();
+      } catch (e) {
+        this.isGoingBack = false;
+        return false;
+      }
+      setTimeout(() => { this.isGoingBack = false; }, 3000);
       return true;
     }
     // 原生历史认不出来（MissAV 这类跳转/单页导航）：用自己的返回栈回上一页，
@@ -3441,7 +3893,9 @@ export struct BrowserLite {
     if (this.showFindBar) { this.closeFindBar(); return true; }
     if (this.showUrlMappingPrompt) { this.showUrlMappingPrompt = false; this.urlMappingDialogController?.close(); return true; }
     if (this.showSiteSettings) { this.showSiteSettings = false; this.siteSettingsDialogController?.close(); return true; }
-    if (this.showPasswordPrompt) { this.showPasswordPrompt = false; this.passwordDialogController?.close(); return true; }
+    if (this.showPasswordPrompt) { this.showPasswordPrompt = false; this.passwordDialogController?.close(); this.clearPendingPassword(false); return true; }
+    if (this.shareResultController) { this.shareResultController.close(); this.shareResultController = null; return true; }
+    if (this.shareParseController) { this.shareParseController.close(); this.shareParseController = null; return true; }
     if (this.showGrabDialog) { this.closeGrabDialog(); return true; }
     if (this.showTabsDialog) { this.showTabsDialog = false; this.tabsDialogController?.close(); return true; }
     if (this.showMoreMenu) {
@@ -3573,13 +4027,6 @@ export struct BrowserLite {
             methodList: ['onMediaFound', 'onLoginForm', 'onPageThemeDetected', 'onLinkClick', 'onUserAgent', 'onWebFetchChunk', 'onWebFetchError', 'onWidthReport', 'onMseDetected', 'onAttachmentFound', 'onWorkerClue'],
             controller: this.webController
           })
-          // r632：油猴桥，方法内验闭包 Token，网页直调无 Token 一律拒绝
-          .javaScriptProxy({
-            object: this.oneDmBridge,
-            name: 'OneDMBridge',
-            methodList: ['gmDownload', 'gmXmlHttpRequest', 'gmGetValue', 'gmSetValue'],
-            controller: this.webController
-          })
           .onControllerAttached(() => {
             MountTrace.append('onControllerAttached');
             // controller 已挂载：交给 WebViewFetcher，原生 HttpClient 被 CDN 按 TLS 指纹 403 时走 WebView 拉流
@@ -3606,7 +4053,7 @@ export struct BrowserLite {
           .onInterceptRequest((event: OnInterceptRequestEvent) => {
             try {
               const reqUrl: string = event.request.getRequestUrl();
-              // r632：主文档异步 CSP 剥离——仅主框 GET 且命中已启用油猴脚本或强力嗅探模式时
+              // r632：主文档异步 CSP 剥离——仅主框 GET 且命中已启用强力嗅探
               // 代发并剔除 CSP/X-Frame-Options；其余（子资源/POST/未命中）一律 null 走原生通道。
               const stripped: WebResourceResponse | null = this.maybeStripMainDocument(event, reqUrl);
               if (stripped) {
@@ -3667,7 +4114,7 @@ export struct BrowserLite {
                   this.adBlockCount++;
                   if (this.adBlockLogged < 10) {
                     this.adBlockLogged++;
-                    logWarn(`广告拦截: ${reqUrl.substring(0, 120)}`);
+                    if (!this.incognito) { logWarn(`广告拦截: ${redactUrlForLog(reqUrl)}`); }
                     if (this.adBlockLogged === 10) {
                       logWarn('本页广告拦截日志已记满 10 条，后续只计数');
                     }
@@ -3739,6 +4186,7 @@ export struct BrowserLite {
                 return false;
               }
               const target: string = req.getRequestUrl();
+              if (this.isBlockedUrl(target)) { promptAction.showToast({ message: '该网站已被屏蔽（按站点设置）' }); this.restoreAfterBlock(target); return true; }
               // r197：按原版 1DM（LightningWebClient.shouldOverrideLoading）改导航拦截。
               // 原版只有一道关：问广告拦截器这条导航该不该拦（getLoadUrlResponse），拦就提示并停掉，
               // 不拦就放行。原版没有跨站拦截——页面主框可以跳到任何域。移植版之前是 blanket 跨站拦截
@@ -3746,7 +4194,7 @@ export struct BrowserLite {
               // 误拦、Pornhub 退回 Google 被拦，都是这套自创规则造成的。本版按原版：只拦广告拦截器
               // 命中的导航，其余全部放行（那些放行层不再需要）。
               if (AdBlocker.getInstance().shouldBlock(target, this.currentUrl)) {
-                logInfo(`广告拦截器拦下导航: ${target.substring(0, 160)}`);
+                if (!this.incognito) { logInfo(`广告拦截器拦下导航: ${redactUrlForLog(target)}`); }
                 promptAction.showToast({ message: '已拦截广告跳转' });
                 this.restoreAfterBlock(target);
                 return true;
@@ -3803,7 +4251,7 @@ export struct BrowserLite {
                 } catch (e) {
                   // 忽略
                 }
-                logInfo(`拦截跨站新窗口: ${target}`);
+                if (!this.incognito) { logInfo(`拦截跨站新窗口: ${redactUrlForLog(target)}`); }
                 promptAction.showToast({ message: '已拦截弹窗到 ' + hostOf(target) });
                 return;
               }
@@ -3822,10 +4270,10 @@ export struct BrowserLite {
                 if (inner.length > 0 && innerDomain.length > 0 && pageDomain2.length > 0 &&
                   innerDomain === pageDomain2) {
                   // 内层是同站真实页面：直接打开它
-                  logInfo(`弹窗跳转器直接解到内层: ${inner}`);
+                  if (!this.incognito) { logInfo(`弹窗跳转器直接解到内层: ${redactUrlForLog(inner)}`); }
                   this.loadUrlApp(inner);
                 } else {
-                  logInfo(`忽略广告跳转器弹窗: ${target}`);
+                  if (!this.incognito) { logInfo(`忽略广告跳转器弹窗: ${redactUrlForLog(target)}`); }
                   promptAction.showToast({ message: '已拦截广告跳转' });
                 }
                 return;
@@ -3848,6 +4296,7 @@ export struct BrowserLite {
             }
           })
           .onPageBegin((event: OnPageBeginEvent) => {
+            if (event.url && event.url.length > 0) { NavWebFetcher.onPageBegin(event.url); }
             // r716①：对齐 1DM「页面开始就注入」——在文档开始加载时尽早装上 XHR/fetch Hook，
             // 避免播放器在 onPageEnd 之前就把流地址请求完导致漏嗅。脚本自带 __onedmHooked
             // 幂等守卫，重复注入安全；受 sniffEarlyInject 开关控制（默认开）。
@@ -3879,7 +4328,8 @@ export struct BrowserLite {
               this.injectSniffScript();
             }
           })
-          .onPageEnd(() => {
+          .onPageEnd((event: OnPageEndEvent) => {
+            if (event.url && event.url.length > 0) { NavWebFetcher.onPageEnd(event.url); }
             MountTrace.append('onPageEnd');
             // r254：页面加载完，进度条走满后隐藏（补 onProgressChange 万一没报 100 的情况）
             this.pageProgress = 100;
@@ -3923,8 +4373,9 @@ export struct BrowserLite {
             }
             // r180 M-06：化妆品过滤器——页面加载完注入隐藏规则
             this.injectCosmeticFilter();
-            // r632：油猴脚本注入（GM 垫片+闭包 Token，document-end 口径）
-            this.injectUserscripts();
+            this.runBookmarklet();
+            this.startDouyuEarly();
+            this.startHuyaRateLabel();
             // r637：规则库 siteOverrides customJs（播放触发等），独立 IIFE+try-catch
             this.runSiteCustomJs();
             // r182 M-24：允许复制粘贴选择——设置开着时注入强制选择脚本
@@ -3975,6 +4426,7 @@ export struct BrowserLite {
               this.injectSniffScript();
               // r252：延时从 DOM 读 <video> 源（播放器 JS 设 src 要时间，立刻读是空的）
               this.scheduleDomVideoCollect();
+              this.collectDomImageSources();
               this.injectHelperScripts();
             }
             // 记历史（隐私模式不记）
@@ -3999,6 +4451,7 @@ export struct BrowserLite {
               const info: string = event.error ? event.error.getErrorInfo() : '';
               const code: number = event.error ? event.error.getErrorCode() : 0;
               const isMain: boolean = event.request ? event.request.isMainFrame() : false;
+              if (isMain) { try { NavWebFetcher.onNavError(code, info, event.request.getRequestUrl()); } catch (eNav) {} }
               if (!isMain) {
                 // 子资源失败只计数，不逐条记（被我们拦掉的广告、埋点、404 图片都会走这里，
                 // 一页能刷几百条，把真正要看的信息全顶掉）。
@@ -4016,7 +4469,7 @@ export struct BrowserLite {
               } catch (e3) {
                 // 取不到就用当前地址
               }
-              logWarn(`主文档加载失败(${code}): ${info} ${failUrl}`);
+              if (!this.incognito) { logWarn(`主文档加载失败(${code}): ${info} ${redactUrlForLog(failUrl)}`); }
               // r254：主文档加载失败，加载已结束，进度条隐藏，不滞留
               this.pageProgress = 0;
               // r400pre：DNS 拦截类失败（-102 连接被拒绝 / -105 域名解析失败）且用户的安全 DNS
@@ -4033,13 +4486,16 @@ export struct BrowserLite {
                     this.appliedSecureDns = DOH_SERVER;
                   } catch (eDns) {
                     logWarn(`安全 DNS 自动重试开启失败: ${(eDns as Error).message}`);
+                    this.restoreDnsAfterAutoRetry();
+                    return;
                   }
-                  logInfo(`安全 DNS 自动重试: ${failUrl}（错误 ${code}）`);
+                  this.armDnsAutoRetryTimeout();
+                  if (!this.incognito) { logInfo(`安全 DNS 自动重试: ${redactUrlForLog(failUrl)}（错误 ${code}）`); }
                   this.toastPageError('域名被拦，已用安全 DNS 自动重试…');
                   try {
                     this.loadUrlApp(failUrl);
                   } catch (eLoad) {
-                    // 忽略：重载没发出去也会有后续错误回调兜底
+                    this.restoreDnsAfterAutoRetry();
                   }
                   return;
                 }
@@ -4068,11 +4524,12 @@ export struct BrowserLite {
             try {
               const isMain: boolean = event.request ? event.request.isMainFrame() : false;
               const code: number = event.response ? event.response.getResponseCode() : 0;
+              if (isMain) { try { NavWebFetcher.onHttpError(code, event.request.getRequestUrl()); } catch (eNav) {} }
               if (!isMain) {
                 return;
               }
               if (code >= 400) {
-                logWarn(`主文档返回 HTTP ${code}: ${this.currentUrl}`);
+                if (!this.incognito) { logWarn(`主文档返回 HTTP ${code}: ${redactUrlForLog(this.currentUrl)}`); }
                 this.toastPageError(`网页返回 HTTP ${code}`);
               }
             } catch (e) {
@@ -4086,7 +4543,7 @@ export struct BrowserLite {
             } catch (e) {
               // 忽略
             }
-            logWarn(`HTTPS 证书错误: ${this.currentUrl}`);
+            if (!this.incognito) { logWarn(`HTTPS 证书错误: ${redactUrlForLog(this.currentUrl)}`); }
             this.toastPageError('HTTPS 证书有问题，已阻止访问');
           })
           .onRenderExited(() => {
@@ -4124,6 +4581,7 @@ export struct BrowserLite {
             const tab: TabInfo = this.tabs[idx];
             const updated: TabInfo = new TabInfo(tab.id, tab.url);
             updated.title = event.title;
+            updated.history = tab.history.slice();
             this.tabs.splice(idx, 1, updated);
             // 人机验证页（Cloudflare “Just a moment…”）：验证期间不要拦导航、不要注入脚本，
             // 让挑战自己跑完；否则验证请求被拦/被干扰，页面就永远停在这一页。
@@ -4295,11 +4753,15 @@ export struct BrowserLite {
         .onControllerAttached(() => {
           NavWebFetcher.setController(this.navWebController);
         })
-        .onPageEnd(() => {
-          NavWebFetcher.onPageEnd();
+        .onPageBegin((event: OnPageBeginEvent) => {
+          if (event.url && event.url.length > 0) { NavWebFetcher.onPageBegin(event.url); }
+        })
+        .onPageEnd((event: OnPageEndEvent) => {
+          NavWebFetcher.onPageEnd(event.url ?? '');
         })
         .onErrorReceive((event: OnErrorReceiveEvent) => {
           try {
+            if (!event.request.isMainFrame()) { return; }
             const url: string = event.request.getRequestUrl();
             const code: number = event.error.getErrorCode();
             const info: string = event.error.getErrorInfo();
@@ -4310,6 +4772,7 @@ export struct BrowserLite {
         })
         .onHttpErrorReceive((event: OnHttpErrorReceiveEvent) => {
           try {
+            if (!event.request.isMainFrame()) { return; }
             const url: string = event.request.getRequestUrl();
             const code: number = event.response.getResponseCode();
             NavWebFetcher.onHttpError(code, url);
@@ -4454,18 +4917,24 @@ export struct BrowserLite {
               this.findQuery = v;
               this.runFind(v);
             })
-          Text(this.findResult)
-            .fontSize(13)
-            .fontColor(Theme.muted())
-            .width(48)
-            .textAlign(TextAlign.Center)
-          Button('↑').border({ width: 1, color: Theme.controlBorder() }).systemMaterial(Theme.material()).width(40).height(36).fontSize(16)
+          // 结果为空时不占固定宽，把空间留给输入框与导航按钮
+          if (this.findResult.length > 0) {
+            Text(this.findResult)
+              .fontSize(13)
+              .fontColor(Theme.muted())
+              .textAlign(TextAlign.Center)
+          }
+          // 原 ↑/↓ 字形在 40vp 宽 + Button 默认横向内边距下被挤成小点、几乎不可见；
+          // 改文字按钮（深浅色都跟随 font_primary），不再依赖箭头字形渲染
+          Button('上一个').border({ width: 1, color: Theme.controlBorder() }).systemMaterial(Theme.material()).padding({ left: 10, right: 10 }).height(36).fontSize(14)
             .backgroundColor('rgba(128, 128, 128, 0.18)').fontColor($r('sys.color.font_primary')).borderRadius(18)
+            .flexShrink(0)
             .onClick(() => {
               this.findNav(-1);
             })
-          Button('↓').border({ width: 1, color: Theme.controlBorder() }).systemMaterial(Theme.material()).width(40).height(36).fontSize(16)
+          Button('下一个').border({ width: 1, color: Theme.controlBorder() }).systemMaterial(Theme.material()).padding({ left: 10, right: 10 }).height(36).fontSize(14)
             .backgroundColor('rgba(128, 128, 128, 0.18)').fontColor($r('sys.color.font_primary')).borderRadius(18)
+            .flexShrink(0)
             .onClick(() => {
               this.findNav(1);
             })
@@ -4474,7 +4943,13 @@ export struct BrowserLite {
         .width('92%')
         .height(48)
         .padding({ left: 12, right: 12 })
-        .backgroundColor(Theme.background())
+        // 沉浸光感：与底栏/按钮同配方（systemMaterial + glass 半透明底 +
+        // backgroundBlurStyle 磨砂），不再铺 Theme.background() 不透明纯色——
+        // 内容区真材质不渲染时靠 glass+磨砂出毛玻璃，深浅色由 Theme 分色
+        .systemMaterial(Theme.material())
+        .backgroundColor(Theme.glass())
+        .backgroundBlurStyle(BlurStyle.Thin)
+        .border({ width: 0.8, color: Theme.glassBorder() })
         .borderRadius(24)
         .align(Alignment.Bottom)
         // r373：同撤销条——地址栏放底部时上移 56vp 避让底部地址行
@@ -4496,7 +4971,8 @@ export struct BrowserLite {
             .width('100%')
             .layoutWeight(1)
             .backgroundColor(Color.Black)
-          Text(this.previewVideoUrl).fontSize(12).fontColor(Theme.muted())
+          if (this.previewUseAvPlayer) { Button(this.previewAvPlaying ? '暂停' : '播放').onClick(() => { this.togglePreviewAvPlayer(); }) }
+          Text(redactUrlForLog(this.previewVideoUrl)).fontSize(12).fontColor(Theme.muted())
             .maxLines(1).textOverflow({ overflow: TextOverflow.Ellipsis })
             .width('100%').padding({ left: 16, right: 16, top: 8, bottom: Math.max(this.bottomInsetVp, 28) + 16 })
         }
@@ -4542,6 +5018,238 @@ export struct BrowserLite {
       .expandSafeArea([SafeAreaType.SYSTEM, SafeAreaType.CUTOUT], [SafeAreaEdge.BOTTOM])
   }
 
+
+  private urlForLog(url: string): string { return this.incognito ? '[无痕]' : redactUrlForLog(url); }
+  private trustedPageUrl(url: string): boolean {
+    const u: string = (url ?? '').toLowerCase();
+    return u.startsWith('http://') || u.startsWith('https://');
+  }
+  private isBlockedUrl(url: string): boolean {
+    if (!this.trustedPageUrl(url)) { return false; }
+    const site: SiteSettings | null = SiteSettingsStore.getInstance().getForUrl(url);
+    return site !== null && site.blockWebsite === true;
+  }
+  private initialWebSrc(): string { return this.currentUrl; }
+  private userAgentForUrl(url: string): string {
+    const site: SiteSettings | null = SiteSettingsStore.getInstance().getForUrl(url);
+    if (site && site.userAgent.length > 0) { return site.userAgent; }
+    return SettingsStore.getInstance().getBrowserUserAgentFor(this.desktopMode, url);
+  }
+  private runBookmarklet(): void {
+    if (this.pendingBookmarklet.length === 0 || !this.controllerReady) { return; }
+    if (this.pendingBookmarkletUrl.length > 0 && !sameUrl(this.currentUrl, this.pendingBookmarkletUrl)) {
+      this.pendingBookmarklet = ''; this.pendingBookmarkletUrl = ''; return;
+    }
+    const script: string = this.pendingBookmarklet;
+    this.pendingBookmarklet = ''; this.pendingBookmarkletUrl = '';
+    this.webController.runJavaScript(script).catch(() => {});
+  }
+  private stashNormalSession(): void {
+    this.normalSessionTabs = this.tabs.map((t: TabInfo) => { const n: TabInfo = new TabInfo(t.id, t.url); n.title = t.title; n.history = t.history.slice(); return n; });
+    this.normalSessionCurrentTabId = this.currentTabId;
+    this.normalSessionUrl = this.currentUrl;
+  }
+  private setIncognitoMode(on: boolean): void {
+    if (this.incognito === on) { return; }
+    this.clearPendingPassword(true);
+    this.pendingBookmarklet = ''; this.pendingBookmarkletUrl = '';
+    this.grabGeneration++;
+    if (on) {
+      this.stashNormalSession();
+      this.incognito = true;
+      const home: string = SettingsStore.getInstance().homepageUrl;
+      this.tabs = [new TabInfo(1, home)]; this.currentTabId = 1; this.currentUrl = home; this.addressText = home;
+    } else {
+      this.incognito = false;
+      if (this.normalSessionTabs.length > 0) {
+        this.tabs = this.normalSessionTabs; this.currentTabId = this.normalSessionCurrentTabId;
+        this.currentUrl = this.normalSessionUrl.length > 0 ? this.normalSessionUrl : this.tabs[0].url;
+        this.addressText = this.currentUrl;
+      }
+    }
+    this.foundMediaLinks = []; this.grabItems = [];
+    this.webReady = false;
+    setTimeout(() => { this.webReady = true; }, 100);
+  }
+  private clearPendingPassword(all: boolean): void {
+    if (this.activePasswordSnapshot) { this.activePasswordSnapshot.password = ''; this.activePasswordSnapshot = null; }
+    if (all) {
+      for (const snap of this.pendingPasswordQueue) { snap.password = ''; }
+      this.pendingPasswordQueue = [];
+      this.passwordGeneration++;
+    } else {
+      this.openNextPasswordPrompt();
+    }
+  }
+  private openNextPasswordPrompt(): void {
+    if (this.activePasswordSnapshot || this.pendingPasswordQueue.length === 0) { return; }
+    const snap: PendingPasswordSnapshot | undefined = this.pendingPasswordQueue.shift();
+    if (!snap) { return; }
+    this.activePasswordSnapshot = snap;
+    setTimeout(() => { if (this.activePasswordSnapshot === snap) { this.openPasswordPrompt(); } }, 0);
+  }
+  private trimFoundMediaLinks(): void {
+    const max: number = 200;
+    if (this.foundMediaLinks.length > max) {
+      this.foundMediaLinks = this.foundMediaLinks.slice(this.foundMediaLinks.length - max);
+    }
+  }
+  private hasDownloadableVideoCandidate(): boolean {
+    return this.foundMediaLinks.some((l: GrabbedLink) => isVideoLink(l) && !l.adLike);
+  }
+  private showMseHint(mime: string): void {
+    logInfo(`MSE 加密流检测: mime=${mime}，未嗅到明文清单，提示会话旁听`);
+    promptAction.showDialog({
+      title: '检测到加密播放流',
+      message: '本页用 MSE 加密流播放，没嗅到明文 m3u8/mpd 清单。保持播放，点“会话旁听下载”打开抓取列表，借浏览器会话旁听分片下载。',
+      buttons: [{ text: '知道了', color: '#666666' }, { text: '会话旁听下载', color: '#0A59F7' }]
+    }).then((result: promptAction.ShowDialogSuccessResponse) => {
+      if (result.index === 1) { this.startGrab(); }
+    }).catch(() => {});
+  }
+  private acceptDomImage(url: string): boolean {
+    const u: string = normalizeTwitterImageUrl(url);
+    if (!isImageLink(u) || isExcludedImageUrl(u) || isAdByUrl(u)) { return false; }
+    const key: string = imageDedupKey(u);
+    if (this.foundMediaLinks.some((l: GrabbedLink) => imageDedupKey(l.url) === key)) { return false; }
+    const link: GrabbedLink = new GrabbedLink(u, '', '', this.grabPageTitle(), 'image/' + imageFormatOf(u));
+    this.foundMediaLinks = [...this.foundMediaLinks, link];
+    this.trimFoundMediaLinks();
+    if (this.showGrabDialog) { this.addFoundMediaToGrabList(u, '', '', link.contentType, false); }
+    return true;
+  }
+  private collectDomImageSources(): void {
+    if (!SettingsStore.getInstance().sniffEnabled || !this.controllerReady) { return; }
+    const urlAt: string = this.currentUrl;
+    const js: string = `(function(){var out=[];var imgs=document.querySelectorAll('img');for(var i=0;i<imgs.length&&out.length<80;i++){var im=imgs[i];var s=im.currentSrc||im.src||'';if(s&&s.indexOf('http')===0&&(im.naturalWidth||im.width||0)>=200)out.push(s);}return JSON.stringify(out);})()`;
+    this.webController.runJavaScript(js).then((raw: string) => {
+      if (this.currentUrl !== urlAt) { return; }
+      let payload: string = (raw ?? '').trim();
+      if (payload.startsWith('"')) { try { payload = JSON.parse(payload) as string; } catch (e) { payload = ''; } }
+      let urls: string[] = [];
+      try { urls = JSON.parse(payload.length > 0 ? payload : '[]') as string[]; } catch (e) { urls = []; }
+      for (const u of urls) { this.acceptDomImage(u); }
+    }).catch(() => {});
+  }
+  private startDouyuEarly(): void {
+    const roomId: string = DouyuLive.roomIdOf(this.currentUrl);
+    if (roomId.length === 0) { this.douyuRateLabel = ''; return; }
+    const gen: number = ++this.liveRateGeneration;
+    const urlAt: string = this.currentUrl;
+    DouyuLive.fetchRateCandidates(roomId).then((cands: DouyuRateCandidate[]) => {
+      if (gen !== this.liveRateGeneration || this.currentUrl !== urlAt) { return; }
+      for (const c of cands) {
+        if (c.url.length === 0) { continue; }
+        this.douyuRateLabel = c.rateName;
+        // r751：斗鱼接口直链是 FLV 流（video/x-flv），不是 HLS——标 m3u8
+        // 会让引擎走 probeLiveHls/HLS 点播管线，永远进不了 LiveRecorder.recordFlv
+        const link: GrabbedLink = new GrabbedLink(c.url, '', '', this.grabPageTitle(), 'video/x-flv');
+        if (c.quality > 0) { link.fileName = `${this.grabPageTitle() || '斗鱼直播'}-${c.quality}p.flv`; }
+        if (!this.foundMediaLinks.some((l: GrabbedLink) => isMirrorStreamUrl(l.url, c.url))) {
+          this.foundMediaLinks = [...this.foundMediaLinks, link]; this.trimFoundMediaLinks();
+        }
+        if (this.showGrabDialog) { this.addFoundMediaToGrabList(c.url, '', '', link.contentType, false); }
+      }
+    }).catch(() => {});
+  }
+  private startHuyaRateLabel(): void {
+    const roomId: string = HuyaLive.roomIdOf(this.currentUrl);
+    if (roomId.length === 0) { this.huyaRateLabel = ''; return; }
+    const gen: number = ++this.liveRateGeneration;
+    const urlAt: string = this.currentUrl;
+    HuyaLive.fetchRateInfo(roomId).then((info: HuyaRateInfo) => {
+      if (gen !== this.liveRateGeneration || this.currentUrl !== urlAt) { return; }
+      this.huyaRateLabel = info.topName.length > 0 ? info.topName : (info.names.length > 0 ? info.names[0] : '');
+      if (this.huyaRateLabel.length > 0) { this.grabHint = `虎牙最高画质：${this.huyaRateLabel}`; }
+    }).catch(() => {});
+  }
+  private grabSourceMatches(src: GrabSourceSnapshot | null): boolean {
+    return src !== null && src.tabId === this.currentTabId && src.url === this.currentUrl &&
+      src.sniffGeneration === this.sniffGeneration && src.grabGeneration === this.grabGeneration;
+  }
+  private grabSourceStillCurrent(generation: number): boolean {
+    return generation === this.grabGeneration && this.grabSourceMatches(this.grabSource);
+  }
+  private startShareGrab(): boolean {
+    if (!ShareParser.isContentUrl(this.currentUrl)) { return false; }
+    this.openShareGrabResult(this.currentUrl);
+    return true;
+  }
+  private openShareGrabResult(text: string): void {
+    this.shareSession = new ShareParseSession();
+    let controller: CustomDialogController | null = null;
+    controller = new CustomDialogController({
+      builder: ShareParseDialog({
+        initialText: text,
+        autoParse: true,
+        onParse: async (input: string): Promise<boolean> => {
+          try {
+            const result: ShareParseResult = await this.shareSession.parse(input);
+            if (result.candidates.length === 0) { return false; }
+            this.shareResult = result;
+            return true;
+          } catch (e) { return false; }
+        },
+        registerWebExtractor: (fn: (url: string) => Promise<ShareParseResult>) => { this.shareSession.webExtractor = fn; },
+        registerXhsWebExtractor: (fn: (url: string) => Promise<ShareParseResult>) => { this.shareSession.xhsExtractor = fn; },
+        registerTwWebExtractor: (fn: (url: string) => Promise<ShareParseResult>) => { this.shareSession.twExtractor = fn; },
+        registerYtWebExtractor: (fn: (url: string) => Promise<ShareParseResult>) => { this.shareSession.ytExtractor = fn; },
+        onDismiss: () => {
+          if (this.shareParseController === controller) { this.shareParseController = null; }
+          if (this.shareResult) { this.openGrabDialogNow(); }
+        }
+      }),
+      alignment: DialogAlignment.Center, autoCancel: true, customStyle: false,
+      // 弹窗位置固定：不随键盘起落避让位移（开始嗅探收键盘后不跳变）
+      keyboardAvoidMode: KeyboardAvoidMode.NONE,
+      openAnimation: { duration: 0 },
+      closeAnimation: { duration: 0 },
+      backgroundColor: Color.Transparent, cornerRadius: 24, maskColor: 'rgba(0, 0, 0, 0.35)',
+      systemMaterial: Theme.materialOrFallback()
+    });
+    this.shareParseController = controller;
+    controller.open();
+  }
+  private openGrabDialogNow(): void {
+    const result: ShareParseResult | null = this.shareResult;
+    if (!result) { return; }
+    let controller: CustomDialogController | null = null;
+    controller = new CustomDialogController({
+      builder: ShareResultDialog({
+        result: result,
+        defaultSelectedIndices: ShareCandidateDispatcher.shareDownloadAllIndices(result),
+        onDownloadOne: (index: number): boolean => {
+          if (index < 0 || index >= result.candidates.length) { return false; }
+          const ctx: common.UIAbilityContext = getContext(this) as common.UIAbilityContext;
+          ShareCandidateDispatcher.createShareDownloadSnapshot(result, ctx).then((snap) => {
+            return ShareCandidateDispatcher.downloadShareCandidate(result, index, false, snap, ctx);
+          }).then((state: string) => {
+            promptAction.showToast({ message: state === 'added' ? '已加入下载队列' : state === 'skipped' ? '已跳过重复任务' : '加入下载队列失败' });
+          }).catch(() => { promptAction.showToast({ message: '加入下载队列失败' }); });
+          return true;
+        },
+        onDownloadAll: (): boolean[] => ShareCandidateDispatcher.dispatchAllShareCandidates(result, getContext(this) as common.UIAbilityContext),
+        onDownloadSelected: (indices: number[]): boolean[] => ShareCandidateDispatcher.dispatchAllShareCandidates(result, getContext(this) as common.UIAbilityContext, indices),
+        onDismiss: () => { if (this.shareResultController === controller) { this.shareResultController = null; } this.shareResult = null; }
+      }),
+      alignment: DialogAlignment.Center, autoCancel: true, customStyle: false,
+      // 弹窗位置固定：不随键盘起落避让位移（开始嗅探收键盘后不跳变）
+      keyboardAvoidMode: KeyboardAvoidMode.NONE,
+      openAnimation: { duration: 0 },
+      closeAnimation: { duration: 0 },
+      backgroundColor: Color.Transparent, cornerRadius: 24, maskColor: 'rgba(0, 0, 0, 0.35)',
+      systemMaterial: Theme.materialOrFallback()
+    });
+    this.shareResultController = controller;
+    controller.open();
+  }
+  private armDnsAutoRetryTimeout(): void {
+    if (this.dnsAutoRetryTimer !== -1) { clearTimeout(this.dnsAutoRetryTimer); }
+    this.dnsAutoRetryTimer = setTimeout(() => { this.dnsAutoRetryTimer = -1; this.restoreDnsAfterAutoRetry(); }, 30000);
+  }
+  private currentFindMaterial(): uiMaterial.ImmersiveMaterial { return Theme.materialOrFallback(); }
+  private findToggleOn(): boolean { return this.showFindBar; }
+
   /** 注入辅助脚本：弹窗拦截 + 密码检测 + 已保存密码自动填 */
   private injectHelperScripts(): void {
     const settings: SettingsStore = SettingsStore.getInstance();
@@ -4570,7 +5278,7 @@ export struct BrowserLite {
       return;
     }
     try {
-      const host: string = BrowserLite.hostOf(this.currentUrl);
+      const host: string = hostnameOf(this.currentUrl);
       if (host.length === 0) {
         return;
       }
@@ -4598,46 +5306,30 @@ export struct BrowserLite {
 
   /** 登录表单提交：问用户是否保存密码（JS 桥回调不在 UI 线程，推迟到主线程处理） */
   private onLoginForm(host: string, username: string, password: string): void {
-    if (!SettingsStore.getInstance().savePasswords || this.incognito) {
-      return;
-    }
-    if (PasswordStore.getInstance().hasPassword(host, username)) {
-      return;
-    }
-    this.pendingPasswordHost = host;
-    this.pendingPasswordUsername = username;
-    this.pendingPasswordValue = password;
-    setTimeout(() => {
-      this.openPasswordPrompt();
-    }, 0);
+    if (!SettingsStore.getInstance().savePasswords || this.incognito) { return; }
+    if (PasswordStore.getInstance().hasPassword(host, username)) { return; }
+    const snap: PendingPasswordSnapshot = new PendingPasswordSnapshot();
+    snap.host = host; snap.username = username; snap.password = password; snap.generation = this.passwordGeneration;
+    this.pendingPasswordQueue.push(snap);
+    this.openNextPasswordPrompt();
   }
 
-  /** 保存待确认的密码 */
   private savePendingPassword(): void {
-    const host: string = this.pendingPasswordHost;
-    const username: string = this.pendingPasswordUsername;
-    const password: string = this.pendingPasswordValue;
+    const snap: PendingPasswordSnapshot | null = this.activePasswordSnapshot;
     this.showPasswordPrompt = false;
-    this.pendingPasswordHost = '';
-    this.pendingPasswordUsername = '';
-    this.pendingPasswordValue = '';
-    if (host.length === 0 || username.length === 0 || password.length === 0) {
-      return;
-    }
+    this.activePasswordSnapshot = null;
+    if (!snap || snap.generation !== this.passwordGeneration) { this.openNextPasswordPrompt(); return; }
+    const host: string = snap.host; const username: string = snap.username; const password: string = snap.password;
+    snap.password = '';
+    if (host.length === 0 || username.length === 0 || password.length === 0) { this.openNextPasswordPrompt(); return; }
     PasswordStore.getInstance().savePassword(host, username, password).then(() => {
       promptAction.showToast({ message: '密码已保存' });
-    }).catch((e: Error) => {
-      logWarn(`保存密码失败: ${e.message}`);
-    });
+    }).catch((e: Error) => { logWarn(`保存密码失败: ${e.message}`); }).finally(() => { this.openNextPasswordPrompt(); });
   }
 
   /** 切换隐私模式（重新挂载 Web 生效，当前页会重载） */
   private toggleIncognito(): void {
-    this.incognito = !this.incognito;
-    this.webReady = false;
-    setTimeout(() => {
-      this.webReady = true;
-    }, 100);
+    this.setIncognitoMode(!this.incognito);
     promptAction.showToast({ message: this.incognito ? '已开启隐私模式' : '已关闭隐私模式' });
   }
 
@@ -4681,14 +5373,7 @@ export struct BrowserLite {
     promptAction.showToast({ message: this.desktopMode ? '已切换桌面版' : '已切换移动版' });
   }
 
-  private static hostOf(url: string): string {
-    try {
-      const parts: string[] = url.split('/');
-      return parts.length >= 3 ? parts[2].split(':')[0].toLowerCase() : '';
-    } catch (e) {
-      return '';
-    }
-  }
+  private static hostOf(url: string): string { return hostnameOf(url); }
 
   /**
    * r469：真正换到新页面时清掉上一页的嗅探结果（清哪些、什么口径不清与
@@ -4717,6 +5402,8 @@ export struct BrowserLite {
     this.adBlockCount = 0;
     this.adBlockLogged = 0;
     this.sniffPageUrl = url;
+    this.pendingBookmarklet = ''; this.pendingBookmarkletUrl = '';
+    this.clearPendingPassword(true);
   }
 
   /** r562：入口噪声过滤命中——节流记日志（第 1 条 + 每 20 条），别逐条刷屏；
@@ -4724,7 +5411,7 @@ export struct BrowserLite {
   private noteCaptureNoise(url: string): void {
     this.captureNoiseCount++;
     if (this.captureNoiseCount === 1 || this.captureNoiseCount % 20 === 0) {
-      logInfo(`嗅探噪声过滤：本页已拦 ${this.captureNoiseCount} 条（样例 ${url.substring(0, 120)}）`);
+      if (!this.incognito) { logInfo(`嗅探噪声过滤：本页已拦 ${this.captureNoiseCount} 条（样例 ${redactUrlForLog(url)}）`); }
     }
   }
 
@@ -4770,7 +5457,7 @@ export struct BrowserLite {
       this.ensureUserAgentFor(this.currentUrl);
       // r219：地址一变立刻存标签（连返回栈一起），别等 onPageEnd——点进新页面后立刻划掉应用，
       // 页面还没加载完、onPageEnd 没触发，存的还是旧地址，恢复后没有返回栈，侧滑只能回下载列表。
-      this.saveTabs();
+      if (!this.incognito) { this.saveTabs(); }
     } catch (e) {
       logWarn(`同步地址失败: ${(e as Error).message}`);
     }
@@ -5080,7 +5767,7 @@ export struct BrowserLite {
             continue;
           }
           this.domVideoSrcSeen.add(url);
-          logInfo(`DOM 视频源: ${url}`);
+          if (!this.incognito) { logInfo(`DOM 视频源: ${redactUrlForLog(url)}`); }
           this.onMediaFound(url, 'video', '', '', '', true);
         }
       }).catch(() => {
@@ -5130,27 +5817,9 @@ export struct BrowserLite {
     if (this.mseHintGen === this.sniffGeneration) {
       return;
     }
-    const hasManifest: boolean = this.foundMediaLinks.some(
-      (l: GrabbedLink) => l.isM3u8 || l.isMpd);
-    if (hasManifest || !this.effectiveCaptureEnabled()) {
-      return;
-    }
+    if (this.hasDownloadableVideoCandidate() || !this.effectiveCaptureEnabled()) { return; }
     this.mseHintGen = this.sniffGeneration;
-    logInfo(`MSE 加密流检测: mime=${mime}，未嗅到明文清单，提示会话旁听`);
-    promptAction.showDialog({
-      title: '检测到加密播放流',
-      message: '本页用 MSE 加密流播放，没嗅到明文 m3u8/mpd 清单。保持播放，点“会话旁听下载”打开抓取列表，借浏览器会话旁听分片下载。',
-      buttons: [
-        { text: '知道了', color: '#666666' },
-        { text: '会话旁听下载', color: '#0A59F7' }
-      ]
-    }).then((result: promptAction.ShowDialogSuccessResponse) => {
-      if (result.index === 1) {
-        this.startGrab();
-      }
-    }).catch(() => {
-      // 弹窗失败不影响浏览
-    });
+    this.showMseHint(mime);
   }
 
   /** r587：无后缀直链候选（Content-Disposition / 大体积二进制 MIME）。
@@ -5170,8 +5839,9 @@ export struct BrowserLite {
     if (isKnownAdHost(link.url) || isAdMediaPath(link.url)) {
       return;
     }
-    logInfo(`无后缀直链候选: ${link.fileName} ${contentType} ${size}B ${url.substring(0, 100)}`);
+    if (!this.incognito) { logInfo(`无后缀直链候选: ${link.fileName} ${contentType} ${size}B ${redactUrlForLog(url)}`); }
     this.foundMediaLinks = [...this.foundMediaLinks, link];
+    this.trimFoundMediaLinks();
     if (!this.incognito) {
       CapturedLinksStore.getInstance().add(url, this.currentUrl, 'video', headersJson, '')
         .catch(() => {});
@@ -5210,7 +5880,7 @@ export struct BrowserLite {
       if (!this.sniffLogSeen.has(url) && this.sniffLogCount < 40) {
         this.sniffLogSeen.add(url);
         this.sniffLogCount++;
-        logInfo(`嗅探到: ${url.substring(0, 160)}${playlistText.length > 0 ? '（含清单正文）' : ''}`);
+        if (!this.incognito) { logInfo(`嗅探到: ${redactUrlForLog(url)}${playlistText.length > 0 ? '（含清单正文）' : ''}`); }
         if (this.sniffLogCount === 40) {
           this.sniffSummaryLogged = true;
           logInfo('本页嗅探日志已记满 40 条，后续同类不再逐条记录（抓取结果里仍有）');
@@ -5291,7 +5961,7 @@ export struct BrowserLite {
         if (isRealMediaLog && !this.sniffLogSeen.has(pendingUrl) && this.sniffLogCount < 40) {
           this.sniffLogSeen.add(pendingUrl);
           this.sniffLogCount++;
-          logInfo(`嗅探到视频: ${pendingUrl.substring(0, 160)}`);
+          if (!this.incognito) { logInfo(`嗅探到视频: ${redactUrlForLog(pendingUrl)}`); }
         } else {
           this.sniffSuppressedCount++;
         }
@@ -5304,8 +5974,8 @@ export struct BrowserLite {
         }
         // 记下来：抓取列表打开时合并进去（静态抓取拿不到 XHR 加载的 m3u8）
         const existing: GrabbedLink | undefined =
-          this.foundMediaLinks.find((link: GrabbedLink) => link.url === pendingUrl) ??
-          createdBatch.find((link: GrabbedLink) => link.url === pendingUrl);
+          this.foundMediaLinks.find((link: GrabbedLink) => link.url === pendingUrl || isMirrorStreamUrl(link.url, pendingUrl)) ??
+          createdBatch.find((link: GrabbedLink) => link.url === pendingUrl || isMirrorStreamUrl(link.url, pendingUrl));
         if (existing) {
           // 地址已在：只补记新信息；补了清单正文就把 isM3u8 立起来（无后缀地址靠正文才算 HLS）
           if (pendingDomVideo) {
@@ -5362,6 +6032,7 @@ export struct BrowserLite {
       }
       if (createdBatch.length > 0) {
         this.foundMediaLinks = [...this.foundMediaLinks, ...createdBatch];
+        this.trimFoundMediaLinks();
       }
       // 本批被限流略去的嗅探：只记一行汇总（每页一次），别逐条刷屏把下载相关的行顶出缓冲
       if (this.sniffSuppressedCount > 0 && !this.sniffSummaryLogged) {
@@ -5378,54 +6049,59 @@ export struct BrowserLite {
    * 浏览器上下文优先（带页面会话/Cookie，不易被拦），不成再走原生 HttpClient；最多 3 条并发。
    * 调用方不用 await，后台跑；拉不到就不填，抓取时再试，不影响浏览。
    */
-  private async fetchPlaylistTextForLink(link: GrabbedLink): Promise<void> {
-    if (!link.isM3u8 && link.url.indexOf('.m3u8') < 0) {
-      return;
+  private fetchPlaylistTextForLink(link: GrabbedLink): Promise<void> {
+    if (!link.isM3u8 && link.url.indexOf('.m3u8') < 0) { return Promise.resolve(); }
+    if (link.playlistText.length > 0) { return Promise.resolve(); }
+    if (isKnownAdHost(link.url) || isAdMediaPath(link.url)) { return Promise.resolve(); }
+    const existing: Promise<void> | undefined = this.playlistFetchInFlight.get(link.url);
+    if (existing) { return existing; }
+    let resolveTask: () => void = () => {};
+    const promise: Promise<void> = new Promise<void>((resolve: () => void) => { resolveTask = resolve; });
+    this.playlistFetchInFlight.set(link.url, promise);
+    const task: PlaylistFetchTask = new PlaylistFetchTask();
+    task.link = link; task.resolve = resolveTask;
+    this.playlistFetchQueue.push(task);
+    this.startPlaylistFetch();
+    return promise;
+  }
+  private startPlaylistFetch(): void {
+    while (this.playlistFetchRunning < 3 && this.playlistFetchQueue.length > 0) {
+      const task: PlaylistFetchTask | undefined = this.playlistFetchQueue.shift();
+      if (!task || !task.link) { continue; }
+      this.playlistFetchRunning++;
+      this.runPlaylistFetch(task).finally(() => {
+        this.playlistFetchRunning--;
+        if (task.link) { this.playlistFetchInFlight.delete(task.link.url); }
+        if (task.resolve) { task.resolve(); }
+        this.startPlaylistFetch();
+      });
     }
-    if (link.playlistText.length > 0) {
-      return;
-    }
-    if (isKnownAdHost(link.url) || isAdMediaPath(link.url)) {
-      return;
-    }
-    if (this.playlistFetchInFlight.has(link.url) || this.playlistFetchInFlight.size >= 3) {
-      return;
-    }
-    this.playlistFetchInFlight.add(link.url);
+  }
+  private async runPlaylistFetch(task: PlaylistFetchTask): Promise<void> {
+    const link: GrabbedLink | null = task.link;
+    if (!link) { return; }
     const url: string = link.url;
     try {
       let cookies: string = '';
-      try {
-        cookies = webview.WebCookieManager.fetchCookieSync(url);
-      } catch (e) {
-        // 取不到就按无 Cookie 处理
-      }
+      try { cookies = webview.WebCookieManager.fetchCookieSync(url, this.incognito); } catch (e) {}
       const headers: Record<string, string> = HttpClient.downloadHeaders(this.currentUrl, cookies, link.headersJson, url);
       let text: string = '';
-      try {
-        if (WebViewFetcher.hasWebController()) {
-          text = await WebViewFetcher.fetchText(url, headers);
-        }
-      } catch (e) {
-        text = '';
-      }
+      try { if (WebViewFetcher.hasWebController()) { text = await WebViewFetcher.fetchText(url, headers); } } catch (e) { text = ''; }
       if (typeof text !== 'string' || text.trim().indexOf('#EXTM3U') !== 0) {
-        try {
-          text = await HttpClient.fetchText(url, headers);
-        } catch (e) {
-          text = '';
-        }
+        try { text = await HttpClient.fetchText(url, headers); } catch (e) { text = ''; }
       }
       if (typeof text === 'string' && text.trim().indexOf('#EXTM3U') === 0) {
-        link.playlistText = text;
-        link.isM3u8 = true;
-        logInfo(`嗅探时清单已取到: ${url.substring(0, 100)}（${text.length} 字符）`);
+        link.playlistText = text; link.isM3u8 = true;
+        const d: number = playlistDurationSeconds(text);
+        if (d > 0) { link.durationSec = d; }
+        if (!this.incognito) { logInfo(`嗅探时清单已取到: ${redactUrlForLog(url)}（${text.length} 字符）`); }
       }
-    } catch (e) {
-      // 拉不到就不填，抓取时再试
-    } finally {
-      this.playlistFetchInFlight.delete(url);
-    }
+    } catch (e) {}
+  }
+  private async refreshPlaylistDurations(): Promise<number> {
+    const emptyItems: GrabItem[] = this.grabItems.filter((it: GrabItem) => (it.link.isM3u8 || it.link.url.indexOf('.m3u8') >= 0) && it.link.playlistText.length === 0);
+    await Promise.all(emptyItems.map((it: GrabItem) => this.fetchPlaylistTextForLink(it.link)));
+    return emptyItems.filter((it: GrabItem) => it.link.playlistText.length > 0).length;
   }
 
   /**
@@ -5446,7 +6122,8 @@ export struct BrowserLite {
     const emptyItems: GrabItem[] = hlsItems.filter((it: GrabItem) => it.link.playlistText.length === 0);
     if (emptyItems.length > 0) {
       logInfo(`诊断补拉清单: ${emptyItems.length} 条候选正文为空`);
-      await Promise.all(emptyItems.map((it: GrabItem) => this.fetchPlaylistTextForLink(it.link)));
+      const fetched: number = await this.refreshPlaylistDurations();
+      logInfo(`诊断补拉实际完成: ${fetched}/${emptyItems.length} 条`);
     }
     // 所有 m3u8 候选：正文非空就重算时长，修正漏算的 0 秒
     let recalculated: number = 0;
@@ -5469,7 +6146,7 @@ export struct BrowserLite {
   /** 抓取列表开着时嗅探到新视频：同一视频（同 key）只留最优的一条（新地址更优才替换），不同视频都列出来让用户挑 */
   private addFoundMediaToGrabList(url: string, headersJson: string = '', playlistText: string = '', contentType: string = '', domVideo: boolean = false): void {
     const existingItem: GrabItem | undefined =
-      this.grabItems.find((it: GrabItem) => it.link.url === url);
+      this.grabItems.find((it: GrabItem) => it.link.url === url || isMirrorStreamUrl(it.link.url, url));
     if (existingItem) {
       // 已在列表里：只补记新信息；补了清单正文就把 isM3u8 立起来（无后缀地址靠正文才算 HLS）
       if (domVideo) {
@@ -5552,7 +6229,7 @@ export struct BrowserLite {
       return;
     }
     // 列表里已有视频时，非视频媒体（音频/图片）也不再往里加
-    if (!isVideoLink(link) && this.grabItems.some((it: GrabItem) => isVideoLink(it.link))) {
+    if (!isVideoLink(link) && !isImageLink(link.url, link.contentType) && this.grabItems.some((it: GrabItem) => isVideoLink(it.link))) {
       return;
     }
     // r221：放宽“只留最长”——新视频不再替换已有视频，直接加进列表最前面；
@@ -5575,6 +6252,7 @@ export struct BrowserLite {
     logInfo(`抓取按钮点击: host=${BrowserLite.hostOf(this.currentUrl)} ` +
       `候选=${this.foundMediaLinks.length} 列表=${this.grabItems.length} ` +
       `loading=${this.grabLoading} dialog=${this.showGrabDialog}`);
+    if (!this.grabLoading && this.startShareGrab()) { return; }
     if (this.grabLoading) {
       const ageMs: number = Date.now() - this.grabStartedAt;
       if (ageMs <= 20000) {
@@ -5601,6 +6279,9 @@ export struct BrowserLite {
       this.closeGrabDialog();
     }
     const generation: number = ++this.grabGeneration;
+    const src: GrabSourceSnapshot = new GrabSourceSnapshot();
+    src.tabId = this.currentTabId; src.url = this.currentUrl; src.sniffGeneration = this.sniffGeneration; src.grabGeneration = generation;
+    this.grabSource = src;
     this.grabStartedAt = Date.now();
     this.grabLoading = true;
     this.grabHint = '正在抓取本页链接…';
@@ -5695,6 +6376,7 @@ export struct BrowserLite {
       // 弹窗只接“数据快照 + 回调”，勾选状态在弹窗内部维护（r14 崩溃教训：不要把页面 @Builder 传进去）
       builder: GrabListDialog({
         items: this.grabItems,
+        pageTitle: this.currentPageTitle(),
         hint: this.grabHint,
         loading: this.grabLoading,
         // r588：展开诊断时补拉空清单，尽量不靠播放就算出时长
@@ -5731,10 +6413,15 @@ export struct BrowserLite {
         }
       }),
       alignment: DialogAlignment.Center,
+      // 弹窗位置固定：不随键盘起落避让位移（开始嗅探收键盘后不跳变）
+      keyboardAvoidMode: KeyboardAvoidMode.NONE,
+      openAnimation: { duration: 0 },
+      closeAnimation: { duration: 0 },
       autoCancel: true,
       customStyle: false,
       backgroundColor: Color.Transparent,
       cornerRadius: 24,
+      width: '92%',
       maskColor: 'rgba(0, 0, 0, 0.35)',
       // 材质挂在 Controller 上：这是“弹窗类组件”的官方接入方式（内容区设 systemMaterial 不生效）
       systemMaterial: Theme.materialOrFallback()
@@ -5914,6 +6601,7 @@ export struct BrowserLite {
 
   private async grabCurrentPage(generation: number): Promise<void> {
     const url: string = this.currentUrl;
+    if (!this.grabSourceStillCurrent(generation)) { return; }
     try {
       // 抓取设上限：页面慢/被拦时不至于让用户盯着空窗口干等
       const timeout: Promise<GrabbedLink[]> = new Promise<GrabbedLink[]>((resolve: (v: GrabbedLink[]) => void) => {
@@ -5925,9 +6613,7 @@ export struct BrowserLite {
         Grabber.getInstance().grab(url, 1, this.grabPageTitle()).catch((): GrabbedLink[] => []),
         timeout
       ]);
-      if (generation !== this.grabGeneration) {
-        return;
-      }
+      if (!this.grabSourceStillCurrent(generation)) { return; }
       const links: GrabbedLink[] = grabbed;
       // 把嗅探到的视频（静态抓取拿不到的 m3u8）合并进来，按地址去重
       for (const found of this.foundMediaLinks) {
@@ -5952,23 +6638,14 @@ export struct BrowserLite {
           !/\.(mp4|webm|mov|mkv|avi|m4v|jpg|jpeg|png|gif|webp|css|js)(\?|#|$)/i.test(l.url))));
       if (needPlaylist.length > 0) {
         try {
-          let pageCookies = '';
-          try {
-            pageCookies = webview.WebCookieManager.fetchCookieSync(url);
-          } catch (e) {
-            // 取不到就按无 Cookie 处理
-          }
           const fetchAll: Promise<void> = Promise.all(needPlaylist.map(async (l: GrabbedLink): Promise<void> => {
             try {
               // 每条链接按自己的 CDN 域取 Cookie，再和页面主域的合并（认身份的常在主域）
               let cookies = '';
               try {
-                cookies = webview.WebCookieManager.fetchCookieSync(l.url);
+                cookies = webview.WebCookieManager.fetchCookieSync(l.url, this.incognito);
               } catch (e) {
                 // 忽略
-              }
-              if (pageCookies.length > 0) {
-                cookies = Grabber.mergeCookies(pageCookies, cookies);
               }
               // 带上嗅探到的原请求头（页面请求这地址时用的头）：清单可能要特定头才给，空头去拉会 403
               const headers: Record<string, string> = HttpClient.downloadHeaders(url, cookies, l.headersJson, l.url);
@@ -5985,7 +6662,7 @@ export struct BrowserLite {
                   if (WebViewFetcher.hasWebController()) {
                     try {
                       text = await WebViewFetcher.fetchText(l.url, headers);
-                      logInfo(`清单改走浏览器上下文: ${l.url.substring(0, 100)}`);
+                      if (!this.incognito) { logInfo(`清单改走浏览器上下文: ${redactUrlForLog(l.url)}`); }
                     } catch (e2) {
                       text = '';
                     }
@@ -5994,7 +6671,7 @@ export struct BrowserLite {
               } else if (WebViewFetcher.hasWebController()) {
                 try {
                   text = await WebViewFetcher.fetchText(l.url, headers);
-                  logInfo(`清单命中 host 标记，浏览器上下文直拉: ${l.url.substring(0, 100)}`);
+                  if (!this.incognito) { logInfo(`清单命中 host 标记，浏览器上下文直拉: ${redactUrlForLog(l.url)}`); }
                 } catch (e2) {
                   text = '';
                 }
@@ -6002,7 +6679,7 @@ export struct BrowserLite {
               if (typeof text === 'string' && text.trim().indexOf('#EXTM3U') === 0) {
                 l.playlistText = text;
                 l.isM3u8 = true;
-                logInfo(`清单已取到: ${l.url.substring(0, 100)}（${text.length} 字符）`);
+                if (!this.incognito) { logInfo(`清单已取到: ${redactUrlForLog(l.url)}（${text.length} 字符）`); }
               }
             } catch (e) {
               // 拉不到就不填，不影响其他候选
@@ -6021,14 +6698,13 @@ export struct BrowserLite {
           // 忽略，继续用已有的正文比
         }
       }
+      if (!this.grabSourceStillCurrent(generation)) { return; }
       // 用当前标题重新算名：嗅探到的链接文件名是嗅探时算的，那时标题可能还是加载占位
       // （"Wait a moment, loading..."），现在页面已加载、标题是对的，按 URL 原名重新判一次：
       // 是通用/哈希名就用当前标题兜底，真名不动；fMP4（清单里有 #EXT-X-MAP）的成品改叫 .mp4。
       // r464：HLS 先按 key 分组定主（主选规则：真实时长→画质→评分），命名分开处理：
       // ★ 主视频用纯标题、其余档用“标题-画质”，主清单的画质按其正文里实际会下到的档取。
-      if (generation !== this.grabGeneration) {
-        return;
-      }
+      if (!this.grabSourceStillCurrent(generation)) { return; }
       const nowTitle: string = this.currentPageTitle();
       const nowPrefix: string = titleAsPrefix(nowTitle);
       const hlsPrimarySet: Set<GrabbedLink> = new Set<GrabbedLink>();
@@ -6099,14 +6775,15 @@ export struct BrowserLite {
       // 这条是用户“嗅到的 ★ 主视频其实是 910 KB 的广告”的直接修法。
       const pageDur: number = this.pageMaxVideoDuration;
       for (const l of links) {
-        l.durationSec = playlistDurationSeconds(l.playlistText);
+        const parsedDur: number = playlistDurationSeconds(l.playlistText);
+        if (parsedDur > 0 || l.playlistText.length > 0) { l.durationSec = parsedDur; }
       }
       // 域名级判定：广告联盟的 m3u8 不管多长都不是正片（播放器在跨域 iframe 里时拿不到 <video> 时长，
       // 这条就不依赖页面状态，实机日志里 sabtpledge/myavlive 这些域全是 LIVE 广告位）。
       for (const l of links) {
         if (isKnownAdHost(l.url) && !l.adLike) {
           l.adLike = true;
-          logInfo(`候选判为广告（域名）：${l.url.substring(0, 100)}`);
+          if (!this.incognito) { logInfo(`候选判为广告（域名）：${redactUrlForLog(l.url)}`); }
         }
       }
       // r537：路径级判定（域名级的补强）：广告素材挂在正站 CDN 域名下时
@@ -6114,7 +6791,7 @@ export struct BrowserLite {
       for (const l of links) {
         if (isAdMediaPath(l.url) && !l.adLike) {
           l.adLike = true;
-          logInfo(`候选判为广告（路径）：${l.url.substring(0, 100)}`);
+          if (!this.incognito) { logInfo(`候选判为广告（路径）：${redactUrlForLog(l.url)}`); }
         }
       }
       // r637：规则库 adBlockPatterns 关键词判定（adjump/preroll 等，云端可热更新扩表）
@@ -6122,7 +6799,7 @@ export struct BrowserLite {
       for (const l of links) {
         if (!l.adLike && ruleManager.isAdByRules(l.url)) {
           l.adLike = true;
-          logInfo(`候选判为广告（规则库关键词）：${l.url.substring(0, 100)}`);
+          if (!this.incognito) { logInfo(`候选判为广告（规则库关键词）：${redactUrlForLog(l.url)}`); }
         }
       }
       // r637：规则库 minMainVideoDurationSec——清单时长短于阈值且另有达标候选时
@@ -6138,7 +6815,7 @@ export struct BrowserLite {
               // 不再打 adLike 被定稿整条滤除——花絮/精彩片段用户仍可下载；
               // 明确广告（域名/路径/规则关键词）仍走 adLike 滤除口径
               l.shortClip = true;
-              logInfo(`候选短片降权保留（${l.durationSec} 秒 < 规则阈值 ${minMainSec} 秒）：${l.url.substring(0, 100)}`);
+              if (!this.incognito) { logInfo(`候选短片降权保留（${l.durationSec} 秒 < 规则阈值 ${minMainSec} 秒）：${redactUrlForLog(l.url)}`); }
             }
           }
         }
@@ -6170,7 +6847,7 @@ export struct BrowserLite {
           for (const l of links) {
             if (l.domVideo && isVideoLink(l) && !l.adLike) {
               l.adLike = true;
-              logInfo(`候选判为广告（列表页DOM视频）：${l.url.substring(0, 100)}`);
+              if (!this.incognito) { logInfo(`候选判为广告（列表页DOM视频）：${redactUrlForLog(l.url)}`); }
             }
           }
         }
@@ -6220,9 +6897,7 @@ export struct BrowserLite {
       // r221：不再只留得分最高的一条——非广告视频（已按 key 去重、按分排好）都列出来让用户挑
       // （原版 1DM 是列表任选；只留一条时一旦排第一的是广告/预览，用户就以为“主视频没嗅到”）。
       // 默认只勾排第一的（得分最高、最可能是主视频），其余不勾；没视频时保持原样。
-      if (generation !== this.grabGeneration) {
-        return;
-      }
+      if (!this.grabSourceStillCurrent(generation)) { return; }
       const ordered: GrabbedLink[] = bestVideos.length > 0 ? [...bestVideos] : [...otherLinks];
       // 默认勾选：有视频只勾排第一的 ★ 主视频；没有视频全勾
       this.grabItems = ordered.map((link: GrabbedLink, i: number) => {
@@ -6265,51 +6940,54 @@ export struct BrowserLite {
 
   /** 探测一个抓取项的大小和类型，更新第二行显示 */
   private probeGrabItem(url: string): void {
-    // r539：命中 host 标记的清单候选不再做 HEAD/Range 探测——该 host
-    // 只认浏览器门，探测必 403、白等一轮（2026-12-10 00:04 真机抓取
-    // 阶段约 8 秒全耗在这上面）；大小未知不影响清单正文路径
-    //（needPlaylist 段按 host 标记走浏览器优先），元信息保持默认。
     if (url.toLowerCase().indexOf('.m3u8') >= 0 && BrowserGateHosts.isUrlMarked(url)) {
-      logInfo(`抓取：清单候选命中 host 标记，跳过大小探测: ${url.substring(0, 100)}`);
+      if (!this.incognito) { logInfo(`抓取：清单候选命中 host 标记，跳过大小探测: ${redactUrlForLog(url)}`); }
       return;
     }
-    // r716③：对齐 1DM「候选主动探测验证」——开关打开时把并发闸从 4 提到 8，
-    // 让列表里每条候选更快探到真实类型/大小（已有 HEAD/Range 探测本体不变）。
-    const probeLimit: number = SettingsStore.getInstance().sniffProbeOnEnqueue ? 8 : 4;
-    if (this.probeRunning >= probeLimit) {
-      this.probeQueue.push(url);
-      return;
-    }
+    if (this.probeInFlight.has(url)) { return; }
+    const item: GrabItem | undefined = this.grabItems.find((it: GrabItem) => it.link.url === url);
+    const entry: ProbeQueueEntry = new ProbeQueueEntry();
+    entry.item = item ?? null; entry.generation = this.grabGeneration;
+    const promise: Promise<void> = new Promise<void>((resolve: () => void) => {
+      const run = (): void => {
+        const probeLimit: number = SettingsStore.getInstance().sniffProbeOnEnqueue ? 8 : 4;
+        if (this.probeRunning >= probeLimit) {
+          this.probeQueue.push(entry);
+          const wait = (): void => {
+            if (this.probeQueue[0] === entry && this.probeRunning < probeLimit) {
+              this.probeQueue.shift(); this.doProbeGrabItem(url, entry.generation).finally(resolve);
+            } else { setTimeout(wait, 50); }
+          };
+          wait();
+          return;
+        }
+        this.doProbeGrabItem(url, entry.generation).finally(resolve);
+      };
+      run();
+    });
+    this.probeInFlight.set(url, promise);
+    promise.finally(() => { this.probeInFlight.delete(url); });
+  }
+  private async doProbeGrabItem(url: string, generation: number): Promise<void> {
     this.probeRunning++;
-    HttpClient.probe(url, { 'Referer': this.currentUrl }, true).then((result) => {
-      const item: GrabItem | undefined =
-        this.grabItems.find((it: GrabItem) => it.link.url === url);
-      if (!item) {
-        return;
-      }
+    try {
+      const result = await HttpClient.probe(url, { 'Referer': this.currentUrl }, true);
+      if (generation !== this.grabGeneration) { return; }
+      const item: GrabItem | undefined = this.grabItems.find((it: GrabItem) => it.link.url === url);
+      if (!item) { return; }
       const typeLabel: string = typeLabelOf(url, result.contentType);
       const sizeText: string = result.totalSize >= 0 ? formatSize(result.totalSize) : '未知';
       item.meta = `${typeLabel} · ${sizeText}`;
-      // 触发 UI 刷新：替换该项对象
       const idx: number = this.grabItems.findIndex((it: GrabItem) => it.link.url === url);
       if (idx >= 0) {
         const replacement: GrabItem = new GrabItem(item.link, item.selected);
         replacement.meta = item.meta;
         this.grabItems.splice(idx, 1, replacement);
       }
-    }).catch(() => {
-      const item: GrabItem | undefined =
-        this.grabItems.find((it: GrabItem) => it.link.url === url);
-      if (item) {
-        item.meta = `${typeLabelOf(url, '')} · 未知`;
-      }
-    }).finally(() => {
-      this.probeRunning--;
-      const next: string | undefined = this.probeQueue.shift();
-      if (next !== undefined) {
-        this.probeGrabItem(next);
-      }
-    });
+    } catch (e) {
+      const item: GrabItem | undefined = this.grabItems.find((it: GrabItem) => it.link.url === url);
+      if (item) { item.meta = `${typeLabelOf(url, '')} · 未知`; }
+    } finally { this.probeRunning--; }
   }
 
   /** 地址栏前往：输入网址直接打开，输入文字按当前搜索引擎搜索 */
@@ -6318,6 +6996,7 @@ export struct BrowserLite {
    * “应用自己要去的网址”和“页内 JS/链接触发的跨站跳转”。后者才拦，前者永远放行。
    */
   private loadUrlApp(url: string): void {
+    if (this.isBlockedUrl(url)) { promptAction.showToast({ message: '该网站已被屏蔽（按站点设置）' }); return; }
     this.appNavAt = Date.now();
     const navHost: string = hostOf(url);
     if (navHost.length > 0) {
@@ -6368,7 +7047,9 @@ export struct BrowserLite {
    * 带上当时的代次，冲刷时与当前代次不符的（上一页迟到的上报）整条丢弃 */
   private sniffGeneration: number = 0;
   /** 正在后台拉清单正文的 m3u8 地址（去重，别对同一地址重复拉；最多 3 条并发） */
-  private playlistFetchInFlight: Set<string> = new Set<string>();
+  private playlistFetchInFlight: Map<string, Promise<void>> = new Map<string, Promise<void>>();
+  private playlistFetchQueue: PlaylistFetchTask[] = [];
+  private playlistFetchRunning: number = 0;
   /** 本页 <video> 里最长的时长（秒）：用来判断抓到的清单是正片还是广告/预览 */
   private pageMaxVideoDuration: number = 0;
   /** 本页视频状态摘要（数量/最长时长/readyState/错误码）：抓不到正片时写进弹窗提示，便于定位 */
@@ -6386,15 +7067,7 @@ export struct BrowserLite {
       // 控制器还没挂上：这时候设 UA 必失败（日志里那条 W 就是它）。挂载回调里会再设一次。
       return;
     }
-    // r183 M-25：本站自定义 UA 优先（SiteSettings.userAgent），没有才走全局
-    const site: SiteSettings | null = SiteSettingsStore.getInstance().getForUrl(this.currentUrl);
-    let ua: string;
-    if (site && site.userAgent.length > 0) {
-      ua = site.userAgent;
-    } else {
-      ua = SettingsStore.getInstance()
-        .getBrowserUserAgentFor(this.desktopMode, this.currentUrl);
-    }
+    const ua: string = this.userAgentForUrl(this.currentUrl);
     if (!force && this.uaApplied && ua === this.appliedUa) {
       return;
     }
@@ -6453,6 +7126,7 @@ export struct BrowserLite {
    * 先清掉去重标记，否则 applySecureDns 会因 key 未变直接跳过，内核还停在临时 DoH 上。
    */
   private restoreDnsAfterAutoRetry(): void {
+    if (this.dnsAutoRetryTimer !== -1) { clearTimeout(this.dnsAutoRetryTimer); this.dnsAutoRetryTimer = -1; }
     if (!this.dnsAutoRetryActive) {
       return;
     }
@@ -6481,7 +7155,7 @@ export struct BrowserLite {
     } catch (e) {
       // 忽略，按会话模式走
     }
-    const ua: string = SettingsStore.getInstance().getBrowserUserAgentFor(this.desktopMode, url);
+    const ua: string = this.userAgentForUrl(url);
     if (this.uaApplied && ua === this.appliedUa) {
       return;
     }
@@ -6489,7 +7163,7 @@ export struct BrowserLite {
     this.appliedUa = ua;
     try {
       this.webController.setCustomUserAgent(ua);
-      logInfo(`浏览器 UA 已按站点切换: ${ua.length > 0 ? ua.substring(0, 60) : '系统默认'} ← ${url}`);
+      logInfo(`浏览器 UA 已按站点切换: ${ua.length > 0 ? ua.substring(0, 60) : '系统默认'} ← ${this.urlForLog(url)}`);
     } catch (e) {
       logWarn(`设置 UA 失败: ${(e as Error).message}`);
     }
@@ -6506,7 +7180,7 @@ export struct BrowserLite {
     } catch (e) {
       // 忽略
     }
-    // 按当前搜索引擎/主页设置解析输入
+    if (tryRouteShareUrl(text)) { return; }
     text = SettingsStore.getInstance().resolveAddressInput(text);
     // 本站被屏蔽（按站点设置）：不打开
     const site: SiteSettings | null = SiteSettingsStore.getInstance().getForUrl(text);
@@ -6519,6 +7193,7 @@ export struct BrowserLite {
       const tab: TabInfo = this.tabs[idx];
       const updated: TabInfo = new TabInfo(tab.id, text);
       updated.title = tab.title;
+      updated.history = tab.history.slice();
       this.tabs.splice(idx, 1, updated);
     }
     this.currentUrl = text;
@@ -6533,6 +7208,7 @@ export struct BrowserLite {
   /** 新标签页（主页） */
   /** r179 M-18：在新标签页打开指定地址 */
   private openInNewTab(url: string): void {
+    this.grabGeneration++; this.clearPendingPassword(true); this.pendingBookmarklet = ''; this.pendingBookmarkletUrl = '';
     const id: number = this.nextTabId++;
     const tab: TabInfo = new TabInfo(id, url);
     this.tabs.push(tab);
@@ -6549,6 +7225,7 @@ export struct BrowserLite {
   }
 
   private newTab(): void {
+    this.grabGeneration++; this.clearPendingPassword(true); this.pendingBookmarklet = ''; this.pendingBookmarkletUrl = '';
     const id: number = this.nextTabId++;
     const home: string = SettingsStore.getInstance().homepageUrl;
     const tab: TabInfo = new TabInfo(id, home);
@@ -6670,7 +7347,7 @@ export struct BrowserLite {
         if (biggestSrc.length > 0) {
           this.onMediaFound(biggestSrc, biggestSrc.indexOf('.m3u8') >= 0 ? 'm3u8' : 'video', '', '');
         }
-        logInfo(`页面探测: ${this.pageVideoSummary} | ${this.currentUrl.substring(0, 100)}`);
+        if (!this.incognito) { logInfo(`页面探测: ${this.pageVideoSummary} | ${redactUrlForLog(this.currentUrl)}`); }
         this.autoFixUserAgent(text);
       }).catch(() => {
         // 探测失败不影响浏览
@@ -7046,6 +7723,7 @@ export struct BrowserLite {
 
   /** 切换到上一个/下一个标签页（地址栏滑动手势用） */
   private switchTab(delta: number): void {
+    this.grabGeneration++; this.clearPendingPassword(true); this.pendingBookmarklet = ''; this.pendingBookmarkletUrl = '';
     const idx: number = this.tabs.findIndex((t: TabInfo) => t.id === this.currentTabId);
     if (idx < 0 || this.tabs.length <= 1) {
       return;
@@ -7064,6 +7742,7 @@ export struct BrowserLite {
 
   /** 关闭一个标签页（r178 M-04：关后 5 秒内可在底部撤销条里恢复） */
   private closeTab(index: number): void {
+    this.grabGeneration++; this.clearPendingPassword(true); this.pendingBookmarklet = ''; this.pendingBookmarkletUrl = '';
     if (this.tabs.length <= 1) {
       return;
     }
@@ -7223,7 +7902,7 @@ export struct BrowserLite {
   /** r180 M-06：化妆品过滤器——把隐藏规则注成 <style id="__onedm-cosmetic">，后加载的广告元素也会被 CSS 藏掉。
    * 开关关着时把已注入的 <style> 删掉（恢复被藏的元素）。页面加载完和回到浏览器时各调一次。 */
   /**
-   * r632：主文档异步 CSP 剥离判定。仅主框 GET http(s) 且命中已启用油猴脚本
+   * r632：主文档异步 CSP 剥离判定。仅主框 GET http(s) 且命中已启用强力嗅探
    * 或强力嗅探模式时返回待填充响应（setResponseIsReady(false) 后异步代发）；
    * 其余一律 null 走内核原生通道。验证页流量不碰。
    */
@@ -7263,11 +7942,8 @@ export struct BrowserLite {
           return null;
         }
       }
-      const manager: UserscriptManager = UserscriptManager.getInstance();
-      // r637：规则库 siteOverrides 命中 stripCsp 也启用主文档 CSP 剥离
       const siteOv: SniffSiteOverride | null = SniffRuleManager.getInstance().matchSiteOverride(reqUrl);
-      if (!manager.strongSniff && !manager.hasMatchedScript(reqUrl) &&
-        !(siteOv && siteOv.stripCsp)) {
+      if (!StrongSniffStore.getInstance().strongSniff && !(siteOv && siteOv.stripCsp)) {
         return null;
       }
       const resp: WebResourceResponse = new WebResourceResponse();
@@ -7348,10 +8024,10 @@ export struct BrowserLite {
       resp.setResponseEncoding(encoding.length > 0 ? encoding : 'utf-8');
       resp.setResponseHeader(outHeaders);
       resp.setResponseData(raw.body);
-      logInfo(`主文档 CSP 剥离代发完成: ${url.substring(0, 120)} code=${raw.code} bytes=${raw.body.byteLength}`);
+      if (!this.incognito) { logInfo(`主文档 CSP 剥离代发完成: ${redactUrlForLog(url)} code=${raw.code} bytes=${raw.body.byteLength}`); }
     } catch (e) {
       const errMsg: string = (e as Error).message;
-      logWarn(`主文档 CSP 剥离代发失败: ${url.substring(0, 120)} ${errMsg}`);
+      logWarn(`主文档 CSP 剥离代发失败: ${this.urlForLog(url)} ${errMsg}`);
       const aborted: boolean = errMsg.startsWith(ERR_MAIN_DOC_ABORTED);
       try {
         resp.setResponseCode(502);
@@ -7361,7 +8037,7 @@ export struct BrowserLite {
         resp.setResponseData('<html><head><meta charset="utf-8"></head><body>' +
           (aborted
             ? '<p>该链接不是网页文档（或超过 5MB），已中止代发防爆内存。请关闭强力嗅探后重新打开，或用下载功能获取该文件。</p>'
-            : '<p>页面代发失败（CSP 剥离模式），请下拉刷新或在脚本管理里关闭强力嗅探后重试。</p>') +
+            : '<p>页面代发失败（CSP 剥离模式），请下拉刷新或关闭强力嗅探后重试。</p>') +
           '</body></html>');
       } catch (e2) {
         // 填充失败也要走 finally 就绪
@@ -7375,23 +8051,9 @@ export struct BrowserLite {
     }
   }
 
-  /** r632：随机 32 位十六进制 bridgeToken */
-  private static newBridgeToken(): string {
-    const chars: string = '0123456789abcdef';
-    let token: string = '';
-    for (let i: number = 0; i < 32; i++) {
-      token += chars.charAt(Math.floor(Math.random() * 16));
-    }
-    return token;
-  }
-
-  /**
-   * r632：油猴注入。命中已启用脚本时生成新 Token（只进闭包），
-   * 每脚本一个 IIFE：GM 垫片（download/xmlhttpRequest/addStyle/getValue/setValue）+ 脚本源码。
-   */
   /**
    * r637：规则库站点 customJs——单独 IIFE + try-catch 包裹、单独 runJavaScript，
-   * 报错只记日志，绝不影响嗅探钩子/油猴/页面本身。
+   * 报错只记日志，绝不影响嗅探钩子/页面本身。
    */
   private runSiteCustomJs(): void {
     if (!this.controllerReady) {
@@ -7407,176 +8069,10 @@ export struct BrowserLite {
     }
     const wrapped: string = `(function(){try{${ov.customJs}}catch(e){}})();`;
     this.webController.runJavaScript(wrapped).then(() => {
-      logInfo(`嗅探规则 customJs 已执行: ${url.substring(0, 100)}`);
+      if (!this.incognito) { logInfo(`嗅探规则 customJs 已执行: ${redactUrlForLog(url)}`); }
     }).catch((e: Error) => {
       logWarn(`嗅探规则 customJs 执行失败（已隔离）: ${e.message}`);
     });
-  }
-
-  private injectUserscripts(): void {
-    if (!this.controllerReady) {
-      return;
-    }
-    const url: string = this.currentUrl;
-    if (!url.startsWith('http://') && !url.startsWith('https://')) {
-      return;
-    }
-    const scripts: UserscriptInfo[] = UserscriptManager.getInstance().matchedScripts(url);
-    if (scripts.length === 0) {
-      return;
-    }
-    const token: string = BrowserLite.newBridgeToken();
-    this.oneDmBridge.token = token;
-    // r633：公共 GM 回调分发器先单独注入一次，再逐脚本单独 runJavaScript——
-    // 单个脚本 SyntaxError 只废自己，绝不连带其他脚本（拼一串时整串解析失败全灭）
-    const dispatcher: string = 'window.__onedmGmXhrCbs=window.__onedmGmXhrCbs||{};' +
-      'window.__onedmGmXhrSeq=window.__onedmGmXhrSeq||0;' +
-      'window.__onedmGmXhrCb=function(id,json){var cb=window.__onedmGmXhrCbs[id];' +
-      'delete window.__onedmGmXhrCbs[id];if(!cb)return;var r=null;' +
-      'try{r=JSON.parse(json);}catch(e){}if(r&&r.ok){if(cb.onload)cb.onload(r);}else{if(cb.onerror)cb.onerror(r||{});}};';
-    this.injectUserscriptsSequential(token, scripts, dispatcher, url).catch(() => {});
-  }
-
-  /** r633：逐脚本顺序注入（分发器一次 + 每脚本独立 IIFE 单独 runJavaScript） */
-  private async injectUserscriptsSequential(token: string, scripts: UserscriptInfo[],
-    dispatcher: string, url: string): Promise<void> {
-    try {
-      await this.webController.runJavaScript(dispatcher);
-    } catch (e) {
-      logWarn(`油猴 GM 分发器注入失败: ${(e as Error).message}`);
-    }
-    let okCount: number = 0;
-    for (const s of scripts) {
-      try {
-        await this.webController.runJavaScript(BrowserLite.userscriptWrap(token, s));
-        okCount++;
-      } catch (e) {
-        logWarn(`油猴脚本注入失败（不影响其他脚本）: ${s.name} ${(e as Error).message}`);
-      }
-    }
-    logInfo(`油猴脚本已注入 ${okCount}/${scripts.length} 个: ${url.substring(0, 100)}`);
-  }
-
-  /** r632：单脚本闭包包装（Token/scriptId 只在闭包内，垫片函数为闭包局部变量） */
-  private static userscriptWrap(token: string, s: UserscriptInfo): string {
-    const shim: string =
-      '(function(){var __token=\'' + token + '\';var __sid=' + JSON.stringify(s.id) + ';' +
-      'var unsafeWindow=window;' +
-      'var GM_info={script:{name:' + JSON.stringify(s.name) + ',version:' + JSON.stringify(s.version) + '}};' +
-      'function GM_download(o){var url=typeof o===\'string\'?o:(o&&o.url)||\'\';' +
-      'var name=(o&&o.name)||\'\';var headers=(o&&o.headers)||{};' +
-      'try{OneDMBridge.gmDownload(__token,JSON.stringify({url:url,name:name,' +
-      'referer:location.href,cookie:document.cookie||\'\',headersJson:JSON.stringify(headers)}));' +
-      'if(o&&o.onload)o.onload();}catch(e){if(o&&o.onerror)o.onerror(e);}}' +
-      'function GM_xmlhttpRequest(o){var id=++window.__onedmGmXhrSeq;' +
-      'window.__onedmGmXhrCbs[id]={onload:o&&o.onload,onerror:o&&o.onerror};' +
-      'try{OneDMBridge.gmXmlHttpRequest(__token,JSON.stringify({id:id,' +
-      'method:(o&&o.method)||\'GET\',url:(o&&o.url)||\'\',' +
-      'headersJson:JSON.stringify((o&&o.headers)||{}),data:(o&&o.data)||\'\'}));}' +
-      'catch(e){delete window.__onedmGmXhrCbs[id];if(o&&o.onerror)o.onerror(e);}' +
-      'return{abort:function(){delete window.__onedmGmXhrCbs[id];}};}' +
-      'function GM_addStyle(css){var st=document.createElement(\'style\');st.textContent=css;' +
-      '(document.head||document.documentElement).appendChild(st);return st;}' +
-      'function GM_getValue(k,d){try{var v=OneDMBridge.gmGetValue(__token,__sid,String(k));' +
-      'return v?JSON.parse(v):d;}catch(e){return d;}}' +
-      'function GM_setValue(k,v){try{OneDMBridge.gmSetValue(__token,__sid,String(k),' +
-      'JSON.stringify(v===undefined?null:v));}catch(e){}}' +
-      'try{\n';
-    return shim + s.code + '\n}catch(e){console.error(\'[OneDM userscript] ' +
-      s.name.replace(/'/g, '') + '\',e);}})();';
-  }
-
-  /** r632：GM_download 入 DownloadEngine 队列并开始 */
-  private onGmDownload(payloadJson: string): void {
-    try {
-      const payload: GmDownloadPayload = JSON.parse(payloadJson) as GmDownloadPayload;
-      if (!payload.url || payload.url.length === 0) {
-        return;
-      }
-      logInfo(`GM_download 入队: ${payload.url.substring(0, 140)} name=${payload.name}`);
-      const engine: DownloadEngine = DownloadEngine.getInstance();
-      engine.addTask(payload.url,
-        payload.name.length > 0 ? payload.name : undefined,
-        payload.referer.length > 0 ? payload.referer : undefined,
-        payload.cookie.length > 0 ? payload.cookie : undefined,
-        payload.headersJson.length > 2 ? payload.headersJson : undefined)
-        .then((task) => {
-          return engine.startTask(task.id);
-        })
-        .then(() => {
-          promptAction.showToast({ message: '脚本下载已开始' });
-        })
-        .catch((e: Error) => {
-          logWarn(`GM_download 入队失败: ${e.message}`);
-          promptAction.showToast({ message: '脚本下载入队失败' });
-        });
-    } catch (e) {
-      logWarn(`GM_download 载荷解析失败: ${(e as Error).message}`);
-    }
-  }
-
-  /** r632：GM_xmlhttpRequest 走原生 HttpClient 绕跨域，结果经 runJavaScript 回调页内 */
-  private onGmXmlHttpRequest(payloadJson: string): void {
-    let payload: GmXhrPayload;
-    try {
-      payload = JSON.parse(payloadJson) as GmXhrPayload;
-    } catch (e) {
-      return;
-    }
-    const headers: Record<string, string> = {};
-    try {
-      const parsed: Record<string, string> = JSON.parse(payload.headersJson) as Record<string, string>;
-      for (const key of Object.keys(parsed)) {
-        headers[key] = parsed[key];
-      }
-    } catch (e) {
-      // 头解析失败按无自定义头走
-    }
-    HttpClient.fetchRaw(payload.url, payload.method, headers, payload.data)
-      .then((raw: RawHttpResponse) => {
-        let text: string = '';
-        try {
-          text = new util.TextDecoder().decodeToString(new Uint8Array(raw.body));
-        } catch (e) {
-          text = '';
-        }
-        const headerLines: string[] = [];
-        for (const key of Object.keys(raw.headers)) {
-          headerLines.push(key + ': ' + raw.headers[key]);
-        }
-        const result: GmXhrResult = {
-          ok: true,
-          status: raw.code,
-          statusText: '',
-          responseText: text,
-          response: text,
-          responseHeaders: headerLines.join('\r\n'),
-          finalUrl: payload.url
-        };
-        this.gmXhrCallback(payload.id, JSON.stringify(result));
-      })
-      .catch((e: Error) => {
-        const result: GmXhrResult = {
-          ok: false,
-          status: 0,
-          statusText: e.message,
-          responseText: '',
-          response: '',
-          responseHeaders: '',
-          finalUrl: payload.url
-        };
-        this.gmXhrCallback(payload.id, JSON.stringify(result));
-      });
-  }
-
-  private gmXhrCallback(id: number, resultJson: string): void {
-    try {
-      const js: string = 'window.__onedmGmXhrCb&&window.__onedmGmXhrCb(' + id + ',' +
-        JSON.stringify(resultJson) + ');';
-      this.webController.runJavaScript(js).catch(() => {});
-    } catch (e) {
-      // 页面已切走等，忽略
-    }
   }
 
   private injectCosmeticFilter(): void {
@@ -7620,20 +8116,50 @@ export struct BrowserLite {
 
   /** r181 M-09：打开页内视频预览（直接播嗅探到的视频地址，不下载） */
   private openVideoPreview(url: string): void {
-    if (url.length === 0) {
-      return;
-    }
+    if (url.length === 0) { return; }
     this.previewVideoUrl = url;
     this.showVideoPreview = true;
+    this.previewUseAvPlayer = /\.m3u8(\?|#|$)/i.test(url) || url.toLowerCase().includes('.m3u8');
+    if (this.previewUseAvPlayer) { this.startPreviewAvPlayer(url); }
   }
-
-  /** r181 M-09：关闭页内视频预览 */
-  private closeVideoPreview(): void {
+  private async startPreviewAvPlayer(url: string): Promise<void> {
+    await this.releasePreviewAvPlayer();
     try {
-      this.previewVideoController.stop();
+      const player: media.AVPlayer = await media.createAVPlayer();
+      this.previewAvPlayer = player;
+      player.url = url;
+      player.on('stateChange', (state: string) => {
+        this.previewAvPlaying = state === 'playing';
+      });
+      player.on('error', () => { this.previewAvPlaying = false; });
+      await player.prepare();
+      await player.play();
+      this.previewAvPlaying = true;
     } catch (e) {
-      // 忽略
+      this.previewAvPlaying = false;
+      promptAction.showToast({ message: 'HLS 预览启动失败，可下载后播放' });
     }
+  }
+  private async togglePreviewAvPlayer(): Promise<void> {
+    const player: media.AVPlayer | null = this.previewAvPlayer;
+    if (!player) { if (this.previewVideoUrl.length > 0) { this.startPreviewAvPlayer(this.previewVideoUrl); } return; }
+    try {
+      if (this.previewAvPlaying) { await player.pause(); this.previewAvPlaying = false; }
+      else { await player.play(); this.previewAvPlaying = true; }
+    } catch (e) {}
+  }
+  private async releasePreviewAvPlayer(): Promise<void> {
+    const player: media.AVPlayer | null = this.previewAvPlayer;
+    this.previewAvPlayer = null;
+    this.previewAvPlaying = false;
+    if (!player) { return; }
+    try { await player.stop(); } catch (e) {}
+    try { await player.release(); } catch (e) {}
+  }
+  private closeVideoPreview(): void {
+    try { this.previewVideoController.stop(); } catch (e) {}
+    this.releasePreviewAvPlayer();
+    this.previewUseAvPlayer = false;
     this.showVideoPreview = false;
     this.previewVideoUrl = '';
   }
@@ -7686,7 +8212,7 @@ export struct BrowserLite {
         // 忽略
       }
     }
-    this.saveTabs();
+    if (!this.incognito) { this.saveTabs(); }
     this.lastClosedTab = null;
     this.showUndoBar = false;
   }

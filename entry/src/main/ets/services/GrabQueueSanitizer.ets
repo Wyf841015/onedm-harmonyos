@@ -40,8 +40,13 @@ function hasPlaylist(link: GrabbedLink): boolean {
   return link.playlistText.trim().startsWith('#EXTM3U');
 }
 
+function hasMpdPlaylist(link: GrabbedLink): boolean {
+  const text: string = link.playlistText.trim();
+  return (text.startsWith('<?xml') && text.includes('<MPD')) || text.startsWith('<MPD');
+}
+
 function hasVideoEvidence(link: GrabbedLink): boolean {
-  if (link.isM3u8 || hasPlaylist(link) || link.domVideo ||
+  if (link.isM3u8 || link.isMpd || hasPlaylist(link) || hasMpdPlaylist(link) || link.domVideo ||
     isMediaContentType(link.contentType)) {
     return true;
   }
@@ -71,7 +76,7 @@ function isDeterministicNonMedia(link: GrabbedLink, pageUrl: string,
   }
   const ct: string = link.contentType.split(';')[0].trim().toLowerCase();
   // 响应类型已经明说是网页时，清单正文是唯一可推翻它的媒体证据。
-  if ((ct === 'text/html' || ct === 'application/xhtml+xml') && !hasPlaylist(link)) {
+  if ((ct === 'text/html' || ct === 'application/xhtml+xml') && !hasPlaylist(link) && !hasMpdPlaylist(link)) {
     return true;
   }
   const ext: string = extensionOf(url);
@@ -99,7 +104,7 @@ function richness(link: GrabbedLink): number {
   if (hasPlaylist(link)) {
     score += 8;
   }
-  if (link.isM3u8) {
+  if (link.isM3u8 || link.isMpd) {
     score += 4;
   }
   if (link.domVideo) {
@@ -125,10 +130,15 @@ function mergeInto(target: GrabbedLink, source: GrabbedLink): void {
     target.contentType = source.contentType;
   }
   target.isM3u8 = target.isM3u8 || source.isM3u8 || hasPlaylist(target);
+  target.isMpd = target.isMpd || source.isMpd || hasMpdPlaylist(target);
   target.domVideo = target.domVideo || source.domVideo;
   if (target.durationSec === 0 && source.durationSec > 0) {
     target.durationSec = source.durationSec;
   }
+  if (target.pageDurationSec === 0 && source.pageDurationSec > 0) {
+    target.pageDurationSec = source.pageDurationSec;
+  }
+  target.shortClip = target.shortClip && source.shortClip;
   target.adLike = target.adLike && source.adLike;
 }
 
@@ -154,50 +164,74 @@ export function isCaptureNoiseUrl(url: string): boolean {
     return true;
   }
   const path: string = lower.split('?')[0].split('#')[0];
+  // 媒体扩展名直接放行：真流地址 path 里即使带 api/track 等段也不误杀
+  if (/\.(m3u8|mpd|mp4|webm|mov|mkv|avi|m4v|flv|ts|m4s|mp3|m4a)$/.test(path)) {
+    return false;
+  }
   // 静态资源：看 path 结尾，签名 query 里的 ".js" 之类不算
   if (/\.(css|js|mjs|json|xml|map|woff|woff2|ttf|otf|eot|png|jpe?g|gif|webp|svg|ico|bmp)$/.test(path)) {
     return true;
   }
-  // host/整站级标记（用完整 URL 匹配，含域名）
-  // r590：verify 去掉尾部斜杠，兼容 "/verify?q=" 与 "/verify/" 两种形态；
-  // 补 "/url?q="（Google 搜索结果跳转端点，既非媒体也非视频源）。
-  const hostMarkers: string[] = [
-    'google-analytics', 'googletagmanager', 'googleadservices',
-    'gstatic.com/og/', 'google.com/verify', 'google.com/url?'
-  ];
+  // host 精确解析（去 userinfo/端口），标记只认 host 本身，不被 path/query 里的同名字符串误触发
+  const authority: string = lower.split('://').length > 1 ? lower.split('://')[1].split('/')[0] : '';
+  const hostParts: string[] = authority.split('@');
+  const host: string = hostParts[hostParts.length - 1].split(':')[0];
+  const hostMarkers: string[] = ['google-analytics', 'googletagmanager', 'googleadservices'];
   for (const marker of hostMarkers) {
-    if (lower.includes(marker)) {
+    if (host.includes(marker)) {
       return true;
     }
   }
-  // 路径级标记（只看 path，避免 query 误伤）
-  const pathMarkers: string[] = [
-    '/api/', '/ajax/', '/graphql',
-    '/track', '/analytics', '/beacon', '/collect', '/telemetry', '/metrics',
-    '/pagead/', '/ads/', '/conversion', '/pixel',
-    'gen_204', 'client_204', '/_/js/', '/_/ss/', '/$rpc/', '/complete/',
-    // r606：YouTube/站点埋点上报端点（measurement/follow_on、watchtime 等）——
-    // 这类端点只回几十字节 JSON/204，被网络嗅探当成无后缀候选后下载成垃圾
-    // mp4 并登记进相册（真机：youtube.com/measurement/follow_on 回 42B）。
-    // 真视频流在 googlevideo.com/videoplayback，path 不含这些标记，不误杀。
-    '/measurement/', 'follow_on', '/watchtime', '/playbacktracking'
+  if ((host === 'gstatic.com' || host.endsWith('.gstatic.com')) && path.includes('/og/')) {
+    return true;
+  }
+  const schemeEnd: number = path.indexOf('://');
+  const pathStart: number = schemeEnd >= 0 ? path.indexOf('/', schemeEnd + 3) : -1;
+  const pathname: string = pathStart >= 0 ? path.substring(pathStart) : '/';
+  if ((host === 'google.com' || host.endsWith('.google.com')) &&
+    (pathname.startsWith('/verify') || lower.includes('google.com/url?'))) {
+    return true;
+  }
+  // 路径段级标记：逐段 includes，避免整串匹配被 query/签名参数误伤；
+  // YouTube 埋点（measurement/follow_on、watchtime 等）回几十字节 JSON/204，
+  // 真视频流在 googlevideo.com/videoplayback，段里不含这些标记，不误杀。
+  const segments: string[] = pathname.split('/').filter((seg: string): boolean => seg.length > 0);
+  const segmentMarkers: string[] = [
+    'api', 'ajax', 'graphql', 'track', 'analytics', 'beacon', 'collect', 'telemetry', 'metrics',
+    'pagead', 'ads', 'conversion', 'pixel', 'gen_204', 'client_204', '$rpc', 'complete',
+    'measurement', 'follow_on', 'watchtime', 'playbacktracking'
   ];
-  for (const marker of pathMarkers) {
-    if (path.includes(marker)) {
-      return true;
+  for (const seg of segments) {
+    for (const marker of segmentMarkers) {
+      if (seg.includes(marker)) {
+        return true;
+      }
     }
+  }
+  if (path.includes('/_/js/') || path.includes('/_/ss/')) {
+    return true;
   }
   return false;
 }
 
 export function sanitizeGrabQueueLinks(links: GrabbedLink[], pageUrl: string,
   extraTypes: string = ''): GrabQueueSanitizeResult {
-  const batchHasVideo: boolean = links.some((link: GrabbedLink) => hasVideoEvidence(link));
+  // 第一轮先剔除确定无效候选（不带 batchHasVideo），再基于剩余有效候选
+  // 计算 batchHasVideo，避免返回 HTML 的伪视频地址触发批次过滤、误杀唯一真候选
+  let filtered: number = 0;
+  const valid: GrabbedLink[] = [];
+  for (const link of links) {
+    if (isDeterministicNonMedia(link, pageUrl, extraTypes, false)) {
+      filtered++;
+      continue;
+    }
+    valid.push(link);
+  }
+  const batchHasVideo: boolean = valid.some((link: GrabbedLink): boolean => hasVideoEvidence(link));
   const kept: GrabbedLink[] = [];
   const indexByUrl: Map<string, number> = new Map<string, number>();
-  let filtered: number = 0;
   let deduped: number = 0;
-  for (const link of links) {
+  for (const link of valid) {
     if (isDeterministicNonMedia(link, pageUrl, extraTypes, batchHasVideo)) {
       filtered++;
       continue;

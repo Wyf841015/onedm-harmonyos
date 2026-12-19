@@ -44,6 +44,9 @@ export class PasswordStore {
   // r692子任务C C-H25：共享初始化任务，区分加载中与加载成功
   private initPromise: Promise<void> | null = null;
   private loaded: boolean = false;
+  // r751：写操作串行队列尾（保存/删除排队执行，避免并发改 entries
+  // 后落盘顺序与内存不一致）；失败不毒化队列，调用方仍收到原错误
+  private mutationTail: Promise<void> = Promise.resolve();
 
   static getInstance(): PasswordStore {
     if (!PasswordStore.instance) {
@@ -99,6 +102,11 @@ export class PasswordStore {
           throw new Error('密码密钥长度异常');
         }
       } else {
+        // r751：enc_key 键存在但值为空（曾写入/被清）时禁止生成新密钥
+        // 覆盖，否则存量密文再也解不开
+        if (await prefs.has('enc_key')) {
+          throw new Error('已有密码密钥为空，禁止覆盖');
+        }
         if (entries.length > 0) {
           throw new Error('已有密码条目但密钥缺失');
         }
@@ -135,8 +143,21 @@ export class PasswordStore {
     await this.prefs.flush();
   }
 
-  /** 保存/更新一条密码 */
+  // r751：把一次写操作接到串行队列尾，返回该操作自身的 Promise
+  private enqueueMutation(op: () => Promise<void>): Promise<void> {
+    const run: Promise<void> = this.mutationTail.then(op);
+    this.mutationTail = run.catch(() => {
+      // 队列尾吞掉错误保证后续操作继续，run 本身仍向调用方抛错
+    });
+    return run;
+  }
+
+  /** 保存/更新一条密码（r751：经串行队列执行） */
   async savePassword(host: string, username: string, password: string): Promise<void> {
+    await this.enqueueMutation(() => this.savePasswordInternal(host, username, password));
+  }
+
+  private async savePasswordInternal(host: string, username: string, password: string): Promise<void> {
     // r692子任务C C-H25/C-H26：等待初始化成功后才允许修改密码
     if (!this.loaded && this.initPromise !== null) {
       await this.initPromise;
@@ -208,7 +229,12 @@ export class PasswordStore {
     return this.entries.some((e) => e.host === host && e.username === username);
   }
 
+  /** 删除一条密码（r751：经串行队列执行） */
   async deletePassword(host: string, username: string): Promise<void> {
+    await this.enqueueMutation(() => this.deletePasswordInternal(host, username));
+  }
+
+  private async deletePasswordInternal(host: string, username: string): Promise<void> {
     // r692子任务C C-H25/C-H26：等待初始化成功后才允许删除密码
     if (!this.loaded && this.initPromise !== null) {
       await this.initPromise;

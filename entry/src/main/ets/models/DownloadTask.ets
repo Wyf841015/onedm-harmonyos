@@ -105,6 +105,9 @@ export class DownloadTaskInfo {
   audioUrl: string = '';
   /** 抓取来源页地址（下载时作为 Referer 发给 CDN，很多视频站防盗链，没它会 403） */
   referer: string = '';
+  /** r751：网页来源地址（抓取页 URL，落库口径待 DownloadStore 批次对齐；
+   * 当前引擎仍以内存镜像 webPageSourceUrls 为准，本字段先落地供接线） */
+  webPageSourceUrl: string = '';
   /** 浏览器里该地址的 Cookie（下载时带上，1DM 的做法；很多 CDN 靠它认是不是浏览器在拉流） */
   cookies: string = '';
   /** 页面请求该地址时用的原请求头（JSON 字符串，1DM 的做法：下载时原样带上） */
@@ -139,6 +142,14 @@ export class DownloadTaskInfo {
   hlsTotalSegments: number = 0;
   /** 清单正文是否已从库里加载（启动时为了省内存不读 playlist_text，用到再查） */
   playlistLoaded: boolean = false;
+  /** r751：任务产物路径登记（JSON 数组字符串，落库 artifact_paths；成品只一份的归属依据） */
+  artifactPathsJson: string = '[]';
+  /** r751：所选画质键（落库 quality_key，空 = 未选/老记录） */
+  qualityKey: string = '';
+  /** r751：所选画质码率（bps，落库 quality_bandwidth，0 = 未知） */
+  qualityBandwidth: number = 0;
+  /** r751：所选画质高度（px，落库 quality_height，0 = 未知） */
+  qualityHeight: number = 0;
   /** 分段列表（普通下载用；HLS 任务为空） */
   segments: SegmentInfo[] = [];
   /** 连续失败次数（整任务） */
@@ -184,6 +195,13 @@ export class DownloadTaskInfo {
   audioDoneSegments: number = 0;
   audioTotalSegments: number = 0;
   /**
+   * r751：直播录制中（运行时字段，不落库——反汇编无对应 DB 列）。
+   * LiveRecorder 录制期间置 true、收尾清；卡面据此显示录制态。
+   */
+  isLiveRecording: boolean = false;
+  /** r751：已录时长（秒，运行时字段，不落库）；LiveRecorder 逐片/计时更新 */
+  liveRecordedSec: number = 0;
+  /**
    * r491：单任务限速（KB/s，落库）；0 = 未设置（跟随全局/站点限速）。
    * 启动任务时经 Aria2Bridge 以 max-download-limit 下发（aria2 路径），
    * 非 aria2 路径由 SpeedLimiter 的单任务桶兜底（优先级 单任务 > 站点 > 全局）。
@@ -222,16 +240,22 @@ export class DownloadTaskInfo {
     c.downloadedSize = this.downloadedSize;
     c.status = this.status;
     c.speed = this.speed;
+    // r751（审查表 DownloadTask:215 ✅）：clone 补齐 isPaused/isCanceled
+    c.isPaused = this.isPaused;
+    c.isCanceled = this.isCanceled;
     c.createdAt = this.createdAt;
     c.errorMessage = this.errorMessage;
     c.transcodeError = this.transcodeError;
     c.transcodeProgress = this.transcodeProgress;
     c.isM3u8 = this.isM3u8;
+    // r751（审查表 DownloadTask:215 ✅）：clone 补齐 isMpd
+    c.isMpd = this.isMpd;
     c.isM3u8Encrypted = this.isM3u8Encrypted;
     c.m3u8KeyHex = this.m3u8KeyHex;
     c.m3u8IvHex = this.m3u8IvHex;
     c.audioUrl = this.audioUrl;
     c.referer = this.referer;
+    c.webPageSourceUrl = this.webPageSourceUrl;
     c.cookies = this.cookies;
     c.additionalHeaders = this.additionalHeaders;
     c.playlistText = this.playlistText;
@@ -244,10 +268,16 @@ export class DownloadTaskInfo {
     c.recoveryText = this.recoveryText;
     c.audioDoneSegments = this.audioDoneSegments;
     c.audioTotalSegments = this.audioTotalSegments;
+    c.isLiveRecording = this.isLiveRecording;
+    c.liveRecordedSec = this.liveRecordedSec;
     c.speedLimitKBps = this.speedLimitKBps;
     c.scheduledAt = this.scheduledAt;
     c.mirrorUrlsJson = this.mirrorUrlsJson;
     c.priority = this.priority;
+    c.artifactPathsJson = this.artifactPathsJson;
+    c.qualityKey = this.qualityKey;
+    c.qualityBandwidth = this.qualityBandwidth;
+    c.qualityHeight = this.qualityHeight;
     c.etag = this.etag;
     c.lastModified = this.lastModified;
     c.hlsDoneSegments = this.hlsDoneSegments;

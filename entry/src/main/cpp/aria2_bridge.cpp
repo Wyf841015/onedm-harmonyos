@@ -11,7 +11,11 @@
 #include <aria2/aria2.h>
 
 #include <atomic>
+#include <cerrno>
 #include <chrono>
+#include <fcntl.h>
+#include <sys/stat.h>
+#include <unistd.h>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -143,6 +147,8 @@ const char *Aria2ErrorText(int code) {
   case 6: return "网络问题";
   case 8: return "无法续传";
   case 9: return "磁盘空间不足";
+  case 13: return "文件已存在（无控制文件时续传被拒）";
+  case 14: return "文件重命名失败";
   case 15: return "文件打开失败";
   case 16: return "文件创建失败";
   case 17: return "文件读写失败";
@@ -181,13 +187,152 @@ bool LineHasFailureKeyword(const std::string &line) {
   return false;
 }
 
+// ---------------------------------------------------------------------------
+// 审查表 aria2:400/628：openssl.cnf 与诊断日志不得落下载目录（固定名 wb 打开会
+// 截断用户同名文件、无条件 remove 会删用户同名日志）。改落应用私有目录：
+// 复用已有私有路径机制——ffmpeg 追踪文件由 ArkTS 在 EntryAbility.onCreate 以
+// filesDir/ffmpeg-trace.txt 注入 native（setTracePath），其父目录即 filesDir。
+// 取不到私有目录时宁可不写配置/不记日志，也绝不回落下载目录。
+extern "C" const char *ffmpeg_trace_path(void);
+
+bool IsWritableDir(const std::string &path) {
+  struct stat st;
+  return !path.empty() && stat(path.c_str(), &st) == 0 && S_ISDIR(st.st_mode) &&
+         access(path.c_str(), W_OK) == 0;
+}
+
+// 解析应用私有目录（filesDir），结果缓存。候选按可信度排序，逐个验存在+可写：
+// ① ffmpeg 追踪文件父目录（ArkTS 注入的 filesDir；注意 MediaConverter 是懒加载，
+//    首次 aria2 下载时可能还没注入，故不能只靠它）；
+// ② 本轮落点在沙箱临时区 filesDir/download-temp/... 时，其前缀即 filesDir
+//    （TempDirs 的既有组织）；
+// ③ 落点含 /haps/entry/ 沙箱段时，取 .../haps/entry/files。
+// 都定不了返回空串。调用方均持 g_aria2Mutex，静态缓存无并发问题。
+// 注意：①的时序缺口靠 ②③ 兜底；若首次下载直落公共目录且追踪路径未注入，
+// TLS 整形本进程内无法补（libraryInit 后 OpenSSL 已初始化），须 ArkTS 侧在
+// 首次 aria2 调用前把 filesDir 注入 native 才能彻底闭环（见交付报告存疑）。
+std::string PrivateDir(const std::string &hintPath) {
+  static std::string cached;
+  if (!cached.empty()) {
+    return cached;
+  }
+  const char *tracePath = ffmpeg_trace_path();
+  if (tracePath && tracePath[0]) {
+    std::string path(tracePath);
+    size_t slash = path.find_last_of('/');
+    if (slash != std::string::npos && slash > 0) {
+      std::string dir = path.substr(0, slash);
+      if (IsWritableDir(dir)) {
+        cached = dir;
+        return cached;
+      }
+    }
+  }
+  const std::string kTempMark = "/download-temp/";
+  size_t mark = hintPath.find(kTempMark);
+  if (mark != std::string::npos && mark > 0) {
+    std::string dir = hintPath.substr(0, mark);
+    if (IsWritableDir(dir)) {
+      cached = dir;
+      return cached;
+    }
+  }
+  const std::string kSandboxMark = "/haps/entry/";
+  mark = hintPath.find(kSandboxMark);
+  if (mark != std::string::npos) {
+    std::string dir = hintPath.substr(0, mark + kSandboxMark.size()) + "files";
+    if (IsWritableDir(dir)) {
+      cached = dir;
+      return cached;
+    }
+  }
+  return "";
+}
+
+bool WriteAllFd(int fd, const char *data, size_t len) {
+  size_t done = 0;
+  while (done < len) {
+    ssize_t n = write(fd, data + done, len - done);
+    if (n < 0) {
+      if (errno == EINTR) {
+        continue;
+      }
+      return false;
+    }
+    if (n == 0) {
+      return false;
+    }
+    done += static_cast<size_t>(n);
+  }
+  return true;
+}
+
+// 排他创建私有目录下的唯一文件（O_CREAT|O_EXCL，绝不截断已有文件），
+// 成功返回完整路径（文件已关闭、内容为空），失败返回空串。
+std::string CreateUniquePrivateFile(const std::string &dir, const char *prefix,
+                                    const char *suffix) {
+  static std::atomic<unsigned long> counter(0);
+  for (int attempt = 0; attempt < 100; attempt++) {
+    unsigned long n = counter.fetch_add(1);
+    std::string path = dir + "/" + prefix + std::to_string(static_cast<long>(getpid())) +
+                       "-" + std::to_string(n) + suffix;
+    int fd = open(path.c_str(), O_WRONLY | O_CREAT | O_EXCL, 0600);
+    if (fd >= 0) {
+      close(fd);
+      return path;
+    }
+    if (errno != EEXIST) {
+      return "";
+    }
+  }
+  return "";
+}
+
+// 本次会话的诊断日志路径：私有目录唯一临时名，仅删除本次创建的这个文件。
+// 私有目录不可用返回空串（调用方不设 log 选项），不回落下载目录。
+std::string MakeAria2LogPath(const std::string &hintPath) {
+  std::string dir = PrivateDir(hintPath);
+  if (dir.empty()) {
+    return "";
+  }
+  return CreateUniquePrivateFile(dir, "aria2-", ".log");
+}
+
+bool ContainsCaseInsensitive(const std::string &haystack, const std::string &needle) {
+  if (needle.empty() || needle.size() > haystack.size()) {
+    return false;
+  }
+  for (size_t i = 0; i + needle.size() <= haystack.size(); i++) {
+    bool match = true;
+    for (size_t j = 0; j < needle.size(); j++) {
+      char a = haystack[i + j];
+      char b = needle[j];
+      if (a >= 'A' && a <= 'Z') a = static_cast<char>(a - 'A' + 'a');
+      if (b >= 'A' && b <= 'Z') b = static_cast<char>(b - 'A' + 'a');
+      if (a != b) {
+        match = false;
+        break;
+      }
+    }
+    if (match) {
+      return true;
+    }
+  }
+  return false;
+}
+
 // 从 aria2 自己的日志文件（log 选项指定）里找失败原因。r250 优先级：
 // ① 含 "status=" 的行（HTTP 状态，如 "The response status is not successful. status=403"）；
 // ② 含底层失败关键词的行（连接/DNS/TLS/超时类，取最后一条）；
 // ③ "Exception caught" 行；④ 最后一条 ERROR 行。
-// 只读文件尾部 8KB，失败原因一定在最后几行。
+// 只读文件尾部 256KB（批量会话日志较长，目标 gid 的行可能不在最后几行）。
+// 审查表 aria2:977：requireMatch=true（批量多项共用一个会话日志）时，只认
+// 带本项 gid（十六进制）或本项 URL 的行；无法可靠关联就不给原因，调用方
+// 只报当前句柄的错误码，不把别项的 HTTP 状态/原因安到本项头上。
 // 找到返回 true 并把原因（截断到 outSize-1）写进 out；找不到返回 false。
-bool ExtractAria2FailureReason(const std::string &logPath, char *out, size_t outSize) {
+bool ExtractAria2FailureReason(const std::string &logPath, char *out, size_t outSize,
+                               const std::string &gidHex, const char *itemUrl,
+                               bool requireMatch) {
   if (logPath.empty() || !out || outSize == 0) {
     return false;
   }
@@ -197,7 +342,7 @@ bool ExtractAria2FailureReason(const std::string &logPath, char *out, size_t out
   }
   fseek(f, 0, SEEK_END);
   long size = ftell(f);
-  long start = size > 8192 ? size - 8192 : 0;
+  long start = size > 262144 ? size - 262144 : 0;
   fseek(f, start, SEEK_SET);
   std::string tail;
   char chunk[4096];
@@ -219,6 +364,14 @@ bool ExtractAria2FailureReason(const std::string &logPath, char *out, size_t out
     std::string line = tail.substr(pos, eol == std::string::npos ? std::string::npos : eol - pos);
     if (!line.empty() && line[line.size() - 1] == '\r') {
       line.erase(line.size() - 1);
+    }
+    if (requireMatch && !ContainsCaseInsensitive(line, gidHex) &&
+        !(itemUrl && itemUrl[0] && line.find(itemUrl) != std::string::npos)) {
+      if (eol == std::string::npos) {
+        break;
+      }
+      pos = eol + 1;
+      continue;
     }
     if (line.find("status=") != std::string::npos) {
       bestStatus = line;
@@ -332,8 +485,9 @@ void ParseOptions(const std::string &options,
 // OpenSSL 自己的：OpenSSL 3.x 在初始化时自动加载 OPENSSL_CONF 指向的配置，
 // 其中 ssl_conf 的 system_default 段会在每次 SSL_CTX_new 时自动应用
 // （CipherString/Ciphersuites/Curves/SignatureAlgorithms/MinProtocol）。
-// 所以做法是：首次 libraryInit 之前，把下面这份 openssl.cnf 写进下载目录并
-// setenv OPENSSL_CONF 指过去。时序前提：进程内 OpenSSL 的首次初始化必须发生
+// 所以做法是：首次 libraryInit 之前，把下面这份 openssl.cnf 写进应用私有目录
+// （审查表 400：原先写下载目录固定名并以 wb 打开，会截断用户同名文件，且把
+// 下载目录文件当进程级 TLS 配置）并 setenv OPENSSL_CONF 指过去。时序前提：进程内 OpenSSL 的首次初始化必须发生
 // 在 env 已设好之后——本进程里 FFmpeg 的 OpenSSL 只在下载完成后的转封装才用，
 // 首次初始化实际总是 aria2 的 libraryInit，前提成立。
 //
@@ -376,12 +530,38 @@ const char kOpensslCnfBody[] =
   "SignatureAlgorithms = ECDSA+SHA256:RSA-PSS+SHA256:RSA+SHA256:"
   "ECDSA+SHA384:RSA-PSS+SHA384:RSA+SHA384:RSA-PSS+SHA512:RSA+SHA512\n";
 
+/** 已有文件内容是否与内嵌 openssl.cnf 正文逐字一致（一致才可复用，不改动它）。 */
+bool FileContentEquals(const std::string &path, const char *body, size_t len) {
+  int fd = open(path.c_str(), O_RDONLY);
+  if (fd < 0) {
+    return false;
+  }
+  struct stat st;
+  bool ok = fstat(fd, &st) == 0 && st.st_size == static_cast<off_t>(len);
+  size_t done = 0;
+  char buf[1024];
+  while (ok && done < len) {
+    size_t want = len - done < sizeof(buf) ? len - done : sizeof(buf);
+    ssize_t n = read(fd, buf, want);
+    if (n <= 0 || memcmp(buf, body + done, static_cast<size_t>(n)) != 0) {
+      ok = false;
+      break;
+    }
+    done += static_cast<size_t>(n);
+  }
+  close(fd);
+  return ok && done == len;
+}
+
 /**
- * libraryInit 之前把 openssl.cnf 落盘并 setenv OPENSSL_CONF。只做一次；
- * 任何一步失败都只记结论、照常初始化——整形是增益项，绝不能反过来把下载弄坏。
- * 调用方已持 g_aria2Mutex（与 EnsureAria2Init 同口径）。
+ * libraryInit 之前把 openssl.cnf 落盘到应用私有目录并 setenv OPENSSL_CONF。
+ * 只做一次；任何一步失败都只记结论、照常初始化——整形是增益项，绝不能反过来
+ * 把下载弄坏。审查表 400：排他创建（O_CREAT|O_EXCL）绝不截断已有文件——
+ * 私有目录已有同名文件时，内容与内嵌正文逐字一致才复用，不一致改用唯一名
+ * 新建；写入后 fsync + 核对文件大小，校验通过才 setenv。私有目录取不到
+ * 就不启用，绝不回落下载目录。调用方已持 g_aria2Mutex。
  */
-void ApplyTlsShapingBeforeInit(const std::string &dirHint) {
+void ApplyTlsShapingBeforeInit(const std::string &hintPath) {
   static bool done = false;
   if (done) {
     return;
@@ -392,24 +572,59 @@ void ApplyTlsShapingBeforeInit(const std::string &dirHint) {
     g_tlsShapingInfo = "TLS 指纹整形: 环境已有 OPENSSL_CONF，跳过整形";
     return;
   }
-  if (dirHint.empty()) {
-    g_tlsShapingInfo = "TLS 指纹整形: 无可用目录，未启用";
-    return;
-  }
-  const std::string cnfPath = dirHint + "/openssl.cnf";
-  FILE *f = fopen(cnfPath.c_str(), "wb");
-  if (!f) {
-    g_tlsShapingInfo = "TLS 指纹整形: openssl.cnf 写入失败，未启用";
+  const std::string dir = PrivateDir(hintPath);
+  if (dir.empty()) {
+    g_tlsShapingInfo = "TLS 指纹整形: 应用私有目录不可用，未启用";
     return;
   }
   const size_t len = strlen(kOpensslCnfBody);
-  const bool wrote = fwrite(kOpensslCnfBody, 1, len, f) == len;
-  fclose(f);
+  std::string cnfPath = dir + "/openssl.cnf";
+  bool created = false;
+  int fd = open(cnfPath.c_str(), O_WRONLY | O_CREAT | O_EXCL, 0600);
+  if (fd < 0 && errno == EEXIST) {
+    if (FileContentEquals(cnfPath, kOpensslCnfBody, len)) {
+      // 上次运行留下的同内容配置：直接复用，不改动
+      if (setenv("OPENSSL_CONF", cnfPath.c_str(), 1) != 0) {
+        g_tlsShapingInfo = "TLS 指纹整形: OPENSSL_CONF 设置失败，未启用";
+        return;
+      }
+      g_tlsShapingInfo = "TLS 指纹整形: 已在 Aria2 初始化前设置 OPENSSL_CONF=" + cnfPath +
+        "（复用私有目录已有同内容配置）";
+      return;
+    }
+    // 同名但内容不同：不截断它，改唯一名排他新建
+    cnfPath = CreateUniquePrivateFile(dir, "openssl-", ".cnf");
+    if (cnfPath.empty()) {
+      g_tlsShapingInfo = "TLS 指纹整形: openssl.cnf 排他创建失败，未启用";
+      return;
+    }
+    // CreateUniquePrivateFile 已排他建好空文件，这里打开写入（文件归我们独有）
+    fd = open(cnfPath.c_str(), O_WRONLY);
+    created = true;
+  } else if (fd >= 0) {
+    created = true;
+  }
+  if (fd < 0) {
+    g_tlsShapingInfo = "TLS 指纹整形: openssl.cnf 写入失败，未启用";
+    return;
+  }
+  bool wrote = WriteAllFd(fd, kOpensslCnfBody, len) && fsync(fd) == 0;
+  struct stat st;
+  wrote = wrote && fstat(fd, &st) == 0 && st.st_size == static_cast<off_t>(len);
+  if (close(fd) != 0) {
+    wrote = false;
+  }
   if (!wrote) {
+    if (created) {
+      std::remove(cnfPath.c_str()); // 只删本次排他创建的这个文件
+    }
     g_tlsShapingInfo = "TLS 指纹整形: openssl.cnf 写不完整，未启用";
     return;
   }
-  setenv("OPENSSL_CONF", cnfPath.c_str(), 1);
+  if (setenv("OPENSSL_CONF", cnfPath.c_str(), 1) != 0) {
+    g_tlsShapingInfo = "TLS 指纹整形: OPENSSL_CONF 设置失败，未启用";
+    return;
+  }
   g_tlsShapingInfo = "TLS 指纹整形: 已在 Aria2 初始化前设置 OPENSSL_CONF=" + cnfPath +
     "（目标 TLS1.3 套件 4865/4866/4867、群组 X25519/P-256/P-384、签名算法 Chrome 顺序、"
     "最低 TLS1.2；TLS1.2 套件顺序会被 aria2 内置列表覆盖、扩展集与 GREASE 等凑不出，详见 r515 报告）";
@@ -417,13 +632,13 @@ void ApplyTlsShapingBeforeInit(const std::string &dirHint) {
 
 // 进程内只初始化一次（r250 的规矩，见 aria2_download 里的说明）。
 // 成功（含已初始化过）返回 true；失败把原因写入 errbuf 并返回 false。
-// r515：dirHint 是本轮下载的落点目录，TLS 整形把 openssl.cnf 写在那里，
-// 必须赶在 libraryInit 之前（见 ApplyTlsShapingBeforeInit）。
-bool EnsureAria2Init(const std::string &dirHint, char *errbuf, size_t errbufSize) {
+// r515：TLS 整形把 openssl.cnf 写应用私有目录，必须赶在 libraryInit 之前
+// （见 ApplyTlsShapingBeforeInit；审查表 400 起不再用下载目录）。
+bool EnsureAria2Init(const std::string &hintPath, char *errbuf, size_t errbufSize) {
   if (g_aria2Initialized) {
     return true;
   }
-  ApplyTlsShapingBeforeInit(dirHint);
+  ApplyTlsShapingBeforeInit(hintPath);
   if (aria2::libraryInit() != 0) {
     if (errbuf && errbufSize > 0) {
       snprintf(errbuf, errbufSize, "Aria2 初始化失败");
@@ -502,8 +717,12 @@ aria2::KeyVals BuildSessionOptions(const char *options, const std::string &logPa
   sessionOptions.push_back(std::make_pair("check-certificate", "false"));
   // r249：让 aria2 把自己的日志写进沙箱（log-level info）：失败时桥接层从里面抠
   // 真实原因（HTTP 状态码等），否则 getErrorCode 只给通用错 1，看不出是 403 还是超时。
-  sessionOptions.push_back(std::make_pair("log", logPath));
-  sessionOptions.push_back(std::make_pair("log-level", "info"));
+  // 审查表 628：logPath 是私有目录唯一临时文件；为空（私有目录不可用）就不设
+  // log，绝不回落下载目录固定名。
+  if (!logPath.empty()) {
+    sessionOptions.push_back(std::make_pair("log", logPath));
+    sessionOptions.push_back(std::make_pair("log-level", "info"));
+  }
   return sessionOptions;
 }
 
@@ -530,9 +749,11 @@ aria2::KeyVals BuildUriOptions(const std::string &dir, const std::string &base,
 // 失败原因串（r249 的三档格式，单文件写进 errbuf、批量写进逐项结果，共用一份）：
 // 有 HTTP 状态码放最前面；其次是 aria2 日志里抠出的原因；都没有就如实写原因未知。
 std::string BuildFailureMessage(const std::string &logPath, const char *url,
-                                int status, int errCode) {
+                                int status, int errCode,
+                                const std::string &gidHex, bool requireMatch) {
   char reason[256] = {0};
-  bool haveReason = ExtractAria2FailureReason(logPath, reason, sizeof(reason));
+  bool haveReason = ExtractAria2FailureReason(logPath, reason, sizeof(reason),
+                                              gidHex, url, requireMatch);
   int httpStatus = haveReason ? ParseHttpStatus(reason) : 0;
   char buf[640];
   if (httpStatus > 0) {
@@ -588,8 +809,7 @@ int aria2_download(const char *url, const char *outPath, const char *headers,
   const std::shared_ptr<CancelSlot> &cancelSlot = cancelGuard.slot;
   std::lock_guard<std::mutex> lock(g_aria2Mutex);
 
-  // 落点先拆目录 + 文件名（纯字符串操作）：r515 的 TLS 整形要把 openssl.cnf
-  // 写进这个目录、赶在 libraryInit 之前，所以提前到初始化之前拆。
+  // 落点拆目录 + 文件名（aria2 的 dir/out 选项用）。
   std::string dir;
   std::string base;
   SplitPath(outPath, dir, base);
@@ -603,7 +823,7 @@ int aria2_download(const char *url, const char *outPath, const char *headers,
   // r463：初始化逻辑抽进 EnsureAria2Init 与批量入口共用。
   {
     char initErr[64] = {0};
-    if (!EnsureAria2Init(dir, initErr, sizeof(initErr))) {
+    if (!EnsureAria2Init(outPath, initErr, sizeof(initErr))) {
       if (errbuf && errbuf_size > 0) {
         snprintf(errbuf, errbuf_size, "%s", initErr);
       }
@@ -620,12 +840,10 @@ int aria2_download(const char *url, const char *outPath, const char *headers,
     return ARIA2_RC_CANCELLED;
   }
 
-  // 诊断日志放同一目录（dir/base 已在初始化之前拆好，见上）。
-  // r462：日志名随 r461 回滚恢复固定 aria2.log（串行下同目录同时只有一个下载，
-  // 共用一个日志文件无互串问题；r461 的 aria2-<base>.log 已撤销）。
-  const std::string logPath = dir + "/aria2.log";
-  // 每轮下载前清掉上次的 aria2 日志，保证失败原因只属于这一次。
-  std::remove(logPath.c_str());
+  // 审查表 628：诊断日志放应用私有目录唯一临时文件（MakeAria2LogPath 排他
+  // 创建），不再用下载目录固定名 aria2.log——旧口径每轮无条件 remove 会删
+  // 用户同名文件。私有目录不可用时 logPath 为空、本轮不记日志。
+  const std::string logPath = MakeAria2LogPath(outPath);
 
   int rc = -3;
   aria2::Session *session = nullptr;
@@ -731,8 +949,10 @@ int aria2_download(const char *url, const char *outPath, const char *headers,
       // r463：格式化抽进 BuildFailureMessage 与批量入口共用，文案逐字不变。
       int errCode = dh->getErrorCode();
       if (errbuf && errbuf_size > 0) {
-        const std::string msg = BuildFailureMessage(logPath, url,
-                                                    static_cast<int>(status), errCode);
+        // 单文件会话只有一个 gid，日志行都属于本项，不要求 gid 标记（审查表 977）
+        const std::string msg = BuildFailureMessage(
+            logPath, url, static_cast<int>(status), errCode,
+            aria2::gidToHex(gid), false);
         snprintf(errbuf, errbuf_size, "%s", msg.c_str());
       }
       rc = -8;
@@ -746,9 +966,10 @@ int aria2_download(const char *url, const char *outPath, const char *headers,
     aria2::sessionFinal(session);
   }
   // r250：不再每轮调 libraryDeinit（进程级只初始化一次，见上面）。
-  // 诊断日志：成功时删掉；失败时留着，ArkTS 侧读尾部记进运行日志后再删，
-  // 这样下次用户发来的日志里有 Aria2 底层的失败原文，不用再猜。
-  if (rc == 0) {
+  // 审查表 628：只删本次排他创建的唯一日志文件。失败原因已在上面抠进
+  // errbuf，不再留文件给 ArkTS 读尾部（ArkTS 侧 dumpAria2LogTail 拼下载
+  // 目录固定名的旧口径须同步去掉，否则仍会读/删用户同名 aria2.log）。
+  if (!logPath.empty()) {
     std::remove(logPath.c_str());
   }
   return rc;
@@ -779,15 +1000,10 @@ int aria2_download_batch(const Aria2BatchItem *items, int count, const char *opt
   const std::shared_ptr<CancelSlot> &cancelSlot = cancelGuard.slot;
   std::lock_guard<std::mutex> lock(g_aria2Mutex);
 
-  // r515：TLS 整形的 openssl.cnf 落点目录从第一项的 outPath 拆（纯字符串操作，
-  // 提前到初始化之前；下面的诊断日志路径复用同一份拆分结果）。
-  std::string firstDir;
-  std::string firstBase;
-  SplitPath(items[0].outPath ? items[0].outPath : "", firstDir, firstBase);
-
   {
     char initErr[64] = {0};
-    if (!EnsureAria2Init(firstDir, initErr, sizeof(initErr))) {
+    if (!EnsureAria2Init(items[0].outPath ? items[0].outPath : "", initErr,
+                         sizeof(initErr))) {
       for (int i = 0; i < count; i++) {
         results[i].rc = -2;
         snprintf(results[i].error, sizeof(results[i].error), "%s", initErr);
@@ -805,10 +1021,9 @@ int aria2_download_batch(const Aria2BatchItem *items, int count, const char *opt
     return 0;
   }
 
-  // 诊断日志与单文件同规矩：同目录固定名 aria2.log（本批各项的临时文件都在
-  // 同一任务目录里，取第一项的目录即可；firstDir 已在初始化之前拆好）；每批开始前清掉上批的。
-  const std::string logPath = firstDir + "/aria2.log";
-  std::remove(logPath.c_str());
+  // 审查表 628：诊断日志同单文件口径，私有目录唯一临时文件，不碰下载目录。
+  const std::string logPath =
+      MakeAria2LogPath(items[0].outPath ? items[0].outPath : "");
 
   aria2::KeyVals sessionOptions = BuildSessionOptions(options, logPath, count);
   aria2::SessionConfig config;
@@ -820,6 +1035,9 @@ int aria2_download_batch(const Aria2BatchItem *items, int count, const char *opt
     for (int i = 0; i < count; i++) {
       results[i].rc = -4;
       snprintf(results[i].error, sizeof(results[i].error), "Aria2 创建会话失败");
+    }
+    if (!logPath.empty()) {
+      std::remove(logPath.c_str()); // 只删本次创建的日志
     }
     return 0;
   }
@@ -925,9 +1143,8 @@ int aria2_download_batch(const Aria2BatchItem *items, int count, const char *opt
 
   // 收尾逐项定结果：此后不再调 run()，句柄有效。被取消摘除的项句柄已不存在，
   // 用摘除前记下的字节 + 取消码；其余按句柄终态：完成 = 成功，失败按单文件
-  // 同格式从会话日志抠原因（批量共用一个日志，原因行是会话级最近一条，
-  // HTTP 状态码仍准；逐项精确原因 aria2 本就不按 gid 分日志）。
-  bool allOk = true;
+  // 同格式从会话日志抠原因。审查表 977：批量共用一个日志，原因行须带本项
+  // gid 或本项 URL 才认，关联不上只报本项句柄错误码，不串别项原因。
   for (int i = 0; i < count; i++) {
     ItemState &st = states[static_cast<size_t>(i)];
     if (!st.added) {
@@ -938,7 +1155,6 @@ int aria2_download_batch(const Aria2BatchItem *items, int count, const char *opt
                  items[i].url ? items[i].url : "");
       }
       if (results[i].rc != 0) {
-        allOk = false;
       }
       continue;
     }
@@ -947,7 +1163,6 @@ int aria2_download_batch(const Aria2BatchItem *items, int count, const char *opt
       results[i].bytes = st.bytesAtCancel;
       snprintf(results[i].error, sizeof(results[i].error),
                "ARIA2_CANCELLED: 下载已被暂停取消");
-      allOk = false;
       continue;
     }
     aria2::DownloadHandle *dh = aria2::getDownloadHandle(session, st.gid);
@@ -955,7 +1170,6 @@ int aria2_download_batch(const Aria2BatchItem *items, int count, const char *opt
       results[i].rc = -7;
       snprintf(results[i].error, sizeof(results[i].error),
                "Aria2 取不到下载句柄: %s", items[i].url);
-      allOk = false;
       continue;
     }
     aria2::DownloadStatus status = dh->getStatus();
@@ -970,21 +1184,19 @@ int aria2_download_batch(const Aria2BatchItem *items, int count, const char *opt
       results[i].bytes = completed;
       snprintf(results[i].error, sizeof(results[i].error),
                "Aria2 运行失败(%d): %s", runFailRc, items[i].url);
-      allOk = false;
     } else {
       results[i].rc = -8;
       results[i].bytes = completed;
-      const std::string msg = BuildFailureMessage(logPath, items[i].url,
-                                                  static_cast<int>(status), errCode);
+      const std::string msg = BuildFailureMessage(
+          logPath, items[i].url, static_cast<int>(status), errCode,
+          aria2::gidToHex(st.gid), count > 1);
       snprintf(results[i].error, sizeof(results[i].error), "%s", msg.c_str());
-      allOk = false;
     }
   }
 
   aria2::sessionFinal(session);
-  // 诊断日志同单文件口径：全批成功删掉；有失败/取消留着，ArkTS 侧读尾部
-  // 记进运行日志后再删。
-  if (allOk) {
+  // 审查表 628：只删本次排他创建的唯一日志（逐项原因已抠进 results）。
+  if (!logPath.empty()) {
     std::remove(logPath.c_str());
   }
   return 0;

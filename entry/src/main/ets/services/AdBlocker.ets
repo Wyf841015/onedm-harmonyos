@@ -7,11 +7,16 @@
  * 用户可在设置里加自定义规则和白名单。
  */
 import preferences from '@ohos.data.preferences';
+import fs from '@ohos.file.fs';
+import util from '@ohos.util';
 import { SettingsStore } from './SettingsStore';
 import { FilterSourceStore } from './FilterSourceStore';
 import { SiteSettingsStore, SiteSettings } from './SiteSettingsStore';
-import { FilterEngine, RedirectResources, FilterMatch, ResourceType } from './FilterEngine';
-import { logInfo } from '../utils/Logger';
+import {
+  FilterEngine, FilterEngineSnapshot, NetworkFilter, RedirectResources,
+  FilterMatch, ResourceType
+} from './FilterEngine';
+import { logInfo, logWarn } from '../utils/Logger';
 
 /** 内置拦截域名（广告/追踪服务常见域名，子域名也命中） */
 const BUILTIN_BLOCKED_DOMAINS: string[] = [
@@ -52,13 +57,31 @@ const BUILTIN_ALLOW_DOMAINS: string[] = [
   'alicdn.com', 'aliyun.com', 'taobao.com', 'tmall.com',
   'byteimg.com', 'pstatp.com', 'bytednsdoc.com', 'bytecdn.cn',
   'sinaimg.cn', 'weibo.com', 'sina.com.cn', 'zhimg.com', 'hdslb.com',
-  'gstatic.com', 'googleusercontent.com', 'ggpht.com'
+  'gstatic.com', 'googleusercontent.com', 'ggpht.com',
+  'x.com', 'twitter.com', 'twimg.com',
+  '1drv.ms', 'onedrive.com', 'onedrive.live.com', '1drv.com',
+  'sharepoint.com', 'sharepointonline.com', 'onedriveusercontent.com',
+  'login.live.com', 'account.live.com', 'login.microsoftonline.com',
+  'login.microsoft.com', 'graph.microsoft.com', 'msauth.net', 'msftauth.net',
+  'msauthimages.net', 'msftauthimages.net', 'cdn.office.net',
+  'static.microsoft', 'substrate.office.com', 'ecs.office.com'
+];
+
+/** 微软家族域（OneDrive/SharePoint/登录）：弹窗跨域放行与拦截豁免的判定集 */
+const MICROSOFT_FAMILY_DOMAINS: string[] = [
+  '1drv.ms', 'onedrive.com', 'onedrive.live.com', '1drv.com',
+  'sharepoint.com', 'sharepointonline.com', 'login.live.com', 'account.live.com',
+  'login.microsoftonline.com', 'login.microsoft.com'
 ];
 
 /** 白名单 Set（与拦截表同样的“查 host 及各级父域”逻辑） */
 const ALLOW_SET: Set<string> = new Set<string>();
 for (const d of BUILTIN_ALLOW_DOMAINS) {
   ALLOW_SET.add(d);
+}
+const MICROSOFT_FAMILY_SET: Set<string> = new Set<string>();
+for (const d of MICROSOFT_FAMILY_DOMAINS) {
+  MICROSOFT_FAMILY_SET.add(d);
 }
 
 const PREFS_NAME = 'onedm_lite_adblock';
@@ -79,6 +102,18 @@ export class AdBlocker {
   /** r197：uBlock 风格过滤引擎（原版 AdBlock 三引擎的等价实现：订阅+手动+临时走同一个引擎查） */
   private engine: FilterEngine = new FilterEngine();
   private engineBuilt: boolean = false;
+  /** 引擎重建代次：分片构建/指纹/缓存加载的迟到结果按代次丢弃 */
+  private buildVersion: number = 0;
+  private filesDir: string = '';
+  /** 已加载/已落盘编译缓存对应的规则指纹 */
+  private cacheFingerprint: string = '';
+  private pendingFingerprint: string = '';
+  /** 编译缓存加载任务（只跑一次；大规则集重编前先等它，避免缓存未到先重编+落盘、缓存到了再解析一遍的双份重活） */
+  private cacheLoadPromise: Promise<void> | null = null;
+  /** save 串行尾：并发 save 依次落盘，不互相覆盖 */
+  private saveTail: Promise<void> = Promise.resolve();
+  /** 编译缓存格式版本（FilterEngineSnapshot 行格式变更时递增） */
+  private static readonly CACHE_VERSION: number = 2;
 
   static getInstance(): AdBlocker {
     if (!AdBlocker.instance) {
@@ -91,6 +126,7 @@ export class AdBlocker {
     if (this.prefs) {
       return;
     }
+    this.filesDir = context.filesDir;
     this.prefs = await preferences.getPreferences(context, PREFS_NAME);
     try {
       const text: string = (await this.prefs.get('custom_blocked', '[]')) as string;
@@ -100,6 +136,13 @@ export class AdBlocker {
       this.customBlockedDomains = [];
     }
     this.rebuildEngine();
+    // 编译缓存空闲加载：启动期不解析 24MB 缓存；大规则集 rebuild
+    // 提前发生时由 ensureCacheLoad 立即启动并等待（见 rebuildEngine）。
+    setTimeout(() => {
+      this.ensureCacheLoad().catch((e: Error) => {
+        logWarn(`AdBlocker 编译缓存加载异常，走正常编译: ${e.message}`);
+      });
+    }, 30000);
     logInfo(`AdBlocker 初始化完成，内置规则 ${BUILTIN_BLOCKED_DOMAINS.length} 条，自定义 ${this.customBlockedDomains.length} 条`);
   }
 
@@ -110,7 +153,6 @@ export class AdBlocker {
    * hosts 拦截不进引擎（它是单独的域名集，由 checkRequest 另行查）。
    */
   rebuildEngine(): void {
-    const next: FilterEngine = new FilterEngine();
     const lines: string[] = [];
     for (const d of BUILTIN_BLOCKED_DOMAINS) {
       lines.push(`||${d}^`);
@@ -124,12 +166,302 @@ export class AdBlocker {
     for (const r of FilterSourceStore.getInstance().getManualRules()) {
       lines.push(r);
     }
-    for (const r of FilterSourceStore.getInstance().getEnabledRules()) {
-      lines.push(r);
+    const segments: string[][] = [lines]
+      .concat(FilterSourceStore.getInstance().getEnabledRuleArrays());
+    let total: number = 0;
+    for (const segment of segments) {
+      total += segment.length;
     }
-    next.addText(lines.join('\n'));
-    this.engine = next;
+    const version: number = ++this.buildVersion;
+    const startedAt: number = Date.now();
+    const startBuild = (): void => {
+      if (version !== this.buildVersion) {
+        return;
+      }
+      this.buildEngineChunked(segments, version).then((engine: FilterEngine) => {
+        if (version !== this.buildVersion) {
+          return;
+        }
+        this.engine = engine;
+        this.engineBuilt = true;
+        if (total > 10000 && this.pendingFingerprint.length > 0) {
+          this.cacheFingerprint = this.pendingFingerprint;
+          this.writeEngineCache(engine, this.pendingFingerprint).catch((e: Error) => {
+            logWarn(`AdBlocker 编译缓存落盘失败，下次启动重编: ${e.message}`);
+          });
+        }
+        logInfo(`[启动耗时] AdBlocker 引擎分片重建完成 rules=${engine.ruleCount}` +
+          ` elapsedMs=${Date.now() - startedAt}`);
+      }).catch((): void => {
+        // 分片构建异常保留旧引擎，下次 rebuild 再试
+      });
+    };
+    if (total > 10000) {
+      // 大规则集先等编译缓存加载完、再算指纹比对：缓存未到就判未命中
+      // 会整表重编+落盘，缓存随后又解析一遍（启动日志双份 3-4 秒重活）。
+      this.ensureCacheLoad().then((): Promise<string> => {
+        return this.fingerprintOf(segments, version);
+      }).then((fp: string) => {
+        if (version !== this.buildVersion || fp.length === 0) {
+          return;
+        }
+        if (fp === this.cacheFingerprint && this.engineBuilt &&
+          this.engine.ruleCount > 10000) {
+          logInfo(`[启动耗时] AdBlocker 编译缓存命中，指纹吻合跳过重编 ` +
+            `rules=${total} fp=${fp}`);
+          return;
+        }
+        logInfo(`[启动耗时] AdBlocker 编译缓存未命中 cacheFp=${this.cacheFingerprint} ` +
+          `srcFp=${fp} engineRules=${this.engine.ruleCount}，重编并刷新缓存`);
+        this.pendingFingerprint = fp;
+        startBuild();
+      }).catch((): void => {
+        startBuild();
+      });
+    } else {
+      startBuild();
+    }
+  }
+
+  /** 分片构建引擎：每片最多约 2ms 让出主线程，规则去重，代次过期即弃 */
+  private async buildEngineChunked(segments: string[][],
+    version: number): Promise<FilterEngine> {
+    const engine: FilterEngine = new FilterEngine();
+    const seen: Set<string> = new Set<string>();
+    for (const segment of segments) {
+      let i: number = 0;
+      while (i < segment.length) {
+        if (version !== this.buildVersion) {
+          return engine;
+        }
+        const sliceStart: number = Date.now();
+        const batch: string[] = [];
+        while (i < segment.length && Date.now() - sliceStart < 2) {
+          const line: string = segment[i];
+          i++;
+          if (!seen.has(line)) {
+            seen.add(line);
+            batch.push(line);
+          }
+        }
+        if (batch.length > 0) {
+          engine.addText(batch.join('\n'));
+        }
+        if (i < segment.length) {
+          await new Promise<void>((resolve: () => void) => {
+            setTimeout(resolve, 0);
+          });
+        }
+      }
+    }
+    return engine;
+  }
+
+  private cachePath(): string {
+    return this.filesDir.length > 0 ? `${this.filesDir}/filter-engine-cache.txt` : '';
+  }
+
+  /** 规则集指纹（FNV-1a + 总行数），分片计算；代次过期返回 '' */
+  private async fingerprintOf(segments: string[][], version: number): Promise<string> {
+    let hash: number = 2166136261;
+    let total: number = 0;
+    for (const segment of segments) {
+      let i: number = 0;
+      while (i < segment.length) {
+        if (version !== this.buildVersion) {
+          return '';
+        }
+        const sliceStart: number = Date.now();
+        while (i < segment.length && Date.now() - sliceStart < 2) {
+          const line: string = segment[i];
+          i++;
+          total++;
+          for (let k: number = 0; k < line.length; k++) {
+            hash = Math.imul(hash ^ line.charCodeAt(k), 0x01000193);
+          }
+          hash = Math.imul(hash ^ 10, 0x01000193);
+        }
+        if (i < segment.length) {
+          await new Promise<void>((resolve: () => void) => {
+            setTimeout(resolve, 0);
+          });
+        }
+      }
+    }
+    return `${total}:${(hash >>> 0).toString(16)}`;
+  }
+
+  /** 编译缓存落盘：头行 JSON + 快照行，分批写 tmp 后校验大小再 rename */
+  private async writeEngineCache(engine: FilterEngine, fp: string): Promise<void> {
+    const path: string = this.cachePath();
+    if (path.length === 0) {
+      logWarn('AdBlocker 编译缓存落盘跳过：filesDir 未就绪');
+      return;
+    }
+    const startedAt: number = Date.now();
+    const rules: NetworkFilter[] = engine.allRules();
+    logInfo(`[启动耗时] AdBlocker 编译缓存落盘开始 rules=${rules.length} fp=${fp}`);
+    const tmpPath: string = `${path}.tmp`;
+    const file: fs.File = await fs.open(tmpPath,
+      fs.OpenMode.CREATE | fs.OpenMode.TRUNC | fs.OpenMode.WRITE_ONLY);
+    let writtenBytes: number = 0;
+    const writeBatch = async (text: string): Promise<void> => {
+      const encoded: Uint8Array = new util.TextEncoder().encodeInto(text);
+      let offset: number = 0;
+      while (offset < encoded.length) {
+        const buf: ArrayBuffer = encoded.buffer.slice(
+          encoded.byteOffset + offset, encoded.byteOffset + encoded.length);
+        const n: number = await fs.write(file.fd, buf);
+        if (n <= 0) {
+          throw new Error(`缓存短写 已写 ${writtenBytes} 字节`);
+        }
+        offset += n;
+        writtenBytes += n;
+      }
+    };
+    try {
+      await writeBatch(`{"v":${AdBlocker.CACHE_VERSION},"fp":"${fp}",` +
+        `"ruleCount":${rules.length}}\n`);
+      let i: number = 0;
+      while (i < rules.length) {
+        const sliceStart: number = Date.now();
+        const batch: string[] = [];
+        while (i < rules.length && Date.now() - sliceStart < 4) {
+          batch.push(FilterEngineSnapshot.lineOf(rules[i]));
+          i++;
+        }
+        await writeBatch(batch.join('\n') + (i < rules.length ? '\n' : ''));
+        if (i < rules.length) {
+          await new Promise<void>((resolve: () => void) => {
+            setTimeout(resolve, 0);
+          });
+        }
+      }
+    } finally {
+      await fs.close(file);
+    }
+    const st: fs.Stat = await fs.stat(tmpPath);
+    if (st.size !== writtenBytes) {
+      await fs.unlink(tmpPath);
+      throw new Error(`缓存落盘大小不符 stat=${st.size} written=${writtenBytes}`);
+    }
+    await fs.rename(tmpPath, path);
+    logInfo(`[启动耗时] AdBlocker 编译缓存已落盘 rules=${rules.length} ` +
+      `bytes=${writtenBytes} fp=${fp} elapsedMs=${Date.now() - startedAt}`);
+  }
+
+  /** 启动（或复用）编译缓存加载；filesDir 未就绪时不缓存任务、直接返回。 */
+  private ensureCacheLoad(): Promise<void> {
+    if (this.cacheLoadPromise) {
+      return this.cacheLoadPromise;
+    }
+    if (this.filesDir.length === 0) {
+      return Promise.resolve();
+    }
+    this.cacheLoadPromise = this.loadEngineCache();
+    return this.cacheLoadPromise;
+  }
+
+  /** 加载编译缓存：校验头/指纹/完整性，分片解析，引擎已重编则不覆盖 */
+  private async loadEngineCache(): Promise<void> {
+    const path: string = this.cachePath();
+    if (path.length === 0) {
+      logWarn('AdBlocker 编译缓存未加载：filesDir 未就绪');
+      return;
+    }
+    const startedAt: number = Date.now();
+    let text: string = '';
+    try {
+      const st: fs.Stat = await fs.stat(path);
+      if (!st.isFile() || st.size <= 0 || st.size > 64 * 1024 * 1024) {
+        logWarn(`AdBlocker 编译缓存未命中：文件尺寸异常 size=${st.size}`);
+        return;
+      }
+      const file: fs.File = await fs.open(path, fs.OpenMode.READ_ONLY);
+      try {
+        const buffer: ArrayBuffer = new ArrayBuffer(st.size);
+        const view: Uint8Array = new Uint8Array(buffer);
+        let read: number = 0;
+        while (read < st.size) {
+          const chunkSize: number = Math.min(1024 * 1024, st.size - read);
+          const chunk: ArrayBuffer = new ArrayBuffer(chunkSize);
+          const n: number = await fs.read(file.fd, chunk, { offset: read });
+          if (n <= 0) {
+            throw new Error(`缓存短读 已读 ${read}/${st.size}`);
+          }
+          view.set(new Uint8Array(chunk, 0, n), read);
+          read += n;
+        }
+        text = new util.TextDecoder().decodeToString(view);
+      } finally {
+        await fs.close(file);
+      }
+      logInfo(`[启动耗时] AdBlocker 编译缓存文件已读 bytes=${st.size}`);
+    } catch (e) {
+      logInfo(`[启动耗时] AdBlocker 编译缓存未命中：无缓存文件或读失败 ` +
+        `(${(e as Error).message})，走正常编译后落盘`);
+      return;
+    }
+    const headerEnd: number = text.indexOf('\n');
+    if (headerEnd <= 0) {
+      logWarn('AdBlocker 编译缓存未命中：文件头缺失，弃用重编');
+      return;
+    }
+    let header: Record<string, Object>;
+    try {
+      header = JSON.parse(text.substring(0, headerEnd)) as Record<string, Object>;
+    } catch (e) {
+      logWarn('AdBlocker 编译缓存未命中：文件头缺失，弃用重编');
+      return;
+    }
+    const fp: Object = header['fp'];
+    if (header['v'] !== AdBlocker.CACHE_VERSION || typeof fp !== 'string') {
+      logWarn('AdBlocker 编译缓存版本不符，弃用重编');
+      return;
+    }
+    const expectCount: Object = header['ruleCount'];
+    if (typeof expectCount !== 'number' || (expectCount as number) < 1) {
+      logWarn('AdBlocker 编译缓存头损坏，弃用重编');
+      return;
+    }
+    const versionAtStart: number = this.buildVersion;
+    const engine: FilterEngine = new FilterEngine();
+    const lines: string[] = text.substring(headerEnd + 1).split('\n');
+    let i: number = 0;
+    while (i < lines.length) {
+      const sliceStart: number = Date.now();
+      const batch: NetworkFilter[] = [];
+      while (i < lines.length && Date.now() - sliceStart < 2) {
+        const f: NetworkFilter | null = FilterEngineSnapshot.parseLine(lines[i]);
+        i++;
+        if (f) {
+          batch.push(f);
+        }
+      }
+      if (batch.length > 0) {
+        engine.addRules(batch);
+      }
+      if (i < lines.length) {
+        await new Promise<void>((resolve: () => void) => {
+          setTimeout(resolve, 0);
+        });
+      }
+    }
+    if (engine.ruleCount <= 10000 ||
+      ((expectCount as number) > 0 && engine.ruleCount !== (expectCount as number))) {
+      logWarn(`AdBlocker 编译缓存不完整 expect=${expectCount as number} ` +
+        `got=${engine.ruleCount}，弃用重编`);
+      return;
+    }
+    if (this.buildVersion !== versionAtStart && this.engine.ruleCount > 10000) {
+      logInfo('[启动耗时] AdBlocker 编译缓存已加载但引擎已重编，不覆盖');
+      return;
+    }
+    this.engine = engine;
     this.engineBuilt = true;
+    this.cacheFingerprint = fp as string;
+    logInfo(`[启动耗时] AdBlocker 编译缓存加载完成 rules=${engine.ruleCount} ` +
+      `elapsedMs=${Date.now() - startedAt} fp=${fp as string}`);
   }
 
   private ensureEngine(): void {
@@ -140,11 +472,15 @@ export class AdBlocker {
 
   async save(): Promise<void> {
     this.rebuildEngine();
-    if (!this.prefs) {
-      return;
-    }
-    await this.prefs.put('custom_blocked', JSON.stringify(this.customBlockedDomains));
-    await this.prefs.flush();
+    this.saveTail = this.saveTail.then(async (): Promise<void> => {
+      if (!this.prefs) {
+        return;
+      }
+      await this.prefs.put('custom_blocked', JSON.stringify(this.customBlockedDomains));
+      await this.prefs.flush();
+    }).catch((): void => {
+    });
+    await this.saveTail;
   }
 
   /**
@@ -164,6 +500,12 @@ export class AdBlocker {
       rest = rest.substring(dot + 1);
     }
     return false;
+  }
+
+  /** host 是否属微软家族（OneDrive/SharePoint/登录域，含子域） */
+  static isMicrosoftFamilyHost(host: string): boolean {
+    const h: string = (host ?? '').toLowerCase();
+    return h.length > 0 && AdBlocker.matchesSet(h, MICROSOFT_FAMILY_SET);
   }
 
   /**
@@ -217,7 +559,9 @@ export class AdBlocker {
     if (AdBlocker.matchesSet(host, ALLOW_SET)) {
       return null;
     }
-    // hosts 拦截（单独的域名集，不进引擎）
+    // hosts 拦截（单独的域名集，不进引擎）；订阅源未载入时顺手触发加载
+    FilterSourceStore.getInstance().ensureLoaded('intercept').catch((): void => {
+    });
     if (FilterSourceStore.getInstance().isHostBlocked(host)) {
       this.recordBlocked(host);
       return { action: 'block', redirect: '' };
@@ -275,6 +619,18 @@ export class AdBlocker {
     if (parts.length <= 2) return h.toLowerCase();
     return parts.slice(-2).join('.');
   }
+  // r743：微软家族（OneDrive/SharePoint/登录域）跨域 window.open 放行，
+  // 否则登录/播放弹窗被封死；来源与目标都必须在家族内，防借道跳广告站。
+  var MS_FAMILY = ['1drv.ms', 'onedrive.com', 'onedrive.live.com', '1drv.com',
+    'sharepoint.com', 'sharepointonline.com', 'login.live.com', 'account.live.com',
+    'login.microsoftonline.com', 'login.microsoft.com'];
+  function msFamily(h) {
+    h = (h || '').toLowerCase();
+    for (var i = 0; i < MS_FAMILY.length; i++) {
+      if (h === MS_FAMILY[i] || h.endsWith('.' + MS_FAMILY[i])) return true;
+    }
+    return false;
+  }
   window.open = function (url) {
     try {
       // 只放行明确由用户点击触发、且同站的打开；跨站弹窗（点播放跳广告站）一律拦掉。
@@ -283,7 +639,8 @@ export class AdBlocker {
       if (e && (e.type === 'click' || e.type === 'touchend') && url) {
         var a = document.createElement('a');
         a.href = String(url);
-        if (regDomain(a.hostname) === regDomain(location.hostname)) {
+        if (regDomain(a.hostname) === regDomain(location.hostname) ||
+          (msFamily(location.hostname) && msFamily(a.hostname))) {
           return origOpen.apply(this, arguments);
         }
       }

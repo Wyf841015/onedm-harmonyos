@@ -10,6 +10,7 @@ import { Scheduler, ScheduledTask } from '../services/Scheduler';
 import { Theme } from '../services/Theme';
 import { Immersive } from '../services/Immersive';
 import { PageScrollers } from '../services/PageScrollers';
+import { hostnameOf } from '../utils/UrlUtils';
 
 @Component
 export struct SchedulerPage {
@@ -17,6 +18,8 @@ export struct SchedulerPage {
   @State fileName: string = '';
   @State timeText: string = '';
   @State repeatDaily: boolean = false;
+  /** r751：提交中标记，防连点并发添加同一任务 */
+  @State submitting: boolean = false;
   @State tasks: ScheduledTask[] = [];
   @StorageProp('topInsetVp') topInsetVp: number = 48;
 
@@ -36,30 +39,34 @@ export struct SchedulerPage {
    * 承担），余逐项不变 */
   @Builder
   private schedulerFormCard(inList: boolean) {
-    Column() {
-      TextInput({ placeholder: '下载链接（http/https 开头）', text: this.url })
+    Column({ space: 12 }) {
+      TextInput({ placeholder: '下载链接（http/https 开头）', text: this.url }).width('100%').enabled(!this.submitting)
         .onChange((value: string) => {
           this.url = value;
         })
-      TextInput({ placeholder: '文件名（空 = 自动）', text: this.fileName })
+      TextInput({ placeholder: '文件名（空 = 自动）', text: this.fileName }).width('100%').enabled(!this.submitting)
         .onChange((value: string) => {
           this.fileName = value;
         })
-      Row({ space: 8 }) {
+      // 原三件挤一行：两个按钮各占约 110vp，时间框只剩约 90vp，
+      // 占位文字被截成「时…」。改为时间+重复一行、添加按钮独占一行
+      Row({ space: 12 }) {
         TextInput({ placeholder: '时间，如 22:30', text: this.timeText })
+          .enabled(!this.submitting)
           .layoutWeight(1)
           .height(40)
           .onChange((value: string) => {
             this.timeText = value;
           })
-        Button(this.repeatDaily ? '每天重复' : '仅一次').border({ width: 1, color: Theme.controlBorder() }).padding({ left: 18, right: 18 }).height(40).onClick(() => {
+        Button(this.repeatDaily ? '每天重复' : '仅一次').enabled(!this.submitting).border({ width: 1, color: Theme.controlBorder() }).padding({ left: 18, right: 18 }).height(40).flexShrink(0).onClick(() => {
           this.repeatDaily = !this.repeatDaily;
         }).systemMaterial(Theme.material()).backgroundColor(Theme.glass()).fontColor(Theme.text()).backgroundBlurStyle(BlurStyle.Thin)
-    Button('添加定时任务').border({ width: 1, color: Theme.controlBorder() }).padding({ left: 18, right: 18 }).height(40).onClick(() => {
-          this.addTask();
-        }).systemMaterial(Theme.material())
-      }
+      }.width('100%')
+      Button('添加定时任务').enabled(!this.submitting).border({ width: 1, color: Theme.controlBorder() }).padding({ left: 18, right: 18 }).width('100%').height(40).onClick(() => {
+        this.addTask();
+      }).systemMaterial(Theme.material())
       Text('到点自动开始下载。应用在前台时每分钟检查一次；被杀掉后不会自动执行，打开应用后补执行。')
+        .width('100%')
         .fontSize(12)
         .fontColor(Theme.muted())
     }.padding(12).backgroundColor(Theme.surface()).borderRadius(8)
@@ -100,6 +107,7 @@ export struct SchedulerPage {
                     .fontWeight(FontWeight.Bold)
                     .fontColor(Theme.text())
                   Text(task.url)
+                    .width('100%')
                     .fontSize(12)
                     .fontColor(Theme.muted())
                     .maxLines(1)
@@ -119,7 +127,7 @@ export struct SchedulerPage {
                       this.refresh();
                     }).systemMaterial(Theme.material())
                   }
-                }.padding(12).backgroundColor(Theme.surface()).borderRadius(8)
+                }.width('100%').padding(12).backgroundColor(Theme.surface()).borderRadius(8)
                 .alignItems(HorizontalAlign.Start)
               }
             })
@@ -129,14 +137,24 @@ export struct SchedulerPage {
     }.padding({ bottom: Immersive.navBarHeightVp }).backgroundColor(Theme.background())
   }
 
-  /** 新建定时任务：今天指定时间（已过就明天），到点自动开始下载 */
+  /** 新建定时任务：今天指定时间（已过就明天），到点自动开始下载。
+   * r751：submitting 防重 + 输入快照（成功只清未被改动的输入框）；
+   * 链接除协议前缀外还要 hostnameOf 解析出有效主机；
+   * Scheduler.addTask 未加载会抛错，这里 catch 提示（第 3 批顺延项） */
   private async addTask(): Promise<void> {
-    const url: string = this.url.trim();
-    if (url.length === 0 || (!url.startsWith('http://') && !url.startsWith('https://'))) {
-      promptAction.showToast({ message: '请输入 http(s) 开头的下载链接' });
+    if (this.submitting) {
       return;
     }
-    const m: RegExpExecArray | null = /^(\d{1,2}):(\d{2})$/.exec(this.timeText.trim());
+    const urlInput: string = this.url;
+    const fileNameInput: string = this.fileName;
+    const timeInput: string = this.timeText;
+    const url: string = urlInput.trim();
+    if ((!url.startsWith('http://') && !url.startsWith('https://')) ||
+      hostnameOf(url).length === 0) {
+      promptAction.showToast({ message: '请输入有效的 http(s) 下载链接' });
+      return;
+    }
+    const m: RegExpExecArray | null = /^(\d{1,2}):(\d{2})$/.exec(timeInput.trim());
     if (!m) {
       promptAction.showToast({ message: '时间格式不对，如 22:30' });
       return;
@@ -152,16 +170,25 @@ export struct SchedulerPage {
     if (target.getTime() <= now.getTime()) {
       target.setDate(target.getDate() + 1);
     }
+    this.submitting = true;
     try {
-      await Scheduler.getInstance().addTask(url, this.fileName.trim(), target.getTime(),
+      await Scheduler.getInstance().addTask(url, fileNameInput.trim(), target.getTime(),
         this.repeatDaily ? 'daily' : 'once');
       promptAction.showToast({ message: `已安排 ${target.toLocaleString()} 开始下载` });
-      this.url = '';
-      this.fileName = '';
-      this.timeText = '';
+      if (this.url === urlInput) {
+        this.url = '';
+      }
+      if (this.fileName === fileNameInput) {
+        this.fileName = '';
+      }
+      if (this.timeText === timeInput) {
+        this.timeText = '';
+      }
       this.refresh();
     } catch (e) {
-      promptAction.showToast({ message: `定时失败: ${(e as Error).message}` });
+      promptAction.showToast({ message: `定时失败: ${(e as Error).message || ''}` });
+    } finally {
+      this.submitting = false;
     }
   }
 }

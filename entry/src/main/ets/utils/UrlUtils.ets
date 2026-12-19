@@ -23,7 +23,8 @@ export function sanitizeFileName(name: string): string {
     const ext: string = (dot > 0 && n.length - dot <= 8) ? n.substring(dot) : '';
     n = n.substring(0, MAX_LEN - ext.length) + ext;
   }
-  if (n.length === 0) {
+  // 只剩点/空白（如“. ..”去前导点后又暴露出“..”）一律回退，守住保留路径名
+  if (/^[.\s]*$/.test(n)) {
     return 'download';
   }
   return n;
@@ -178,8 +179,14 @@ export function resolveUrl(base: string, relative: string): string {
 
 /** 取 URL 的 origin（scheme://host[:port]） */
 export function originOf(url: string): string {
-  const m: RegExpExecArray | null = /^([a-zA-Z][a-zA-Z0-9+.\-]*:\/\/[^\/?#]+)/.exec((url ?? '').trim());
-  return m ? m[1] : '';
+  const m: RegExpExecArray | null =
+    /^([a-zA-Z][a-zA-Z0-9+.\-]*:\/\/)([^\/?#]+)/.exec((url ?? '').trim());
+  if (!m) {
+    return '';
+  }
+  // authority 里的 userinfo（账号密码）不进 origin，避免 Origin 头泄露凭据
+  const authority: string = m[2].substring(m[2].lastIndexOf('@') + 1);
+  return authority.length > 0 ? m[1] + authority : '';
 }
 
 /** 取域名（小写，不含端口），解析失败返回空串 */
@@ -188,8 +195,16 @@ export function hostOf(url: string): string {
   if (!m) {
     return '';
   }
-  const hostPort: string = m[1].split('@').pop() ?? '';
-  return hostPort.split(':')[0].toLowerCase();
+  const hostPort: string = m[1].substring(m[1].lastIndexOf('@') + 1);
+  if (hostPort.startsWith('[')) {
+    const close: number = hostPort.indexOf(']');
+    if (close < 0) {
+      return '';
+    }
+    return hostPort.substring(1, close).toLowerCase();
+  }
+  const colon: number = hostPort.indexOf(':');
+  return (colon >= 0 ? hostPort.substring(0, colon) : hostPort).toLowerCase();
 }
 
 /**
@@ -233,6 +248,10 @@ export function isHashLikeName(name: string): boolean {
   }
   // 只有一个短前缀 + 其余全哈希（ol_xxxx、v_xxxx）
   if (hashSegs > 0 && hashSegs >= segs.length - 1) {
+    return true;
+  }
+  // 无分隔符的字母数字混合长串（随机 id 形）
+  if (/^[A-Za-z0-9]{10,}$/.test(base) && /[A-Za-z]/.test(base) && /[0-9]/.test(base)) {
     return true;
   }
   // 整串没有分隔符但很长、十六进制字符占比高
@@ -528,12 +547,76 @@ export function redirectorTarget(url: string): string {
   return '';
 }
 
+/** 常见二级公共后缀（co.uk/com.cn 等）与托管平台后缀：可注册域名要多取一段 */
+const TWO_LEVEL_PUBLIC_SUFFIXES: string[] = [
+  'co.uk', 'org.uk', 'ac.uk', 'gov.uk', 'net.uk', 'me.uk',
+  'sch.uk', 'com.cn', 'net.cn', 'org.cn', 'gov.cn', 'edu.cn',
+  'ac.cn', 'com.au', 'net.au', 'org.au', 'edu.au', 'gov.au',
+  'id.au', 'co.jp', 'ne.jp', 'or.jp', 'ac.jp', 'go.jp',
+  'co.kr', 'ne.kr', 'or.kr', 'ac.kr', 'go.kr', 'com.tw',
+  'net.tw', 'org.tw', 'edu.tw', 'gov.tw', 'com.hk', 'net.hk',
+  'org.hk', 'edu.hk', 'gov.hk', 'com.br', 'net.br', 'org.br',
+  'gov.br', 'com.sg', 'net.sg', 'org.sg', 'edu.sg', 'gov.sg',
+  'co.in', 'net.in', 'org.in', 'ac.in', 'gov.in', 'com.mx',
+  'net.mx', 'org.mx', 'edu.mx', 'gob.mx', 'co.nz', 'net.nz',
+  'org.nz', 'ac.nz', 'govt.nz', 'co.za', 'net.za', 'org.za',
+  'ac.za', 'gov.za', 'com.my', 'net.my', 'org.my', 'edu.my',
+  'gov.my', 'com.tr', 'net.tr', 'org.tr', 'edu.tr', 'gov.tr',
+  'github.io', 'gitlab.io', 'blogspot.com', 'wordpress.com', 'herokuapp.com', 'netlify.app',
+  'vercel.app', 'pages.dev', 'workers.dev', 'firebaseapp.com'
+];
+
+/**
+ * host 的可注册域名（站点）：二级公共后缀（a.co.uk → a.co.uk）多取一段，
+ * IPv4 按完整地址、IPv6（含冒号）原样返回，避免不同站点被判同站。
+ */
 export function registrableDomain(host: string): string {
-  const parts: string[] = (host ?? '').toLowerCase().split('.').filter((p: string) => p.length > 0);
+  const h: string = (host ?? '').trim().toLowerCase();
+  if (h.includes(':')) {
+    return h;
+  }
+  const parts: string[] = h.split('.').filter((p: string) => p.length > 0);
+  if (parts.length === 4 && parts.every((p: string) => /^\d+$/.test(p) && Number(p) <= 255)) {
+    return h;
+  }
   if (parts.length <= 2) {
     return parts.join('.');
   }
-  return parts.slice(-2).join('.');
+  const lastTwo: string = parts.slice(-2).join('.');
+  if (TWO_LEVEL_PUBLIC_SUFFIXES.includes(lastTwo)) {
+    return parts.slice(-3).join('.');
+  }
+  return lastTwo;
+}
+
+/** host 是否等于 suffix 或是其子域（两者均须非空；调用方负责小写化） */
+export function hostMatchesSuffix(host: string, suffix: string): boolean {
+  return host.length > 0 && suffix.length > 0 &&
+    (host === suffix || host.endsWith('.' + suffix));
+}
+
+/** host 是否命中任一后缀（见 hostMatchesSuffix） */
+export function hostMatchesAny(host: string, suffixes: string[]): boolean {
+  for (const suffix of suffixes) {
+    if (hostMatchesSuffix(host, suffix)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+/** 请求头名是否敏感（凭据类）：跨站转发/日志/规则 extraHeaders 都要剥掉 */
+export function isSensitiveHeaderName(name: string): boolean {
+  const n: string = (name ?? '').trim().toLowerCase();
+  if (n === 'cookie' || n === 'cookie2' || n === 'authorization' ||
+    n === 'proxy-authorization' || n === 'authentication' || n === 'x-api-key' ||
+    n === 'api-key' || n === 'x-auth-token' || n === 'auth-token' ||
+    n === 'x-access-token' || n === 'access-token' || n === 'x-session-id' ||
+    n === 'x-csrf-token' || n === 'x-xsrf-token') {
+    return true;
+  }
+  return n.indexOf('token') >= 0 || n.indexOf('secret') >= 0 ||
+    n.indexOf('password') >= 0 || n.endsWith('-auth') || n.indexOf('auth-') === 0;
 }
 
 export function fallbackMediaName(url: string, isHls: boolean, title?: string): string {
@@ -802,4 +885,104 @@ export function maskUrlPassword(url: string): string {
   }
   return url.substring(0, authStart) + userinfo.substring(0, colon) + ':***' +
     url.substring(authStart + at);
+}
+
+export function hostnameOf(url: string): string {
+  let raw: string = (url ?? '').trim();
+  if (raw.length === 0 || /[\s\\]/.test(raw)) {
+    return '';
+  }
+  if (raw.startsWith('//')) {
+    raw = `https:${raw}`;
+  }
+  const schemeMatch: RegExpExecArray | null = /^https?:\/\//i.exec(raw);
+  if (!schemeMatch) {
+    return '';
+  }
+  let authority: string = raw.substring(schemeMatch[0].length);
+  const cut: number = authority.search(/[/?#]/);
+  if (cut >= 0) {
+    authority = authority.substring(0, cut);
+  }
+  const at: number = authority.lastIndexOf('@');
+  if (at >= 0) {
+    authority = authority.substring(at + 1);
+  }
+  if (authority.length === 0) {
+    return '';
+  }
+  let host: string = '';
+  let port: string = '';
+  if (authority.startsWith('[')) {
+    const close: number = authority.indexOf(']');
+    if (close < 0) {
+      return '';
+    }
+    host = authority.substring(0, close + 1).toLowerCase();
+    if (!/^[0-9a-fA-F:.]+$/.test(host.substring(1, close))) {
+      return '';
+    }
+    const rest: string = authority.substring(close + 1);
+    if (rest.length > 0) {
+      if (!rest.startsWith(':') || rest.length === 1) {
+        return '';
+      }
+      port = rest.substring(1);
+    }
+  } else {
+    const colon: number = authority.indexOf(':');
+    if (colon >= 0) {
+      host = authority.substring(0, colon);
+      port = authority.substring(colon + 1);
+      if (port.length === 0) {
+        return '';
+      }
+    } else {
+      host = authority;
+    }
+    host = host.toLowerCase();
+    if (host.endsWith('.')) {
+      host = host.substring(0, host.length - 1);
+    }
+    if (host.length === 0 || host.length > 253) {
+      return '';
+    }
+    for (const label of host.split('.')) {
+      if (!/^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/.test(label)) {
+        return '';
+      }
+    }
+  }
+  if (port.length > 0 && (!/^[0-9]{1,5}$/.test(port) || parseInt(port, 10) > 65535)) {
+    return '';
+  }
+  return host;
+}
+
+/** 凭据归属站点（可注册域名）；r751 为 registrableDomain 的转发 */
+export function credentialSiteOf(host: string): string {
+  return registrableDomain(host);
+}
+
+/**
+ * 两个 http/https 地址是否同站：主机名相同，或可注册域名相同
+ * （IP / 无点主机名只认完全相同）。
+ */
+export function sameSiteUrl(a: string, b: string): boolean {
+  const hostA: string = hostnameOf(a);
+  const hostB: string = hostnameOf(b);
+  if (hostA.length === 0 || hostB.length === 0) {
+    return false;
+  }
+  if (!/^https?:\/\//i.test((a ?? '').trim()) || !/^https?:\/\//i.test((b ?? '').trim())) {
+    return false;
+  }
+  if (hostA === hostB) {
+    return true;
+  }
+  if (/^[0-9.]+$/.test(hostA) || /^[0-9.]+$/.test(hostB) ||
+    hostA.indexOf('.') < 0 || hostB.indexOf('.') < 0) {
+    return false;
+  }
+  return credentialSiteOf(hostA) === credentialSiteOf(hostB);
 }

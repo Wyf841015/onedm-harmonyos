@@ -109,6 +109,11 @@ export struct ImageViewer {
     if (s === 1) {
       this.offsetX = 0;
       this.offsetY = 0;
+    } else {
+      // r751（审查表 ImageViewer:108 ✅）：倍率变化后按新倍率重新夹取偏移，
+      // 防缩小后旧偏移把图片推出可视区
+      this.offsetX = this.clampOffset(this.offsetX, this.pageW);
+      this.offsetY = this.clampOffset(this.offsetY, this.pageH);
     }
   }
 

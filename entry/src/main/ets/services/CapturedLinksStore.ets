@@ -52,6 +52,9 @@ const EXPIRE_FAIL_COUNT = 2;
 export class CapturedLinksStore {
   private static instance: CapturedLinksStore | null = null;
   private prefs: preferences.Preferences | null = null;
+  // r751：共享初始化任务，区分加载中与加载成功（与其它 Store 同口径）
+  private initPromise: Promise<void> | null = null;
+  private loaded: boolean = false;
   private links: CapturedLink[] = [];
 
   static getInstance(): CapturedLinksStore {
@@ -129,29 +132,67 @@ export class CapturedLinksStore {
   }
 
   async init(context: Context): Promise<void> {
-    if (this.prefs) {
+    // r751：并发初始化等待同一任务，失败后允许重试
+    if (this.loaded) {
       return;
     }
-    this.prefs = await preferences.getPreferences(context, PREFS_NAME);
+    if (this.initPromise) {
+      await this.initPromise;
+      return;
+    }
+    this.initPromise = this.load(context);
     try {
-      const text: string = (await this.prefs.get('links', '[]')) as string;
-      const arr = JSON.parse(text) as Array<Record<string, string | number>>;
-      this.links = Array.isArray(arr)
-        ? arr.map((o) => {
-          const l: CapturedLink = new CapturedLink(
-            (o.url ?? '') as string, (o.pageUrl ?? '') as string, (o.type ?? '') as string,
-            (o.headersJson ?? '') as string, (o.playlistText ?? '') as string);
-          l.capturedAt = (o.capturedAt ?? 0) as number;
-          // 593修复第3批C：存量 mediaKey 按新口径重算（旧键删了全部
-          // query，与新捕获的键对不上会失去签名去重/误合并）
-          l.mediaKey = CapturedLinksStore.mediaKeyOf(l.url);
-          l.lastSuccessAt = (o.lastSuccessAt ?? 0) as number;
-          l.failureCount = (o.failureCount ?? 0) as number;
-          return l;
-        })
-        : [];
+      await this.initPromise;
+    } finally {
+      this.initPromise = null;
+    }
+  }
+
+  // r751：局部集合解析并逐项校验，全部成功后统一提交；失败保留原有
+  // 数据且 loaded 保持 false，禁止后续 save 覆盖存量
+  private async load(context: Context): Promise<void> {
+    try {
+      const prefs: preferences.Preferences =
+        await preferences.getPreferences(context, PREFS_NAME);
+      const text: preferences.ValueType = await prefs.get('links', '[]');
+      if (typeof text !== 'string') {
+        throw new Error('已捕获链接存储类型异常');
+      }
+      const arr: CapturedLink[] = JSON.parse(text) as CapturedLink[];
+      if (!Array.isArray(arr)) {
+        throw new Error('已捕获链接不是数组');
+      }
+      const links: CapturedLink[] = [];
+      for (const o of arr) {
+        if (o === null || typeof o !== 'object' || Array.isArray(o) ||
+          typeof o.url !== 'string' ||
+          (o.pageUrl !== undefined && typeof o.pageUrl !== 'string') ||
+          (o.type !== undefined && typeof o.type !== 'string') ||
+          (o.headersJson !== undefined && typeof o.headersJson !== 'string') ||
+          (o.playlistText !== undefined && typeof o.playlistText !== 'string') ||
+          (o.capturedAt !== undefined && !Number.isFinite(o.capturedAt)) ||
+          (o.mediaKey !== undefined && typeof o.mediaKey !== 'string') ||
+          (o.lastSuccessAt !== undefined && !Number.isFinite(o.lastSuccessAt)) ||
+          (o.failureCount !== undefined && !Number.isFinite(o.failureCount))) {
+          throw new Error('已捕获链接条目类型异常');
+        }
+        const l: CapturedLink = new CapturedLink(
+          o.url, o.pageUrl ?? '', o.type ?? '',
+          o.headersJson ?? '', o.playlistText ?? '');
+        l.capturedAt = o.capturedAt ?? 0;
+        // 593修复第3批C：存量 mediaKey 按新口径重算（旧键删了全部
+        // query，与新捕获的键对不上会失去签名去重/误合并）
+        l.mediaKey = CapturedLinksStore.mediaKeyOf(l.url);
+        l.lastSuccessAt = o.lastSuccessAt ?? 0;
+        l.failureCount = o.failureCount ?? 0;
+        links.push(l);
+      }
+      this.links = links;
+      this.prefs = prefs;
+      this.loaded = true;
     } catch (e) {
-      this.links = [];
+      logInfo(`CapturedLinksStore 初始化失败，保留原有数据: ${(e as Error).message}`);
+      return;
     }
     logInfo(`CapturedLinksStore 初始化完成，已存 ${this.links.length} 条`);
   }
@@ -162,7 +203,8 @@ export class CapturedLinksStore {
   private saveTimer: number = -1;
 
   private async save(): Promise<void> {
-    if (!this.prefs) {
+    // r751：未加载成功时禁止覆盖存量
+    if (!this.loaded || !this.prefs) {
       return;
     }
     if (this.saveTimer !== -1) {
@@ -171,7 +213,7 @@ export class CapturedLinksStore {
     this.saveTimer = setTimeout(() => {
       this.saveTimer = -1;
       const prefs = this.prefs;
-      if (!prefs) {
+      if (!this.loaded || !prefs) {
         return;
       }
       prefs.put('links', JSON.stringify(this.links)).then(() => prefs.flush()).catch(() => {
@@ -182,6 +224,13 @@ export class CapturedLinksStore {
 
   /** 记一条捕获（同地址已存在时只补记新信息；同 mediaKey 的旧签名被新签名替换） */
   async add(url: string, pageUrl: string, type: string, headersJson: string = '', playlistText: string = ''): Promise<void> {
+    // r751：等待初始化成功后再修改，加载失败不覆盖存量
+    if (!this.loaded && this.initPromise) {
+      await this.initPromise;
+    }
+    if (!this.loaded) {
+      return;
+    }
     const existing: CapturedLink | undefined = this.links.find((l) => l.url === url);
     if (existing) {
       if (headersJson.length > 0 && existing.headersJson.length === 0) {
@@ -210,6 +259,13 @@ export class CapturedLinksStore {
 
   /** 标记某条下载成功（重置失败计数，更新成功时间） */
   async markSuccess(url: string): Promise<void> {
+    // r751：等待初始化成功后再修改，加载失败不覆盖存量
+    if (!this.loaded && this.initPromise) {
+      await this.initPromise;
+    }
+    if (!this.loaded) {
+      return;
+    }
     const link: CapturedLink | undefined = this.links.find((l) => l.url === url);
     if (!link) {
       return;
@@ -221,6 +277,13 @@ export class CapturedLinksStore {
 
   /** 标记某条下载失败（累加失败计数，用于过期判断） */
   async markFailure(url: string): Promise<void> {
+    // r751：等待初始化成功后再修改，加载失败不覆盖存量
+    if (!this.loaded && this.initPromise) {
+      await this.initPromise;
+    }
+    if (!this.loaded) {
+      return;
+    }
     const link: CapturedLink | undefined = this.links.find((l) => l.url === url);
     if (!link) {
       return;
@@ -242,11 +305,25 @@ export class CapturedLinksStore {
   }
 
   async remove(url: string): Promise<void> {
+    // r751：等待初始化成功后再修改，加载失败不覆盖存量
+    if (!this.loaded && this.initPromise) {
+      await this.initPromise;
+    }
+    if (!this.loaded) {
+      return;
+    }
     this.links = this.links.filter((l) => l.url !== url);
     await this.save();
   }
 
   async clear(): Promise<void> {
+    // r751：等待初始化成功后再修改，加载失败不覆盖存量
+    if (!this.loaded && this.initPromise) {
+      await this.initPromise;
+    }
+    if (!this.loaded) {
+      return;
+    }
     this.links = [];
     await this.save();
   }

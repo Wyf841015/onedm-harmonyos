@@ -43,21 +43,29 @@ export class ShareResolverRegistry {
       return;
     }
     ShareResolverRegistry.initialized = true;
-    ShareResolverRegistry.register({
+    ShareResolverRegistry.registerBuiltinIfAbsent({
       platform: 'xhs',
       canHandle: (url: string): boolean => ShareParser.detectPlatform(url) === 'xhs',
       resolve: (url: string): Promise<ShareParseResult> => ShareParser.parseXiaohongshu(url)
     });
-    ShareResolverRegistry.register({
+    ShareResolverRegistry.registerBuiltinIfAbsent({
       platform: 'youtube',
       canHandle: (url: string): boolean => ShareParser.detectPlatform(url) === 'youtube',
       resolve: (url: string): Promise<ShareParseResult> => ShareParser.parseYoutube(url)
     });
-    ShareResolverRegistry.register({
+    ShareResolverRegistry.registerBuiltinIfAbsent({
       platform: 'twitter',
       canHandle: (url: string): boolean => ShareParser.detectPlatform(url) === 'twitter',
       resolve: (url: string): Promise<ShareParseResult> => ShareParser.parseTwitter(url)
     });
+  }
+
+  /** 内置解析器仅在同平台尚无解析器时注册，不覆盖先注册的自定义解析器 */
+  private static registerBuiltinIfAbsent(resolver: ShareResolver): void {
+    if (!ShareResolverRegistry.resolvers.some(
+      (r: ShareResolver): boolean => r.platform === resolver.platform)) {
+      ShareResolverRegistry.register(resolver);
+    }
   }
 
   /** 找一个能处理该链接的解析器，找不到返回 null */

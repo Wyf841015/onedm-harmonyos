@@ -3,6 +3,7 @@
  * 分组与默认值照搬奇妙下载实测能下通的那套参数。改完即保存，下一次 Aria2 下载就用新值。
  * check-certificate 不放出来（C++ 里硬编码 false）。
  */
+import promptAction from '@ohos.promptAction';
 import { SettingsStore } from '../services/SettingsStore';
 import { Theme } from '../services/Theme';
 import { Immersive } from '../services/Immersive';
@@ -30,7 +31,7 @@ struct Aria2EditDialog {
 
   build() {
     Column({ space: 8 }) {
-      Text(this.title).fontSize(16).fontWeight(FontWeight.Bold).fontColor(Theme.text())
+      Text(this.title).fontSize(18).fontWeight(FontWeight.Bold).fontColor(Theme.text())
       TextInput({ text: this.local, placeholder: this.value }).height(44).borderRadius(22)
         .padding({ left: 16, right: 16 })
         .type(this.isNumber ? InputType.Number : InputType.Normal)
@@ -65,7 +66,7 @@ struct Aria2OptionDialog {
 
   build() {
     Column({ space: 8 }) {
-      Text(this.title).fontSize(16).fontWeight(FontWeight.Bold).fontColor(Theme.text())
+      Text(this.title).fontSize(18).fontWeight(FontWeight.Bold).fontColor(Theme.text())
       ForEach(this.items, (item: string) => {
         Button(item).width('100%').height(44).fontSize(15)
           .fontColor(item === this.current ? '#007AFF' : Theme.text())
@@ -137,6 +138,8 @@ export struct Aria2Settings {
     s.aria2RetryWaitSec = this.retryWaitSec;
     s.save().catch((e: Error) => {
       logWarn(`保存 Aria2 设置失败: ${e.message}`);
+      // r751（审查表 Aria2Settings:138 ✅）：保存失败要让用户知道，不能只记日志
+      promptAction.showToast({ message: 'Aria2 设置保存失败，请重试' });
     });
   }
 
@@ -158,10 +161,15 @@ export struct Aria2Settings {
         onDismiss: () => {}
       }),
       alignment: DialogAlignment.Center,
+      // 弹窗位置固定：不随键盘起落避让位移（开始嗅探收键盘后不跳变）
+      keyboardAvoidMode: KeyboardAvoidMode.NONE,
+      openAnimation: { duration: 0 },
+      closeAnimation: { duration: 0 },
       autoCancel: true,
       customStyle: false,
       backgroundColor: Color.Transparent,
       cornerRadius: 24,
+      width: '92%',
       maskColor: 'rgba(0, 0, 0, 0.22)',
       systemMaterial: Theme.materialOrFallback()
     });
@@ -184,10 +192,15 @@ export struct Aria2Settings {
         onDismiss: () => {}
       }),
       alignment: DialogAlignment.Center,
+      // 弹窗位置固定：不随键盘起落避让位移（开始嗅探收键盘后不跳变）
+      keyboardAvoidMode: KeyboardAvoidMode.NONE,
+      openAnimation: { duration: 0 },
+      closeAnimation: { duration: 0 },
       autoCancel: true,
       customStyle: false,
       backgroundColor: Color.Transparent,
       cornerRadius: 24,
+      width: '92%',
       maskColor: 'rgba(0, 0, 0, 0.22)',
       systemMaterial: Theme.materialOrFallback()
     });
@@ -209,10 +222,15 @@ export struct Aria2Settings {
         onDismiss: () => {}
       }),
       alignment: DialogAlignment.Center,
+      // 弹窗位置固定：不随键盘起落避让位移（开始嗅探收键盘后不跳变）
+      keyboardAvoidMode: KeyboardAvoidMode.NONE,
+      openAnimation: { duration: 0 },
+      closeAnimation: { duration: 0 },
       autoCancel: true,
       customStyle: false,
       backgroundColor: Color.Transparent,
       cornerRadius: 24,
+      width: '92%',
       maskColor: 'rgba(0, 0, 0, 0.22)',
       systemMaterial: Theme.materialOrFallback()
     });

@@ -66,37 +66,51 @@ export class UrlAppMappingStore {
     }
   }
 
-  // 593修复第6批C：读盘及首次默认映射写入完成后才标记初始化完成
+  // r751：局部集合解析并逐项校验，全部成功后统一提交；失败保留原有
+  // 数据且 loaded 保持 false，禁止后续 save 覆盖存量
   private async loadMappings(context: Context): Promise<void> {
-    const prefs: preferences.Preferences =
-      await preferences.getPreferences(context, PREFS_NAME);
-    this.prefs = prefs;
-
     try {
-      const text: string = (await prefs.get('mappings', '')) as string;
-      if (text.length === 0) {
-        // 593修复第6批C：首次使用写入内置默认映射，初始化期间不重复等待自身任务
-        this.mappings = BUILTIN_MAPPINGS.map((m): UrlAppMapping =>
-          new UrlAppMapping(m.domain, m.mapping));
-        await this.save();
+      const prefs: preferences.Preferences =
+        await preferences.getPreferences(context, PREFS_NAME);
+      const mappings: UrlAppMapping[] = [];
+      if (!(await prefs.has('mappings'))) {
+        // 首次使用：写入内置默认映射并落盘（键存在但内容为空/损坏
+        // 不走这里，判失败保留存量，不拿默认映射覆盖）
+        for (const m of BUILTIN_MAPPINGS) {
+          mappings.push(new UrlAppMapping(m.domain, m.mapping));
+        }
+        await prefs.put('mappings', JSON.stringify(mappings));
+        await prefs.flush();
       } else {
-        const arr: Array<Record<string, string>> =
-          JSON.parse(text) as Array<Record<string, string>>;
-        this.mappings = Array.isArray(arr)
-          ? arr.map((o: Record<string, string>): UrlAppMapping =>
-            new UrlAppMapping((o.domain ?? '') as string, (o.mapping ?? '') as string))
-          : [];
+        const text: preferences.ValueType = await prefs.get('mappings', '');
+        if (typeof text !== 'string' || text.length === 0) {
+          throw new Error('映射存储类型异常或内容为空');
+        }
+        const arr: UrlAppMapping[] = JSON.parse(text) as UrlAppMapping[];
+        if (!Array.isArray(arr)) {
+          throw new Error('域名映射不是数组');
+        }
+        for (const o of arr) {
+          if (o === null || typeof o !== 'object' || Array.isArray(o) ||
+            typeof o.domain !== 'string' || typeof o.mapping !== 'string') {
+            throw new Error('域名映射条目格式异常');
+          }
+          mappings.push(new UrlAppMapping(o.domain, o.mapping));
+        }
       }
+      this.mappings = mappings;
+      this.prefs = prefs;
+      this.loaded = true;
     } catch (e) {
-      this.mappings = [];
+      logInfo(`UrlAppMappingStore 初始化失败: ${(e as Error).message}`);
+      return;
     }
-
-    this.loaded = true;
     logInfo(`UrlAppMappingStore 初始化完成，${this.mappings.length} 条映射`);
   }
 
   private async save(): Promise<void> {
-    if (!this.prefs) {
+    // r751：未加载成功时禁止覆盖存量
+    if (!this.loaded || !this.prefs) {
       return;
     }
     await this.prefs.put('mappings', JSON.stringify(this.mappings));
@@ -112,6 +126,9 @@ export class UrlAppMappingStore {
     // 593修复第6批C：单条更新等待初始化，成功后独立保存
     if (!this.loaded && this.initPromise !== null) {
       await this.initPromise;
+    }
+    if (!this.loaded) {
+      return false;
     }
 
     const success: boolean = this.setInMemory(domain, mapping);
@@ -136,7 +153,6 @@ export class UrlAppMappingStore {
     } else {
       this.mappings.push(new UrlAppMapping(d, m));
     }
-    // 593修复第6批C：由单条更新或批量导入调用方统一保存
     return true;
   }
 
@@ -145,17 +161,10 @@ export class UrlAppMappingStore {
     if (!this.loaded && this.initPromise !== null) {
       await this.initPromise;
     }
-    this.mappings = this.mappings.filter((x) => x.domain !== domain);
-    await this.save();
-  }
-
-  /** 恢复内置默认映射 */
-  async resetToDefaults(): Promise<void> {
-    // 593修复第6批C：等待初始化完成，避免映射修改被读盘结果覆盖
-    if (!this.loaded && this.initPromise !== null) {
-      await this.initPromise;
+    if (!this.loaded) {
+      return;
     }
-    this.mappings = BUILTIN_MAPPINGS.map((m) => new UrlAppMapping(m.domain, m.mapping));
+    this.mappings = this.mappings.filter((x) => x.domain !== domain);
     await this.save();
   }
 
@@ -189,48 +198,6 @@ export class UrlAppMappingStore {
       }
     }
     return null;
-  }
-
-  /** 导出为文本：每行“域名 映射”，空格分隔（对应原 1DM 的导入导出格式） */
-  exportText(): string {
-    return this.mappings.map((m) => `${m.domain} ${m.mapping}`).join('\n');
-  }
-
-  /** 从文本导入：每行“域名 映射”，返回成功条数 */
-  /** 593修复第6批C：批量更新内存后统一保存，重复域名按成功行计数且后行覆盖前行 */
-  async importText(text: string): Promise<number> {
-    if (!this.loaded && this.initPromise !== null) {
-      await this.initPromise;
-    }
-
-    let count: number = 0;
-    const lines: string[] = text.split('\n');
-
-    for (const raw of lines) {
-      const line: string = raw.trim();
-      if (line.length === 0) {
-        continue;
-      }
-
-      const sp: number = line.search(/\s/);
-      if (sp <= 0) {
-        continue;
-      }
-
-      const domain: string = line.substring(0, sp).trim();
-      const mapping: string = line.substring(sp).trim();
-
-      if (this.setInMemory(domain, mapping)) {
-        count++;
-      }
-    }
-
-    // 593修复第6批C：存在成功记录时仅序列化及刷新一次
-    if (count > 0) {
-      await this.save();
-    }
-
-    return count;
   }
 
   static normalizeDomain(domain: string): string {

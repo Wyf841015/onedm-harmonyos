@@ -10,12 +10,20 @@
  * - 音视频合并：FFmpeg（流复制），之前明确不支持，系统转码做不了，没有兜底。
  * 注意：FFmpeg 重封装是无损的（流复制），画质/音质与原文件一致；系统转码是重新编码，
  * 画质/音质取决于码率设置。
+ *
+ * r751 口径：所有公开入口先按目标路径串行化（withDstLock，同目标不并发写），
+ * 产物一律先写独占命名的临时文件（uniqueTmpPath），成功后 publishTmpFile
+ * 原子发布到目标（rename 失败且目标是已有文件时先把原目标挪到 .bak 备份、
+ * 发布失败恢复备份）；失败只清理本次临时文件，绝不无条件删目标——目标
+ * 已有同名文件时，打开输出前失败也不会误删。内部路线清理半成品走
+ * unlinkDstIfOurs：与操作前快照（大小+mtime）一致的目标视为原有文件保留。
  */
 import fs from '@ohos.file.fs';
+import util from '@ohos.util';
 import statfs from '@ohos.file.statvfs';
 import media from '@ohos.multimedia.media';
+import taskpool from '@ohos.taskpool';
 import { logInfo, logWarn } from '../utils/Logger';
-import { taskpool } from '@kit.ArkTS';
 import {
   TsRepairResult, findTsSyncCandidatesTask, repairTextRoundTripTask
 } from './TsRepairWorker';
@@ -39,6 +47,169 @@ export class MediaConverter {
   private static ffmpegBridge: FfmpegBridge | null | undefined = undefined;
   /** r157 native 追踪文件路径（filesDir/ffmpeg-trace.txt），EntryAbility.onCreate 里设。 */
   private static tracePath: string = '';
+  /** 临时文件唯一后缀序号（进程内递增，配合时间戳防重名）。 */
+  private static tmpSeq: number = 0;
+  /** 按目标路径串行化的锁链：规范化目标路径 → 等待链尾 Promise。 */
+  private static dstLocks: Map<string, Promise<void>> = new Map<string, Promise<void>>();
+
+  /** 独占临时路径：`${base}.${时间戳}.${序号}${suffix}`，不与任何已有文件重名。 */
+  private static uniqueTmpPath(base: string, suffix: string): string {
+    MediaConverter.tmpSeq++;
+    return `${base}.${Date.now()}.${MediaConverter.tmpSeq}${suffix}`;
+  }
+
+  /** 同一目标路径的操作串行执行（排队等待前一个完成），不同目标互不阻塞。 */
+  private static async withDstLock(dstPath: string,
+    task: () => Promise<string>): Promise<string> {
+    const key: string = MediaConverter.normalizePath(dstPath);
+    const prev: Promise<void> = MediaConverter.dstLocks.get(key) ?? Promise.resolve();
+    let releaseGate: () => void = (): void => {
+    };
+    const gate: Promise<void> = new Promise<void>((resolve: () => void): void => {
+      releaseGate = resolve;
+    });
+    const chained: Promise<void> = prev.then((): Promise<void> => gate);
+    MediaConverter.dstLocks.set(key, chained);
+    try {
+      await prev;
+      return await task();
+    } finally {
+      releaseGate();
+      if (MediaConverter.dstLocks.get(key) === chained) {
+        MediaConverter.dstLocks.delete(key);
+      }
+    }
+  }
+
+  /** 临时输出后缀：保留目标扩展名（FFmpeg/转码器按扩展名选封装），无扩展名用兜底。 */
+  private static tmpOutputSuffix(dstPath: string, fallbackExt: string): string {
+    const slash: number = dstPath.lastIndexOf('/');
+    const dot: number = dstPath.lastIndexOf('.');
+    const ext: string = dot > slash + 1 && dot < dstPath.length - 1 ?
+      dstPath.substring(dot) : fallbackExt;
+    return `.tmp${ext}`;
+  }
+
+  /** 静默删除（空路径/不存在/失败都忽略）。 */
+  private static unlinkQuiet(path: string): void {
+    if (path.length === 0) {
+      return;
+    }
+    try {
+      fs.unlinkSync(path);
+    } catch (e) {
+      // 忽略
+    }
+  }
+
+  /**
+   * 把临时产物发布到目标：先直接 rename（同目录原子替换）；失败且目标是
+   * 已有普通文件时，把原目标挪到唯一 .bak 备份再 rename 临时文件，发布
+   * 失败恢复备份并上抛，成功删备份。目标不存在/不是文件时直接上抛
+   * rename 错误，不动任何已有文件。
+   */
+  private static publishTmpFile(tmpPath: string, dstPath: string): void {
+    if (MediaConverter.isSamePath(tmpPath, dstPath)) {
+      return;
+    }
+    // 残余补完（审查表 329）：空产物不发布，避免 0 字节半成品覆盖已有目标
+    let tmpSize: number = -1;
+    try {
+      tmpSize = fs.statSync(tmpPath).size;
+    } catch (e) {
+      tmpSize = -1;
+    }
+    if (tmpSize <= 0) {
+      throw new Error('临时文件发布失败：输出为空');
+    }
+    let renameError: Error = new Error('临时文件发布失败');
+    try {
+      fs.renameSync(tmpPath, dstPath);
+      return;
+    } catch (e) {
+      renameError = e instanceof Error ? e : new Error((e as Error).message);
+    }
+    let dstIsFile: boolean = false;
+    try {
+      dstIsFile = fs.statSync(dstPath).isFile();
+    } catch (e) {
+      dstIsFile = false;
+    }
+    if (!dstIsFile) {
+      throw renameError;
+    }
+    const backupPath: string = MediaConverter.uniqueTmpPath(dstPath, '.bak');
+    let moved: boolean = false;
+    try {
+      fs.renameSync(dstPath, backupPath);
+      moved = true;
+      fs.renameSync(tmpPath, dstPath);
+    } catch (e) {
+      const err: Error = e instanceof Error ? e : new Error((e as Error).message);
+      if (moved) {
+        try {
+          fs.renameSync(backupPath, dstPath);
+        } catch (err2) {
+          logWarn(`发布失败且恢复原目标失败，已保留备份: ${backupPath}，` +
+            `${(err2 as Error).message}`);
+        }
+      }
+      throw err;
+    }
+    MediaConverter.unlinkQuiet(backupPath);
+  }
+
+  /** 路径规范化（折叠空段/`.`/`..`，统一前导 `/`）：同文件判定与锁键用。 */
+  private static normalizePath(path: string): string {
+    const parts: string[] = [];
+    for (const seg of path.split('/')) {
+      if (seg.length === 0 || seg === '.') {
+        continue;
+      }
+      if (seg === '..') {
+        parts.pop();
+      } else {
+        parts.push(seg);
+      }
+    }
+    return `/${parts.join('/')}`;
+  }
+
+  /** 两路径是否指向同一文件（规范化后比较；任一为空返回 false）。 */
+  private static isSamePath(a: string, b: string): boolean {
+    return a.length > 0 && b.length > 0 &&
+      MediaConverter.normalizePath(a) === MediaConverter.normalizePath(b);
+  }
+
+  /** 目标快照 [大小, mtime]，不存在/读不到为 [-1, -1]。 */
+  private static dstSnapshot(path: string): number[] {
+    try {
+      const stat: fs.Stat = fs.statSync(path);
+      return [stat.size, stat.mtime];
+    } catch (e) {
+      return [-1, -1];
+    }
+  }
+
+  /**
+   * 清理本次操作写出的半成品：当前目标与操作前快照一致（大小+mtime 都没
+   * 变）说明是原有文件、不是本次写的，保留；已变化或是新建的才删除。
+   */
+  private static unlinkDstIfOurs(path: string, snapshot: number[]): void {
+    try {
+      const current: number[] = MediaConverter.dstSnapshot(path);
+      if (current[0] < 0) {
+        return;
+      }
+      if (snapshot[0] >= 0 && current[0] === snapshot[0] &&
+        current[1] === snapshot[1]) {
+        return;
+      }
+      fs.unlinkSync(path);
+    } catch (e) {
+      // 忽略
+    }
+  }
 
   /** r157：记下 native 追踪文件路径（只存路径，不触发 .so 加载；getFfmpeg 加载成功后才传给 native）。 */
   static setTracePath(path: string): void {
@@ -294,24 +465,36 @@ export class MediaConverter {
    * 重封装失败时按 TS 同步字节扫描定位有效同步点，裁掉坏头生成临时文件重试
    * （至多 3 个候选点，优先带 PAT 的同步点）；仍失败才退系统转码，
    * 失败日志带头 hex 与大小供下次定性。native 侧 probesize 已 10MB（cpp 红线
-   * 不动），容错全在 ETS 侧做。 */
-  static async convertToMp4(srcPath: string, dstPath: string, onProgress?: TranscodeProgress): Promise<string> {
-    // r571：入口全程兜底——任何异常转日志后上抛给详情页 toast，不闪退；
-    // 修复/裁头两条容错路线各自 try/catch，失败落到下一条而非整单失败。
-    try {
-      return await MediaConverter.convertToMp4Inner(srcPath, dstPath, onProgress);
-    } catch (e) {
-      logWarn(`转 MP4 失败: ${(e as Error).message}`);
-      throw new Error((e as Error).message);
-    }
+   * 不动），容错全在 ETS 侧做。
+   * r751：入口按目标串行化，产物先写独占临时文件、成功才发布到目标；
+   * 失败只清临时文件，已有同名目标原样保留。 */
+  static async convertToMp4(srcPath: string, dstPath: string,
+    onProgress?: TranscodeProgress): Promise<string> {
+    return await MediaConverter.withDstLock(dstPath, async (): Promise<string> => {
+      const tmpPath: string = MediaConverter.uniqueTmpPath(dstPath,
+        MediaConverter.tmpOutputSuffix(dstPath, '.mp4'));
+      try {
+        if (MediaConverter.isSamePath(srcPath, dstPath)) {
+          throw new Error('转 MP4 目标与源文件相同，已保留原文件');
+        }
+        await MediaConverter.convertToMp4Inner(srcPath, tmpPath, onProgress);
+        MediaConverter.publishTmpFile(tmpPath, dstPath);
+        return dstPath;
+      } catch (e) {
+        MediaConverter.unlinkQuiet(tmpPath);
+        logWarn(`转 MP4 失败: ${(e as Error).message}`);
+        throw e as Error;
+      }
+    });
   }
 
   private static async convertToMp4Inner(srcPath: string, dstPath: string,
     onProgress?: TranscodeProgress): Promise<string> {
-    if (srcPath === dstPath) {
+    if (MediaConverter.isSamePath(srcPath, dstPath)) {
       // 同路径会截断原文件（系统转码打开 dst 即 TRUNC），直接拒绝保原文件
       throw new Error('转 MP4 目标与源文件相同，已保留原文件');
     }
+    const dstBefore: number[] = MediaConverter.dstSnapshot(dstPath);
     logInfo(`转 MP4 开始: ${srcPath}`);
     const head: Uint8Array = MediaConverter.readHead(srcPath, 64);
     const srcSize: number = MediaConverter.fileSize(srcPath);
@@ -325,11 +508,7 @@ export class MediaConverter {
         return dstPath;
       } catch (e) {
         logWarn(`FFmpeg 重封装失败: ${(e as Error).message}（源大小 ${srcSize} B，头64B=${MediaConverter.toHex(head)}）`);
-        try {
-          fs.unlinkSync(dstPath);
-        } catch (err) {
-          // 忽略
-        }
+        MediaConverter.unlinkDstIfOurs(dstPath, dstBefore);
         // 写尾（faststart 二次搬移）失败才降级无 faststart 全量重试一次；
         // 头部写包 -22 与 faststart 无关，不白跑一遍全量，直接落修复/裁头。
         if ((e as Error).message.indexOf('写输出尾失败') >= 0) {
@@ -340,11 +519,7 @@ export class MediaConverter {
             return dstPath;
           } catch (err) {
             logWarn(`FFmpeg 无 faststart 重试仍失败: ${(err as Error).message}`);
-            try {
-              fs.unlinkSync(dstPath);
-            } catch (err2) {
-              // 忽略
-            }
+            MediaConverter.unlinkDstIfOurs(dstPath, dstBefore);
           }
         }
         // r569：文本往返损坏检测+逆变换修复（旁听/CDP 文本支 cp1252 串被
@@ -375,11 +550,7 @@ export class MediaConverter {
           return dstPath;
         }
         logWarn('FFmpeg 裁头重试仍失败，退回系统转码');
-        try {
-          fs.unlinkSync(dstPath);
-        } catch (err) {
-          // 忽略
-        }
+        MediaConverter.unlinkDstIfOurs(dstPath, dstBefore);
       }
     } else if (bridge) {
       logWarn('FFmpeg 重封装已临时禁用（r156 诊断），走系统转码');
@@ -387,14 +558,10 @@ export class MediaConverter {
     try {
       return await MediaConverter.transcode(srcPath, dstPath, false, onProgress);
     } catch (e) {
-      // 系统转码也失败：删半成品 dst（防冒充成品），源 TS 原文件不动，
+      // 系统转码也失败：删本次半成品 dst（防冒充成品），源 TS 原文件不动，
       // 调用方（自动转码）据异常保留原文件并标记失败。
       logWarn(`系统转码失败，已保留原文件: ${srcPath}`);
-      try {
-        fs.unlinkSync(dstPath);
-      } catch (err) {
-        // 忽略
-      }
+      MediaConverter.unlinkDstIfOurs(dstPath, dstBefore);
       throw new Error((e as Error).message);
     }
   }
@@ -419,7 +586,7 @@ export class MediaConverter {
     const digits: string = '0123456789abcdef';
     let out: string = '';
     for (let i: number = 0; i < bytes.length; i++) {
-      out += digits.charAt(bytes[i] >> 4) + digits.charAt(bytes[i] & 0x0f);
+      out += digits.charAt(bytes[i] >>> 4) + digits.charAt(bytes[i] & 0x0f);
     }
     return out;
   }
@@ -447,11 +614,21 @@ export class MediaConverter {
   /** r569 逆变换修复后重封装；r571 检测+修复整段进 TaskPool worker
    * （TsRepairWorker），主线程打阶段日志并轮询临时文件大小报进度——
    * 旧口径主线程同步逐包修复 673MB 文件，UI 冻结被系统杀（真机闪退）。
-   * 检测未命中直接返回 false 走原裁头路；修复校验不过放弃、不动原文件。 */
+   * 检测未命中直接返回 false 走原裁头路；修复校验不过放弃、不动原文件。
+   * r751：修复文件用独占临时名（不与已有文件重名、失败只删本次的）；
+   * 先按 2.2 倍源大小查空间（修复文件+输出），不足直接跳过本路线；
+   * TaskPool 执行异常也走统一 finally 清理临时文件。 */
   private static async repairTextRoundTripRemux(bridge: FfmpegBridge, srcPath: string,
     dstPath: string, onProgress?: TranscodeProgress): Promise<boolean> {
     const srcSize: number = MediaConverter.fileSize(srcPath);
-    const tmpPath: string = `${dstPath}.repair.ts`;
+    try {
+      MediaConverter.ensureFreeSpaceForWrite(dstPath, srcSize, '逆变换修复重封装', 2.2);
+    } catch (e) {
+      logWarn(`逆变换修复跳过（空间不足容纳修复文件+输出）: ${(e as Error).message}`);
+      return false;
+    }
+    const tmpPath: string = MediaConverter.uniqueTmpPath(dstPath, '.repair.ts');
+    const dstBefore: number[] = MediaConverter.dstSnapshot(dstPath);
     logInfo(`文本往返损坏检测开始（后台）: 源大小 ${srcSize} B`);
     const startMs: number = Date.now();
     let lastLoggedMb: number = 0;
@@ -478,6 +655,9 @@ export class MediaConverter {
       const res: object = await taskpool.execute(
         new taskpool.Task(repairTextRoundTripTask, srcPath, tmpPath, skipLimit));
       r = res as TsRepairResult;
+    } catch (e) {
+      MediaConverter.unlinkQuiet(tmpPath);
+      throw e instanceof Error ? e : new Error('TS修复任务失败');
     } finally {
       clearInterval(timerId);
     }
@@ -485,6 +665,9 @@ export class MediaConverter {
       logInfo(`文本往返损坏检测: c2/c3 高位模式最高采样密度 ${(r.density * 100).toFixed(1)}%` +
         `（阈值 3%，${r.detected ? '判定含损坏区' : '未检出'}）`);
       if (!r.detected) {
+        if (r.err.length > 0) {
+          logWarn(`文本往返损坏检测失败（采样读取异常）: ${r.err}`);
+        }
         return false;
       }
       if (r.regionLog.length > 0) {
@@ -516,19 +699,11 @@ export class MediaConverter {
       } catch (e) {
         logWarn(`逆变换修复文件重封装仍失败: ${(e as Error).message}`);
         MediaConverter.logPmtStreamTypes(tmpPath);
-        try {
-          fs.unlinkSync(dstPath);
-        } catch (err) {
-          // 忽略
-        }
+        MediaConverter.unlinkDstIfOurs(dstPath, dstBefore);
         return false;
       }
     } finally {
-      try {
-        fs.unlinkSync(tmpPath);
-      } catch (e) {
-        // 忽略
-      }
+      MediaConverter.unlinkQuiet(tmpPath);
     }
   }
 
@@ -643,7 +818,8 @@ export class MediaConverter {
    * 候选（秒级），探测通过才跑全量——保住最小裁头量（少丢片头）。
    * 全量失败按错误里的 written= 判定：已写 >32MB 说明坏点在中后段、
    * 裁头救不了，立即放弃剩余候选落系统转码，不再逐个全量试错；
-   * written 小（头部仍坏）才继续下一候选。 */
+   * written 小（头部仍坏）才继续下一候选。
+   * r751：探测文件独占命名；全量失败只清本次半成品（快照判定）。 */
   private static async remuxTrimmedRetry(bridge: FfmpegBridge, srcPath: string, dstPath: string,
     onProgress?: TranscodeProgress): Promise<boolean> {
     logInfo('TS 同步扫描开始（后台）');
@@ -657,7 +833,8 @@ export class MediaConverter {
     logInfo(`TS 同步扫描候选点: ${candidates.join(', ')}`);
     const srcSize: number = MediaConverter.fileSize(srcPath);
     const probeBytes: number = 8 * 1024 * 1024;
-    const probePath: string = `${dstPath}.probe.mp4`;
+    const probePath: string = MediaConverter.uniqueTmpPath(dstPath, '.probe.mp4');
+    const dstBefore: number[] = MediaConverter.dstSnapshot(dstPath);
     try {
       for (const offset of candidates) {
         if (offset >= srcSize) {
@@ -675,11 +852,7 @@ export class MediaConverter {
               `${(e as Error).message}，换下一候选`);
             continue;
           } finally {
-            try {
-              fs.unlinkSync(probePath);
-            } catch (err) {
-              // 忽略
-            }
+            MediaConverter.unlinkQuiet(probePath);
           }
         }
         const fullStart: number = Date.now();
@@ -695,11 +868,7 @@ export class MediaConverter {
           const written: number = MediaConverter.parseWrittenBytes(msg);
           logWarn(`裁头 ${offset} B 重封装仍失败（用时 ` +
             `${Math.floor((Date.now() - fullStart) / 1000)}s）: ${msg}`);
-          try {
-            fs.unlinkSync(dstPath);
-          } catch (err) {
-            // 忽略
-          }
+          MediaConverter.unlinkDstIfOurs(dstPath, dstBefore);
           if (written > 32 * 1024 * 1024) {
             logWarn(`裁头全量已写 ${written} B 才失败，坏点在中后段非头部，` +
               '放弃剩余裁头候选，退回系统转码');
@@ -709,11 +878,7 @@ export class MediaConverter {
       }
       return false;
     } finally {
-      try {
-        fs.unlinkSync(probePath);
-      } catch (e) {
-        // 忽略
-      }
+      MediaConverter.unlinkQuiet(probePath);
     }
   }
 
@@ -737,44 +902,185 @@ export class MediaConverter {
   }
 
   /** 从视频里只提取音频，转成 M4A，返回输出路径（系统转码，不变） */
-  static async extractAudio(srcPath: string, dstPath: string, onProgress?: TranscodeProgress): Promise<string> {
+  static async extractAudio(srcPath: string, dstPath: string,
+    onProgress?: TranscodeProgress): Promise<string> {
     return await MediaConverter.transcode(srcPath, dstPath, true, onProgress);
   }
 
   /**
    * r598：音视频流复制合并（YouTube 分离流用）。video 是无声 mp4、audio 是 m4a，
    * FFmpeg -c copy 合成有声 mp4，无损、快。FFmpeg 不可用时抛错，由调用方保留无声原文件。
+   * r751：按输出串行化 + 独占临时文件 + 发布；合成后校验容器 magic 与
+   * 输出扩展名一致（EBML↔webm/mkv、ftyp↔mp4/m4a/m4v），不一致拒绝发布。
    */
   static async mergeAudioVideo(videoPath: string, audioPath: string, outputPath: string,
     onProgress?: TranscodeProgress): Promise<string> {
-    const bridge: FfmpegBridge | null = await MediaConverter.getFfmpeg();
-    if (!bridge) {
-      throw new Error('FFmpeg 不可用，无法合并音视频');
+    return await MediaConverter.withDstLock(outputPath, async (): Promise<string> => {
+      if (MediaConverter.isSamePath(videoPath, outputPath) ||
+        MediaConverter.isSamePath(audioPath, outputPath)) {
+        throw new Error('合并输出与输入文件相同，已保留原文件');
+      }
+      const bridge: FfmpegBridge | null = await MediaConverter.getFfmpeg();
+      if (!bridge) {
+        throw new Error('FFmpeg 不可用，无法合并音视频');
+      }
+      const srcSize: number = MediaConverter.fileSize(videoPath) +
+        MediaConverter.fileSize(audioPath);
+      MediaConverter.ensureFreeSpaceForWrite(outputPath, srcSize, '音视频合并');
+      const tmpPath: string = MediaConverter.uniqueTmpPath(outputPath,
+        MediaConverter.tmpOutputSuffix(outputPath, '.mp4'));
+      const startMs: number = Date.now();
+      let timerId: number = -1;
+      try {
+        if (onProgress) {
+          timerId = setInterval((): void => {
+            try {
+              const dstSize: number = MediaConverter.fileSize(tmpPath);
+              onProgress(dstSize, srcSize, Date.now() - startMs);
+            } catch (e) {
+              // 输出文件还没建出来，跳过
+            }
+          }, 500);
+        }
+        logInfo(`mergeAudioVideo 开始: video=${videoPath} audio=${audioPath}`);
+        await bridge.merge(videoPath, audioPath, tmpPath);
+        const magic: string = MediaConverter.toHex(MediaConverter.readHead(tmpPath, 8));
+        const outputLower: string = outputPath.toLowerCase();
+        const ebml: boolean = magic.startsWith('1a45dfa3');
+        const ftyp: boolean = magic.length >= 16 &&
+          magic.substring(8, 16) === '66747970';
+        logInfo(`mergeAudioVideo 合成校验 magic=${magic} ebml=${ebml} ` +
+          `ftyp=${ftyp} output=${outputPath}`);
+        if ((outputLower.endsWith('.webm') || outputLower.endsWith('.mkv')) && !ebml) {
+          throw new Error(`合并容器与扩展名不一致 magic=${magic} output=${outputPath}`);
+        }
+        if ((outputLower.endsWith('.mp4') || outputLower.endsWith('.m4a') ||
+          outputLower.endsWith('.m4v')) && !ftyp) {
+          throw new Error(`合并容器与扩展名不一致 magic=${magic} output=${outputPath}`);
+        }
+        MediaConverter.publishTmpFile(tmpPath, outputPath);
+        logInfo(`mergeAudioVideo 完成: ${outputPath}`);
+        return outputPath;
+      } catch (e) {
+        MediaConverter.unlinkQuiet(tmpPath);
+        throw e as Error;
+      } finally {
+        if (timerId >= 0) {
+          clearInterval(timerId);
+        }
+      }
+    });
+  }
+
+  /** 本地清单引用文件总字节（防爆盘口径）：递归跟随子清单，URI 属性
+   * （init/key/map）去重计一次，分片行逐行计；读不到清单返回 0 降级。 */
+  private static localHlsReferencedBytes(m3u8Path: string): number {
+    return MediaConverter.localHlsBytesInner(m3u8Path, 0,
+      new Set<string>(), new Set<string>());
+  }
+
+  private static localHlsBytesInner(m3u8Path: string, depth: number,
+    visitedPlaylists: Set<string>, countedFiles: Set<string>): number {
+    const key: string = MediaConverter.normalizePath(m3u8Path);
+    if (depth > 2 || visitedPlaylists.has(key)) {
+      return 0;
     }
-    const srcSize: number = MediaConverter.fileSize(videoPath) + MediaConverter.fileSize(audioPath);
-    MediaConverter.ensureFreeSpaceForWrite(outputPath, srcSize, '音视频合并');
-    const startMs: number = Date.now();
-    let timerId = -1;
+    visitedPlaylists.add(key);
+    let text: string = '';
     try {
-      if (onProgress) {
-        timerId = setInterval(() => {
-          try {
-            const dstSize: number = MediaConverter.fileSize(outputPath);
-            onProgress(dstSize, srcSize, Date.now() - startMs);
-          } catch (e) {
-            // 输出文件还没建出来，跳过
+      const size: number = fs.statSync(m3u8Path).size;
+      if (size <= 0 || size > 16 * 1024 * 1024) {
+        return 0;
+      }
+      const file: fs.File = fs.openSync(m3u8Path, fs.OpenMode.READ_ONLY);
+      try {
+        const buf: ArrayBuffer = new ArrayBuffer(size);
+        let got: number = 0;
+        while (got < size) {
+          const chunk: ArrayBuffer = new ArrayBuffer(
+            Math.min(1024 * 1024, size - got));
+          const read: number = fs.readSync(file.fd, chunk,
+            { offset: got, length: chunk.byteLength });
+          if (read <= 0) {
+            break;
           }
-        }, 500);
+          new Uint8Array(buf, got, read).set(new Uint8Array(chunk, 0, read));
+          got += read;
+        }
+        text = new util.TextDecoder().decodeToString(new Uint8Array(buf, 0, got));
+      } finally {
+        fs.closeSync(file);
       }
-      logInfo(`mergeAudioVideo 开始: video=${videoPath} audio=${audioPath}`);
-      await bridge.merge(videoPath, audioPath, outputPath);
-      logInfo(`mergeAudioVideo 完成: ${outputPath}`);
-    } finally {
-      if (timerId >= 0) {
-        clearInterval(timerId);
-      }
+    } catch (e) {
+      logWarn(`本地清单空间预检读清单失败，降级放行: ${(e as Error).message}`);
+      return 0;
     }
-    return outputPath;
+    const slash: number = m3u8Path.lastIndexOf('/');
+    const dir: string = slash > 0 ? m3u8Path.substring(0, slash) : '';
+    let total: number = 0;
+    let refs: number = 0;
+    for (const rawLine of text.split('\n')) {
+      const line: string = rawLine.trim();
+      if (line.length === 0) {
+        continue;
+      }
+      if (refs > 100000) {
+        break;
+      }
+      if (line.startsWith('#')) {
+        const uriAt: number = line.indexOf('URI="');
+        if (uriAt >= 0) {
+          const rest: string = line.substring(uriAt + 5);
+          const end: number = rest.indexOf('"');
+          if (end > 0) {
+            refs++;
+            total += MediaConverter.localHlsRefBytes(dir, rest.substring(0, end),
+              depth, visitedPlaylists, countedFiles, true);
+          }
+        }
+        continue;
+      }
+      refs++;
+      total += MediaConverter.localHlsRefBytes(dir, line, depth,
+        visitedPlaylists, countedFiles, false);
+    }
+    return total;
+  }
+
+  private static localHlsRefBytes(dir: string, ref: string, depth: number,
+    visitedPlaylists: Set<string>, countedFiles: Set<string>,
+    isUriAttr: boolean): number {
+    let path: string = ref.trim();
+    const hashAt: number = path.indexOf('#');
+    if (hashAt >= 0) {
+      path = path.substring(0, hashAt);
+    }
+    const queryAt: number = path.indexOf('?');
+    if (queryAt >= 0) {
+      path = path.substring(0, queryAt);
+    }
+    if (path.length === 0 || path.startsWith('http://') ||
+      path.startsWith('https://') || path.startsWith('data:')) {
+      return 0;
+    }
+    try {
+      path = decodeURIComponent(path);
+    } catch (e) {
+      // 解码失败按原样用
+    }
+    const fullPath: string = path.startsWith('/') ? path : `${dir}/${path}`;
+    const normalized: string = MediaConverter.normalizePath(fullPath);
+    if (normalized.toLowerCase().endsWith('.m3u8')) {
+      return MediaConverter.localHlsBytesInner(fullPath, depth + 1,
+        visitedPlaylists, countedFiles);
+    }
+    if (isUriAttr) {
+      if (countedFiles.has(normalized)) {
+        return 0;
+      }
+      countedFiles.add(normalized);
+    }
+    return MediaConverter.fileSize(fullPath);
   }
 
   /**
@@ -783,27 +1089,33 @@ export class MediaConverter {
    * 固定实现；-allowed_extensions ALL 的等价处理在调用方——本地分片
    * 一律改名标准扩展（.ts/.m4s）落沙箱，HLS demuxer 不会因伪装扩展
    * 拒读。FFmpeg 不可用抛错，调用方回原失败口径。
+   * r751：按输出串行化 + 独占临时文件 + 发布；空间预检按清单实际引用
+   * 文件总字节（localHlsReferencedBytes），不再整目录求和。
    */
   static async remuxLocalHls(m3u8Path: string, outputPath: string): Promise<string> {
-    const bridge: FfmpegBridge | null = await MediaConverter.getFfmpeg();
-    if (!bridge) {
-      throw new Error('FFmpeg 不可用，无法走本地清单解密');
-    }
-    // r636：待处理总量=本地清单同目录分片总大小（清单本身只是索引）。
-    let segBytes: number = 0;
-    try {
-      const segDir: string = m3u8Path.substring(0, m3u8Path.lastIndexOf('/'));
-      for (const name of fs.listFileSync(segDir)) {
-        segBytes += MediaConverter.fileSize(`${segDir}/${name}`);
+    return await MediaConverter.withDstLock(outputPath, async (): Promise<string> => {
+      if (MediaConverter.isSamePath(m3u8Path, outputPath)) {
+        throw new Error('本地清单转封装输出与清单相同，已保留原文件');
       }
-    } catch (e) {
-      segBytes = 0;
-    }
-    MediaConverter.ensureFreeSpaceForWrite(outputPath, segBytes, '本地清单解密转封装');
-    logInfo(`remuxLocalHls 开始: ${m3u8Path} -> ${outputPath}`);
-    await MediaConverter.remuxWithProgress(bridge, m3u8Path, outputPath, undefined, 0, 0, true);
-    logInfo(`remuxLocalHls 完成: ${outputPath}`);
-    return outputPath;
+      const bridge: FfmpegBridge | null = await MediaConverter.getFfmpeg();
+      if (!bridge) {
+        throw new Error('FFmpeg 不可用，无法走本地清单解密');
+      }
+      const segBytes: number = MediaConverter.localHlsReferencedBytes(m3u8Path);
+      MediaConverter.ensureFreeSpaceForWrite(outputPath, segBytes, '本地清单解密转封装');
+      const tmpPath: string = MediaConverter.uniqueTmpPath(outputPath, '.tmp.mp4');
+      try {
+        logInfo(`remuxLocalHls 开始: ${m3u8Path} -> ${outputPath}`);
+        await MediaConverter.remuxWithProgress(bridge, m3u8Path, tmpPath,
+          undefined, 0, 0, true);
+        MediaConverter.publishTmpFile(tmpPath, outputPath);
+        logInfo(`remuxLocalHls 完成: ${outputPath}`);
+        return outputPath;
+      } catch (e) {
+        MediaConverter.unlinkQuiet(tmpPath);
+        throw e as Error;
+      }
+    });
   }
 
   /** FFmpeg 重封装（带输出文件大小轮询进度）。offset/maxBytes/faststart
@@ -845,10 +1157,12 @@ export class MediaConverter {
   }
 
   /** r636：合并/remux/转码落盘前防爆盘——输出所在分区可用空间须大于
-   * 待处理总大小*1.2（faststart 二次搬移/临时文件余量），不足抛明确
-   * 「存储空间不足（需清理约 XX MB）」拦截，绝不强写坏分片/半成品；
-   * statvfs 失败降级放行不误杀。调用方既有 catch 保留原文件口径不变。 */
-  static ensureFreeSpaceForWrite(outputPath: string, inputBytes: number, what: string): void {
+   * 待处理总大小*factor（默认 1.2，faststart 二次搬移/临时文件余量；
+   * 逆变换修复需修复文件+输出两份，传 2.2），不足抛明确「存储空间不足
+   * （需清理约 XX MB）」拦截，绝不强写坏分片/半成品；statvfs 失败降级
+   * 放行不误杀。调用方既有 catch 保留原文件口径不变。 */
+  static ensureFreeSpaceForWrite(outputPath: string, inputBytes: number, what: string,
+    factor: number = 1.2): void {
     if (inputBytes <= 0 || outputPath.length === 0) {
       return;
     }
@@ -864,13 +1178,13 @@ export class MediaConverter {
     if (!Number.isFinite(freeBytes) || freeBytes < 0) {
       return;
     }
-    const need: number = Math.floor(inputBytes * 1.2);
+    const need: number = Math.floor(inputBytes * factor);
     if (freeBytes > need) {
       return;
     }
     const cleanMb: number = Math.ceil((need - freeBytes) / (1024 * 1024));
     throw new Error(`存储空间不足（需清理约 ${cleanMb} MB）：${what}需约 ` +
-      `${Math.ceil(need / (1024 * 1024))} MB（含 20% 安全余量），` +
+      `${Math.ceil(need / (1024 * 1024))} MB（含安全余量），` +
       `当前可用 ${Math.floor(freeBytes / (1024 * 1024))} MB`);
   }
 
@@ -893,7 +1207,7 @@ export class MediaConverter {
       } catch (e) {
         lastErr = e as Error;
         logWarn(`transcodeToH264Aac 第${attempt + 1}次失败: ${lastErr.message}`);
-        if (lastErr.message.indexOf('died') < 0 && lastErr.message.indexOf('Service') < 0) {
+        if (lastErr.message.toLowerCase().indexOf('died') < 0) {
           throw lastErr;
         }
         if (attempt < 2) {
@@ -906,25 +1220,45 @@ export class MediaConverter {
     throw lastErr;
   }
 
+  /** 系统转码入口：按目标串行化，内部走独占临时文件 + 发布。 */
   private static async transcode(srcPath: string, dstPath: string, audioOnly: boolean,
     onProgress?: TranscodeProgress): Promise<string> {
-    // r636：打开 dst 即 TRUNC，防爆盘必须在开文件之前。
+    return await MediaConverter.withDstLock(dstPath, async (): Promise<string> => {
+      return await MediaConverter.transcodeInner(srcPath, dstPath, audioOnly, onProgress);
+    });
+  }
+
+  private static async transcodeInner(srcPath: string, dstPath: string,
+    audioOnly: boolean, onProgress?: TranscodeProgress): Promise<string> {
+    if (MediaConverter.isSamePath(srcPath, dstPath)) {
+      // 打开 dst 即 TRUNC，同文件转码会清空原文件，直接拒绝
+      throw new Error('转码目标与源文件相同，已保留原文件');
+    }
+    // r636：打开输出即 TRUNC，防爆盘必须在开文件之前。
     MediaConverter.ensureFreeSpaceForWrite(dstPath, MediaConverter.fileSize(srcPath),
       audioOnly ? '提取音频' : '系统转码');
-    const srcFile: fs.File = fs.openSync(srcPath, fs.OpenMode.READ_ONLY);
-    const dstFile: fs.File = fs.openSync(dstPath, fs.OpenMode.CREATE | fs.OpenMode.READ_WRITE | fs.OpenMode.TRUNC);
-    const transcoder: media.AVTranscoder = await media.createAVTranscoder();
-    let srcSize = 0;
+    const tmpPath: string = MediaConverter.uniqueTmpPath(dstPath,
+      MediaConverter.tmpOutputSuffix(dstPath, audioOnly ? '.m4a' : '.mp4'));
+    let srcFile: fs.File | null = null;
+    let dstFile: fs.File | null = null;
+    let transcoder: media.AVTranscoder | null = null;
+    let srcSize: number = 0;
     try {
       srcSize = fs.statSync(srcPath).size;
     } catch (e) {
       srcSize = 0;
     }
     const startMs: number = Date.now();
-    let timerId = -1;
+    let timerId: number = -1;
+    let failure: Error | null = null;
     try {
-      transcoder.fdSrc = { fd: srcFile.fd };
-      transcoder.fdDst = dstFile.fd;
+      srcFile = fs.openSync(srcPath, fs.OpenMode.READ_ONLY);
+      transcoder = await media.createAVTranscoder();
+      dstFile = fs.openSync(tmpPath,
+        fs.OpenMode.CREATE | fs.OpenMode.READ_WRITE | fs.OpenMode.TRUNC);
+      const tc: media.AVTranscoder = transcoder;
+      tc.fdSrc = { fd: srcFile.fd };
+      tc.fdDst = dstFile.fd;
       const config: media.AVTranscoderConfig = {
         fileFormat: media.ContainerFormatType.CFT_MPEG_4,
         audioCodec: media.CodecMimeType.AUDIO_AAC,
@@ -935,21 +1269,25 @@ export class MediaConverter {
         // 2 Mbps：手机端重新编码 4 Mbps 会长时间满载（明显发热），2 Mbps 在手机屏幕上画质差别很小
         config.videoBitrate = 2000000;
       }
-      await transcoder.prepare(config);
-      const done: Promise<void> = new Promise<void>((resolve: (v: void) => void, reject: (e: Error) => void) => {
-        transcoder.on('complete', () => {
-          resolve();
+      await tc.prepare(config);
+      const done: Promise<void> = new Promise<void>(
+        (resolve: (v: void) => void, reject: (e: Error) => void): void => {
+          tc.on('complete', (): void => {
+            resolve();
+          });
+          tc.on('error', (err: BusinessError): void => {
+            reject(new Error(`转码失败: ${err.message}`));
+          });
         });
-        transcoder.on('error', (err: BusinessError) => {
-          reject(new Error(`转码失败: ${err.message}`));
-        });
+      // 提前挂 catch 防 start 失败时 done 的 rejection 无人处理
+      done.catch((): void => {
       });
-      await transcoder.start();
+      await tc.start();
       // 每 500ms 读一次输出文件大小，推给调用方显示进度
       if (onProgress) {
-        timerId = setInterval(() => {
+        timerId = setInterval((): void => {
           try {
-            const dstSize: number = fs.statSync(dstPath).size;
+            const dstSize: number = fs.statSync(tmpPath).size;
             onProgress(dstSize, srcSize, Date.now() - startMs);
           } catch (e) {
             // 读不到就跳过这一次
@@ -957,19 +1295,51 @@ export class MediaConverter {
         }, 500);
       }
       await done;
-      logInfo(`转码完成: ${srcPath} -> ${dstPath}`);
-      return dstPath;
     } catch (e) {
-      const msg: string = (e as Error).message;
-      logWarn(`转码失败: ${msg}`);
-      throw new Error(msg);
+      failure = e instanceof Error ? e : new Error((e as Error).message);
+      logWarn(`转码失败: ${failure.message}`);
     } finally {
+      // 各资源独立清理：release/关闭失败不中断后续清理、不覆盖原始异常
       if (timerId >= 0) {
         clearInterval(timerId);
       }
-      await transcoder.release();
-      fs.closeSync(srcFile);
-      fs.closeSync(dstFile);
+      if (transcoder !== null) {
+        try {
+          await transcoder.release();
+        } catch (e) {
+          logWarn(`transcoder.release 失败: ${(e as Error).message}`);
+        }
+      }
+      if (srcFile !== null) {
+        try {
+          fs.closeSync(srcFile);
+        } catch (e) {
+          // 忽略
+        }
+      }
+      if (dstFile !== null) {
+        try {
+          fs.closeSync(dstFile);
+        } catch (e) {
+          logWarn(`转码输出文件关闭失败: ${(e as Error).message}`);
+          if (failure === null) {
+            failure = e instanceof Error ? e : new Error((e as Error).message);
+          }
+        }
+      }
     }
+    if (failure !== null) {
+      MediaConverter.unlinkQuiet(tmpPath);
+      throw failure;
+    }
+    try {
+      MediaConverter.publishTmpFile(tmpPath, dstPath);
+    } catch (e) {
+      MediaConverter.unlinkQuiet(tmpPath);
+      logWarn(`转码成品发布失败: ${(e as Error).message}`);
+      throw e as Error;
+    }
+    logInfo(`转码完成: ${srcPath} -> ${dstPath}`);
+    return dstPath;
   }
 }

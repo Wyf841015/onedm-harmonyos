@@ -11,6 +11,8 @@ import fs from '@ohos.file.fs';
 import http from '@ohos.net.http';
 import util from '@ohos.util';
 import { logInfo, logWarn } from '../utils/Logger';
+import { hostnameOf, hostMatchesSuffix, isSensitiveHeaderName } from '../utils/UrlUtils';
+import { writeTextFully } from '../utils/FsIo';
 
 /** 站点覆盖规则：按域名匹配，stripCsp 开主文档 CSP 剥离，extraHeaders 合并入
  * 下载请求头快照（不覆盖已有头、永不覆盖 Cookie），customJs 页面加载后 IIFE 执行 */
@@ -34,11 +36,15 @@ export interface SniffRules {
 
 /** 远程规则源（可改）：主源 GitHub raw，镜像 jsDelivr 国内可达 */
 const REMOTE_RULE_SOURCES: string[] = [
-  'https://raw.githubusercontent.com/zuoshuo3/onedm-harmonyos/master/rules/sniff-rules.json',
-  'https://cdn.jsdelivr.net/gh/zuoshuo3/onedm-harmonyos@master/rules/sniff-rules.json'
+  'https://cdn.jsdelivr.net/gh/zuoshuo3/onedm-harmonyos@master/rules/sniff-rules.json',
+  'https://raw.githubusercontent.com/zuoshuo3/onedm-harmonyos/master/rules/sniff-rules.json'
 ];
-/** 热更新单源超时（毫秒） */
-const REMOTE_TIMEOUT_MS: number = 5000;
+/** 热更新单源超时（毫秒）：与 REMOTE_RULE_SOURCES 同序，
+ * raw 源在国内网络常连接超时，缩短且不重试，避免拖住判定 */
+const REMOTE_TIMEOUTS_MS: number[] = [15000, 8000];
+/** 各源是否重试一次（同序） */
+const REMOTE_RETRY: boolean[] = [true, false];
+const REMOTE_RETRY_DELAY_MS: number = 1000;
 /** 规则文件大小上限：防云端误传大文件/二进制进内存与沙箱 */
 const MAX_RULE_BYTES: number = 256 * 1024;
 const MAX_LIST_ITEMS: number = 200;
@@ -60,11 +66,22 @@ const FALLBACK_RULES: SniffRules = {
   siteOverrides: []
 };
 
+interface SniffFetchResult {
+  source: string;
+  ok: boolean;
+  text: string;
+  stage: string;
+  code: number;
+  costMs: number;
+  retryable: boolean;
+}
+
 export class SniffRuleManager {
   private static instance: SniffRuleManager | null = null;
   private rules: SniffRules = FALLBACK_RULES;
   private cachePath: string = '';
   private initialized: boolean = false;
+  private refreshing: boolean = false;
 
   static getInstance(): SniffRuleManager {
     if (!SniffRuleManager.instance) {
@@ -84,26 +101,28 @@ export class SniffRuleManager {
     this.initialized = true;
     try {
       this.cachePath = `${context.filesDir}/sniff-rules.json`;
-      // 1) 沙箱缓存（上次热更新落盘的）：合法且 version 不低于兜底才用
+      // 沙箱缓存与内置 rawfile 分别校验，选 version 最高的有效规则，
+      // 避免应用升级后旧缓存长期遮蔽随包更新的内置规则
       const cached: SniffRules | null = this.readCacheSync();
-      if (cached && cached.version >= this.rules.version) {
+      const bundled: SniffRules | null = this.readRawfileSync(context);
+      if (bundled && bundled.version >= this.rules.version &&
+        (!cached || bundled.version >= cached.version)) {
+        this.rules = bundled;
+        logInfo(`嗅探规则载入内置 rawfile v${bundled.version}`);
+      } else if (cached && cached.version >= this.rules.version) {
         this.rules = cached;
         logInfo(`嗅探规则载入沙箱缓存 v${cached.version}`);
       } else {
-        // 2) 内置 rawfile
-        const bundled: SniffRules | null = this.readRawfileSync(context);
-        if (bundled && bundled.version >= this.rules.version) {
-          this.rules = bundled;
-          logInfo(`嗅探规则载入内置 rawfile v${bundled.version}`);
-        } else {
-          logInfo(`嗅探规则使用代码内兜底 v${this.rules.version}`);
-        }
+        logInfo(`嗅探规则使用代码内兜底 v${this.rules.version}`);
       }
     } catch (e) {
       logWarn(`嗅探规则本地载入异常，沿用兜底: ${(e as Error).message}`);
     }
-    // 3) 后台热更新（fire-and-forget，失败静默沿用本地）
-    this.refreshRemote().catch(() => {});
+    // 后台热更新延迟启动，不抢首帧/启动关键路径
+    setTimeout(() => {
+      this.refreshRemote().catch((): void => {
+      });
+    }, 8000);
   }
 
   getRules(): SniffRules {
@@ -190,7 +209,7 @@ export class SniffRuleManager {
     let added: number = 0;
     for (const k of extraKeys) {
       const lk: string = k.toLowerCase();
-      if (lk === 'cookie' || existing.has(lk)) {
+      if (existing.has(lk) || SniffRuleManager.isBlockedExtraHeader(lk)) {
         continue;
       }
       headers[k] = ov.extraHeaders[k];
@@ -211,7 +230,7 @@ export class SniffRuleManager {
         return null;
       }
       const text: string = fs.readTextSync(this.cachePath);
-      return SniffRuleManager.validate(text);
+      return SniffRuleManager.validateUntrusted(text);
     } catch (e) {
       logWarn(`嗅探规则沙箱缓存读取失败，忽略: ${(e as Error).message}`);
       return null;
@@ -232,31 +251,56 @@ export class SniffRuleManager {
   // ---------- 远程热更新 ----------
 
   private async refreshRemote(): Promise<void> {
-    for (const source of REMOTE_RULE_SOURCES) {
-      try {
-        const text: string = await SniffRuleManager.fetchWithTimeout(source, REMOTE_TIMEOUT_MS);
-        const remote: SniffRules | null = SniffRuleManager.validate(text);
-        if (!remote) {
-          logWarn(`嗅探规则远程校验不通过，丢弃该源: ${source}`);
-          continue;
+    if (this.refreshing) {
+      return;
+    }
+    this.refreshing = true;
+    // 双源并行、先到先采用：任一源先成功且 version 高于当前规则立即生效，
+    // 不等另一源（raw 源常 15 秒超时+重试，曾让热更新白等约 30 秒）；
+    // 另一源迟到若 version 更高再更新，不高于已采用则忽略；都失败沿用本地。
+    let settled: number = 0;
+    let adopted: boolean = false;
+    let sawCandidate: boolean = false;
+    const onSettled = (): void => {
+      settled++;
+      if (settled >= REMOTE_RULE_SOURCES.length) {
+        this.refreshing = false;
+        if (!adopted && !sawCandidate) {
+          logWarn('嗅探规则远程双源均未取得有效规则，沿用本地');
         }
-        if (remote.version <= this.rules.version) {
-          // r638：主源陈旧（200 但版本不高于本地）不直接收工，继续探测镜像源，
-          // 取两者中 version 更高的有效规则——主源 CDN 缓存未刷新时镜像可能已更新
-          logInfo(`嗅探规则远程 v${remote.version} 不高于本地 v${this.rules.version}，继续探测下一源`);
-          continue;
-        }
-        // 先落沙箱再热切换：写失败不切换内存，避免重启后版本回退不一致
-        if (!this.writeCacheSync(text)) {
-          logWarn('嗅探规则沙箱写入失败，本次不热切换');
-          return;
-        }
-        this.rules = remote;
-        logInfo(`嗅探规则热更新成功 v${remote.version}（源 ${source}）`);
-        return;
-      } catch (e) {
-        logWarn(`嗅探规则远程拉取失败，试下一源: ${source} - ${(e as Error).message}`);
       }
+    };
+    for (let i: number = 0; i < REMOTE_RULE_SOURCES.length; i++) {
+      const source: string = REMOTE_RULE_SOURCES[i];
+      const timeoutMs: number = REMOTE_TIMEOUTS_MS[i] ?? 15000;
+      const retry: boolean = REMOTE_RETRY[i] ?? false;
+      SniffRuleManager.fetchWithRetry(source, timeoutMs, retry)
+        .then((result: SniffFetchResult): void => {
+          if (result.ok) {
+            const remote: SniffRules | null =
+              SniffRuleManager.validateUntrusted(result.text);
+            if (!remote) {
+              logWarn(`嗅探规则远程校验不通过，丢弃该源: ${result.source}`);
+            } else {
+              sawCandidate = true;
+              logInfo(`嗅探规则远程候选 v${remote.version}（源 ${result.source}，${result.costMs}ms）`);
+              if (remote.version <= this.rules.version) {
+                logInfo(`嗅探规则候选 v${remote.version} 不高于当前 v${this.rules.version}，忽略（源 ${result.source}）`);
+              } else if (!this.writeCacheSync(JSON.stringify(remote))) {
+                // 先落沙箱再热切换：写失败不切换内存
+                logWarn('嗅探规则沙箱写入失败，本次不热切换');
+              } else {
+                this.rules = remote;
+                adopted = true;
+                logInfo(`嗅探规则热更新成功 v${remote.version}（先到先采用，源 ${result.source}，耗时 ${result.costMs}ms）`);
+              }
+            }
+          }
+          onSettled();
+        })
+        .catch((): void => {
+          onSettled();
+        });
     }
   }
 
@@ -266,7 +310,7 @@ export class SniffRuleManager {
       const file: fs.File = fs.openSync(tmpPath,
         fs.OpenMode.CREATE | fs.OpenMode.WRITE_ONLY | fs.OpenMode.TRUNC);
       try {
-        fs.writeSync(file.fd, text);
+        writeTextFully(file.fd, text);
       } finally {
         fs.closeSync(file);
       }
@@ -278,34 +322,156 @@ export class SniffRuleManager {
     }
   }
 
-  private static fetchWithTimeout(url: string, timeoutMs: number): Promise<string> {
-    return new Promise<string>((resolve: (v: string) => void, reject: (e: Error) => void) => {
-      const request: http.HttpRequest = http.createHttp();
-      request.request(url, {
-        method: http.RequestMethod.GET,
-        expectDataType: http.HttpDataType.STRING,
-        connectTimeout: timeoutMs,
-        readTimeout: timeoutMs
-      }).then((response: http.HttpResponse) => {
-        try {
-          if (response.responseCode !== 200) {
-            reject(new Error(`HTTP ${response.responseCode}`));
-            return;
-          }
-          const text: string = response.result as string;
-          if (text.length > MAX_RULE_BYTES) {
-            reject(new Error('规则文件超大小上限'));
-            return;
-          }
-          resolve(text);
-        } finally {
-          request.destroy();
-        }
-      }).catch((e: Error) => {
-        request.destroy();
-        reject(e);
-      });
+  private static async fetchWithRetry(url: string,
+    timeoutMs: number, allowRetry: boolean): Promise<SniffFetchResult> {
+    const first: SniffFetchResult = await SniffRuleManager.fetchOnce(url, timeoutMs);
+    logInfo(`嗅探规则拉取 src=${url} attempt=1 ok=${first.ok} stage=${first.stage} ` +
+      `code=${first.code} costMs=${first.costMs}`);
+    if (first.ok || !first.retryable || !allowRetry) {
+      return first;
+    }
+    await new Promise<void>((resolve: () => void) => {
+      setTimeout(resolve, REMOTE_RETRY_DELAY_MS);
     });
+    const second: SniffFetchResult = await SniffRuleManager.fetchOnce(url, timeoutMs);
+    logInfo(`嗅探规则拉取 src=${url} attempt=2 ok=${second.ok} stage=${second.stage} ` +
+      `code=${second.code} costMs=${second.costMs}`);
+    return second;
+  }
+
+  /**
+   * 流式拉取规则：响应头先查 Content-Length、数据块累计超上限立即中止，
+   * 完整响应不先进内存才判大小（上限 MAX_RULE_BYTES）。
+   */
+  private static fetchOnce(url: string, timeoutMs: number): Promise<SniffFetchResult> {
+    const startedAt: number = Date.now();
+    return new Promise<SniffFetchResult>(
+      (resolve: (v: SniffFetchResult) => void) => {
+        const request: http.HttpRequest = http.createHttp();
+        const buffer: Uint8Array = new Uint8Array(MAX_RULE_BYTES);
+        let received: number = 0;
+        let headersReceived: boolean = false;
+        let settled: boolean = false;
+        const cleanup = (): void => {
+          try {
+            request.off('headersReceive', onHeaders);
+          } catch (e) {
+            // 忽略
+          }
+          try {
+            request.off('dataReceive', onData);
+          } catch (e) {
+            // 忽略
+          }
+          request.destroy();
+        };
+        const fail = (stage: string, code: number, retryable: boolean): void => {
+          if (settled) {
+            return;
+          }
+          settled = true;
+          resolve({
+            source: url, ok: false, text: '', stage: stage, code: code,
+            costMs: Date.now() - startedAt, retryable: retryable
+          });
+          cleanup();
+        };
+        const onHeaders = (header: Object): void => {
+          if (settled) {
+            return;
+          }
+          headersReceived = true;
+          let statusLine: string = '';
+          let contentLength: number = -1;
+          const raw: Record<string, Object> = header as Record<string, Object>;
+          for (const key of Object.keys(raw)) {
+            const lk: string = key.toLowerCase();
+            if (lk === 'status-line') {
+              statusLine = `${raw[key]}`;
+            } else if (lk === 'content-length') {
+              contentLength = Number(`${raw[key]}`);
+            }
+          }
+          // 重定向中间响应不判定，等最终响应头
+          if (/(^|\s)3\d{2}(\s|$)/.test(statusLine)) {
+            return;
+          }
+          if (contentLength > MAX_RULE_BYTES) {
+            fail('oversize', 0, false);
+          }
+        };
+        const onData = (data: ArrayBuffer): void => {
+          if (settled) {
+            return;
+          }
+          if (data.byteLength > MAX_RULE_BYTES - received) {
+            fail('oversize', 0, false);
+            return;
+          }
+          buffer.set(new Uint8Array(data), received);
+          received += data.byteLength;
+        };
+        request.on('headersReceive', onHeaders);
+        request.on('dataReceive', onData);
+        request.requestInStream(url, {
+          method: http.RequestMethod.GET,
+          header: { 'Accept-Encoding': 'identity' },
+          expectDataType: http.HttpDataType.ARRAY_BUFFER,
+          connectTimeout: timeoutMs,
+          readTimeout: timeoutMs
+        }).then((code: number) => {
+          if (settled) {
+            return;
+          }
+          if (code !== 200) {
+            fail('http', code, code === 408 || code === 429 || code >= 500);
+            return;
+          }
+          settled = true;
+          const text: string = new util.TextDecoder()
+            .decodeToString(buffer.subarray(0, received));
+          resolve({
+            source: url, ok: true, text: text, stage: 'ok', code: 200,
+            costMs: Date.now() - startedAt, retryable: false
+          });
+          cleanup();
+        }).catch((e: Error) => {
+          const rec: Record<string, Object> = e as Object as Record<string, Object>;
+          const code: number = typeof rec['code'] === 'number' ?
+            rec['code'] as number : 0;
+          fail(SniffRuleManager.classifyStage(code, e.message ?? '', headersReceived),
+            code, true);
+        });
+      });
+  }
+
+  /** 拉取失败阶段分类（日志/重试口径） */
+  private static classifyStage(code: number, message: string,
+    headersReceived: boolean): string {
+    if (code === 2300006) {
+      return 'dns';
+    }
+    if (code === 2300007) {
+      return 'connect';
+    }
+    if (code === 2300035) {
+      return 'tls';
+    }
+    const m: string = (message ?? '').toLowerCase();
+    if (code === 2300028 || m.includes('timeout') || m.includes('timed out')) {
+      return headersReceived ? 'timeout-read' : 'timeout-connect';
+    }
+    if (m.includes('resolve') || m.includes('dns') || m.includes('host')) {
+      return 'dns';
+    }
+    if (m.includes('ssl') || m.includes('tls') || m.includes('certificate')) {
+      return 'tls';
+    }
+    if (m.includes('connect') || m.includes('refused') || m.includes('reset') ||
+      m.includes('unreachable') || m.includes('network')) {
+      return 'connect';
+    }
+    return headersReceived ? 'read' : 'unknown';
   }
 
   // ---------- 校验（云端损坏隔离核心） ----------
@@ -316,7 +482,8 @@ export class SniffRuleManager {
    */
   static validate(text: string): SniffRules | null {
     try {
-      if (!text || text.trim().length === 0 || text.length > MAX_RULE_BYTES) {
+      if (!text || text.trim().length === 0 ||
+        new util.TextEncoder().encodeInto(text).byteLength > MAX_RULE_BYTES) {
         return null;
       }
       const root: Record<string, Object> | null =
@@ -326,6 +493,7 @@ export class SniffRuleManager {
       }
       const version: Object = root['version'];
       if (typeof version !== 'number' || (version as number) <= 0 ||
+        (version as number) > 1000000 ||
         Math.floor(version as number) !== (version as number)) {
         return null;
       }
@@ -344,11 +512,10 @@ export class SniffRuleManager {
         (bodyScanRegex as string).length > MAX_REGEX_LEN) {
         return null;
       }
-      // 正则预编译：非法正则抛错 → 整包丢弃；adBlockPatterns 同样预编译防坏词
+      // bodyScanRegex 预编译：非法正则抛错 → 整包丢弃。
+      // adBlockPatterns 运行时是子串匹配，不按正则校验（合法字面关键词
+      // 含未配对括号不应导致整包被拒）
       new RegExp(bodyScanRegex as string, 'gi');
-      for (const pat of adBlockPatterns) {
-        new RegExp(pat, 'i');
-      }
       const minDur: Object = root['minMainVideoDurationSec'];
       if (typeof minDur !== 'number' || (minDur as number) < 0 || (minDur as number) > 3600) {
         return null;
@@ -371,6 +538,42 @@ export class SniffRuleManager {
     } catch (e) {
       return null;
     }
+  }
+
+  /**
+   * 不可信来源（远程/沙箱缓存）校验：全量校验后剥离敏感字段——
+   * customJs 清空、stripCsp 关闭、extraHeaders 只留非敏感头。
+   * 规则源/镜像失陷也不能下发任意脚本或关 CSP（无签名通道的硬隔离）。
+   */
+  static validateUntrusted(text: string): SniffRules | null {
+    const rules: SniffRules | null = SniffRuleManager.validate(text);
+    if (!rules) {
+      return null;
+    }
+    for (const ov of rules.siteOverrides) {
+      ov.customJs = '';
+      ov.stripCsp = false;
+      const kept: Record<string, string> = {};
+      for (const k of Object.keys(ov.extraHeaders)) {
+        if (!SniffRuleManager.isBlockedExtraHeader(k.trim().toLowerCase())) {
+          kept[k] = ov.extraHeaders[k];
+        }
+      }
+      ov.extraHeaders = kept;
+    }
+    return rules;
+  }
+
+  /** extraHeaders 禁止项：凭据类 + 逐跳/长度/来源类头 */
+  private static isBlockedExtraHeader(name: string): boolean {
+    if (isSensitiveHeaderName(name)) {
+      return true;
+    }
+    return name === 'host' || name === 'range' || name === 'if-range' ||
+      name === 'content-length' || name === 'connection' ||
+      name === 'accept-encoding' || name === 'referer' || name === 'origin' ||
+      name === 'proxy-connection' || name === 'te' || name === 'trailer' ||
+      name === 'transfer-encoding' || name === 'upgrade';
   }
 
   private static parseOverrides(value: Object): SniffSiteOverride[] | null {
@@ -447,29 +650,32 @@ export class SniffRuleManager {
   }
 
   private static hostOf(url: string): string {
-    try {
-      const parts: string[] = url.split('/');
-      if (parts.length >= 3) {
-        return parts[2].split(':')[0].toLowerCase();
-      }
-    } catch (e) {
-      // 忽略
-    }
-    return '';
+    // 严格主机名解析：用户信息/端口/IPv6 不会被误认成受信站点
+    return hostnameOf(url);
   }
 
   private static hostMatches(host: string, pattern: string): boolean {
-    if (pattern.length === 0) {
+    let h: string = host;
+    let pat: string = pattern;
+    if (h.endsWith('.')) {
+      h = h.substring(0, h.length - 1);
+    }
+    if (pat.endsWith('.')) {
+      pat = pat.substring(0, pat.length - 1);
+    }
+    if (h.length === 0 || pat.length === 0) {
       return false;
     }
-    if (pattern.startsWith('*.')) {
-      const suffix: string = pattern.substring(1);
-      return host.endsWith(suffix) && host.length > suffix.length;
+    if (pat.startsWith('*.')) {
+      const suffix: string = pat.substring(2);
+      if (suffix.length > 0 && suffix.indexOf('*') < 0) {
+        return h !== suffix && hostMatchesSuffix(h, suffix);
+      }
+      return false;
     }
-    if (pattern.includes('*')) {
-      const cleaned: string = pattern.replace(/\*/g, '');
-      return cleaned.length > 0 && host.includes(cleaned);
+    if (pat.indexOf('*') >= 0) {
+      return false;
     }
-    return host === pattern || host.endsWith(`.${pattern}`);
+    return hostMatchesSuffix(h, pat);
   }
 }

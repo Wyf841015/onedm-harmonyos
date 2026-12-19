@@ -29,6 +29,10 @@ export class DownloadNotifier {
   /** 任务 ID → 通知 ID */
   private notificationIds: Map<string, number> = new Map<string, number>();
   private nextId: number = NOTIFICATION_ID_BASE;
+  /** 发布代次（任务 ID → 最新发布序号）：cancel 删除代次，publish 在异步
+   * 创建 WantAgent 后校验代次仍为自己才真正发布，防旧进度通知复活 */
+  private publishGenerations: Map<string, number> = new Map<string, number>();
+  private publishSeq: number = 0;
   /** 通知授权状态：null = 还没查过 */
   private authorized: boolean | null = null;
   /** 已经提示过“通知没授权”的用户，避免每次下载都弹 */
@@ -210,11 +214,12 @@ export class DownloadNotifier {
   /** 取消某任务的通知 */
   async cancel(taskId: string): Promise<void> {
     const id: number | undefined = this.notificationIds.get(taskId);
+    // 先删发布代次：在途 publish 异步返回后校验不过，不会把已取消的通知再发出来
+    this.publishGenerations.delete(taskId);
+    this.notificationIds.delete(taskId);
+    this.lastUpdate.delete(taskId);
+    this.lastPercent.delete(taskId);
     if (id === undefined) {
-      // 进度合并进系统实况窗时无自有通知 id，但节流/单调状态仍须清，
-      // 否则转码/重下阶段的百分比会被上一阶段高位钳住。
-      this.lastUpdate.delete(taskId);
-      this.lastPercent.delete(taskId);
       return;
     }
     try {
@@ -222,9 +227,6 @@ export class DownloadNotifier {
     } catch (e) {
       // 忽略：通知可能已被系统清掉
     }
-    this.notificationIds.delete(taskId);
-    this.lastUpdate.delete(taskId);
-    this.lastPercent.delete(taskId);
   }
 
   /**
@@ -359,6 +361,7 @@ export class DownloadNotifier {
           this.liveViewMode = mode;
         }
         this.liveViewFailStreak = 0;
+        this.liveViewNextRetryAt = 0;
         return;
       } catch (e) {
         if (mode === 2) {
@@ -374,10 +377,19 @@ export class DownloadNotifier {
               `progress=${liveView.progress ? `${liveView.progress.currentValue}/${liveView.progress.maxValue}` : '无'} ` +
               `isOngoing=true template=${request.template ? '有' : '无'}`);
           }
-          // r592：首次全模式失败立即降级——本会话不再重试实况窗进度
-          // 更新，避免刷屏；长时任务保活/释放不受影响。
-          this.liveViewDisabledThisSession = true;
-          logWarn(`更新系统长时任务通知进度失败，本会话停发进度更新（保活不受影响）: ${(e as Error).message}`);
+          // 只有确定不可恢复的参数错误才本会话停发；临时系统故障递增
+          // 失败计数并指数退避重试（60s 起、封顶 300s），不永久停发。
+          this.liveViewFailStreak++;
+          const backoffMs: number = Math.min(300000,
+            60000 * Math.pow(2, Math.min(this.liveViewFailStreak - 1, 3)));
+          this.liveViewNextRetryAt = Date.now() + backoffMs;
+          const errMsg: string = (e as Error).message ?? '';
+          if (/\binvalid\s+parameters?\b/i.test(errMsg)) {
+            this.liveViewDisabledThisSession = true;
+            logWarn(`更新系统长时任务通知进度参数无效，本会话停发进度更新（保活不受影响）: ${errMsg}`);
+          } else {
+            logWarn(`更新系统长时任务通知进度失败，${backoffMs / 1000}秒后重试: ${errMsg}`);
+          }
         }
       }
     }
@@ -385,6 +397,8 @@ export class DownloadNotifier {
 
   private async publish(taskId: string, title: string, text: string, ongoing: boolean,
     playSound: boolean = false, action: string = '', progressPercent: number = -1): Promise<void> {
+    const generation: number = ++this.publishSeq;
+    this.publishGenerations.set(taskId, generation);
     let id: number | undefined = this.notificationIds.get(taskId);
     if (id === undefined) {
       id = this.nextId++;
@@ -465,6 +479,12 @@ export class DownloadNotifier {
       } catch (e) {
         logWarn(`创建通知 WantAgent 失败（通知照发，点击将无动作）: ${(e as Error).message}`);
       }
+    }
+    // 异步创建 WantAgent 期间任务可能已完成并取消通知：代次或通知 id
+    // 已变说明本次发布已过期，丢弃，避免常驻通知无法撤销地复活
+    if (this.publishGenerations.get(taskId) !== generation ||
+      this.notificationIds.get(taskId) !== id) {
+      return;
     }
     try {
       await notificationManager.publish(request);

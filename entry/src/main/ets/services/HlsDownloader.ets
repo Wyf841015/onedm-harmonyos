@@ -151,8 +151,9 @@ import { CdpPassiveSniffer, PassiveSegmentInfo, DiagTakeoverVerdict, SniffWaitSn
 import { BrowserGateHosts } from './BrowserGateHosts';
 import { SniffHost } from './SniffHost';
 import { MediaConverter } from './MediaConverter';
-import { resolveUrl } from '../utils/UrlUtils';
-import { logInfo, logWarn } from '../utils/Logger';
+import { resolveUrl, sameSiteUrl, hostnameOf } from '../utils/UrlUtils';
+import { readFullyExact, writeFully, writeTextFully } from '../utils/FsIo';
+import { logInfo, logWarn, redactUrlForLog } from '../utils/Logger';
 
 /** 一个 HLS 分片 */
 class HlsSegment {
@@ -185,10 +186,14 @@ function parseByteRangeSpec(byteRange: string): ByteRangeSpec | null {
   if (byteRange.length === 0) {
     return null;
   }
+  if (!/^\d+(@\d+)?$/.test(byteRange)) {
+    return null;
+  }
   const parts: string[] = byteRange.split('@');
-  const length: number = parseInt(parts[0], 10);
-  const start: number = parts.length > 1 ? parseInt(parts[1], 10) : 0;
-  if (isNaN(length) || isNaN(start) || length <= 0 || start < 0) {
+  const length: number = Number(parts[0]);
+  const start: number = parts.length > 1 ? Number(parts[1]) : 0;
+  if (!Number.isSafeInteger(length) || !Number.isSafeInteger(start) ||
+    length <= 0 || start < 0) {
     return null;
   }
   const spec: ByteRangeSpec = { start: start, length: length };
@@ -207,7 +212,11 @@ interface TsStripResult {
  * i=0 真 TS 零改动；找不到不裁（防误伤 fMP4/加密片，调用方另限
  * TS 路径）；找到裁掉前 i 字节。分片太短（<377B）无法验证周期，不裁。 */
 function stripTsDisguiseHeader(data: Uint8Array): TsStripResult {
-  if (data.byteLength < 377 || data[0] === 0x47) {
+  if (data.byteLength < 377) {
+    const keep: TsStripResult = { data: data, stripped: 0 };
+    return keep;
+  }
+  if (data[0] === 0x47 && data[188] === 0x47 && data[376] === 0x47) {
     const keep: TsStripResult = { data: data, stripped: 0 };
     return keep;
   }
@@ -232,6 +241,7 @@ interface TsSpan {
 /** r189 M-31：TS 里的一个 PES 包（加密载荷 spans 拼起来是一段 CTR 流） */
 interface TsPesPacket {
   pid: number;
+  streamId: number;
   spans: TsSpan[];
   /** 本 PES 包在该 PID 里的序号（IV 递增用） */
   index: number;
@@ -253,6 +263,8 @@ interface Fmp4Sample {
   iv: Uint8Array;
   /** 子样本加密分段：[clear 字节数, encrypted 字节数]；空 = 整样本加密 */
   subsamples: Fmp4Subsample[];
+  trackId: number;
+  hasExplicitIv: boolean;
 }
 
 /** r188 M-31：fMP4 盒子（size + type + 内容区间） */
@@ -274,6 +286,36 @@ interface Fmp4Trun {
 interface Fmp4SencEntry {
   iv: Uint8Array;
   subsamples: Fmp4Subsample[];
+  hasExplicitIv: boolean;
+}
+
+/** r751：init（moov）里一轨的加密参数（schm/tenc/trex 解析结果） */
+interface SampleAesTrackInfo {
+  trackId: number;
+  scheme: string;
+  cryptBlocks: number;
+  skipBlocks: number;
+  patternKnown: boolean;
+  ivSize: number;
+  constantIv: Uint8Array | null;
+  isProtected: boolean;
+  defaultSampleSize: number;
+}
+
+interface SampleAesInitInfo {
+  tracks: SampleAesTrackInfo[];
+}
+
+interface PassiveInfoCacheEntry {
+  source: HlsSegment[];
+  infos: PassiveSegmentInfo[];
+}
+
+interface HostBreaker {
+  times: number[];
+  until: number;
+  level: number;
+  probing: boolean;
 }
 
 /** 分片进度（供列表页显示“分片 x/y”） */
@@ -321,10 +363,28 @@ interface HlsPlaylist {
 }
 
 /** r614：主清单变体选择结果（地址 + 其 AUDIO 组 id，空表示变体自带音轨） */
+/** 主清单一个变体的画质选项（listQualities 产出，key 为去 query 的变体地址） */
+export class HlsQualityOption {
+  key: string = '';
+  bandwidth: number = 0;
+  width: number = 0;
+  height: number = 0;
+  codecs: string = '';
+  audioGroup: string = '';
+}
+
 interface VariantPick {
   url: string;
   audioGroup: string;
+  bandwidth: number;
+  height: number;
+  width: number;
+  codecs: string;
+  /** 折算后码率：带 AUDIO 组且 codecs 含 ac-3/ec-3 时按 0.9 折（兼容性优先 AAC） */
+  effectiveBandwidth: number;
 }
+
+// ---- 以下两方法插入 HlsDownloader 类内 ----
 
 /** r154 刷新清单的结果：新清单 + 正文（调用方把正文和指纹写回任务并落库） */
 interface RefreshedPlaylist {
@@ -475,10 +535,8 @@ interface TakeoverState {
   adaptMsTotal: number;
   /** r604：同主机 5xx 熔断——10 秒窗口内 5xx（503 除外，走限速口径）
    * 失败时刻表；满 3 次熔断该主机直拉，冷却后单探针恢复 */
-  host5xxTimes: number[];
-  hostBreakerUntil: number;
-  hostBreakerLevel: number;
-  hostProbing: boolean;
+  hostBreakers: Map<string, HostBreaker>;
+  hedgeActive: number;
   /** r604：自适应并发滞回——上次升降档时刻与方向（1 升/-1 降） */
   adaptLastChangeAt: number;
   adaptLastDir: number;
@@ -634,6 +692,22 @@ interface TailHedgeState {
 /** r585：尾部竞速备用路已计入进度的字节（败者扣回用） */
 interface TailHedgeCounted {
   bytes: number;
+  settled: boolean;
+}
+
+interface HedgeResult {
+  buf: ArrayBuffer;
+  isHedge: boolean;
+}
+
+interface PesState {
+  pes: TsPesPacket;
+  headerLeft: number;
+}
+
+interface BlockRef {
+  off: number;
+  len: number;
 }
 
 /**
@@ -666,6 +740,16 @@ export class HlsDownloader {
    * 仍按停止处理（用户动作优先）。新一轮 start 换键时清旧键。 */
   private netSwitchInterruptedKeys: Set<string> = new Set<string>();
   private keyCache: Map<string, Uint8Array> = new Map<string, Uint8Array>();
+  private keyInFlight: Map<string, Promise<Uint8Array>> = new Map<string, Promise<Uint8Array>>();
+  private passiveSegmentInfoCache: Map<string, PassiveInfoCacheEntry> =
+    new Map<string, PassiveInfoCacheEntry>();
+  private plainRouteProvenTasks: Set<string> = new Set<string>();
+  private restoredRecipeMarks: Map<string, PersistedTakeoverRecipe> =
+    new Map<string, PersistedTakeoverRecipe>();
+  private sampleAesInitCache: Map<string, SampleAesInitInfo | null> =
+    new Map<string, SampleAesInitInfo | null>();
+  private sampleAesInitByTask: Map<string, string> = new Map<string, string>();
+  private static fetchTmpSeq: number = 0;
   private segmentProgress: Map<string, SegmentProgress> = new Map();
   /** r542：每任务已「到手」（任一供片路径拉取成功、未必已写盘）的分片下标
    * 集——只服务 segmentProgress 的显示回写（见 noteDisplaySegment），与
@@ -869,6 +953,7 @@ export class HlsDownloader {
     // 认标不在此动，见 BrowserGateHosts.dropPending 注）。热路径上
     // 只多一次标签判 + 一次 Map 查，命中才落盘。
     if (HlsDownloader.isPlainRouteSource(label)) {
+      this.plainRouteProvenTasks.add(task.id);
       const segs: HlsSegment[] | undefined = this.playlistSegments.get(task.id);
       const seg: HlsSegment | undefined = segs ? segs[segIndex] : undefined;
       if (seg && seg.index === segIndex && BrowserGateHosts.isUrlPending(seg.uri)) {
@@ -882,7 +967,8 @@ export class HlsDownloader {
    * 系统性浏览器门」的唯一证据形态：这些路线在本任务里实际出过活。 */
   private static isPlainRouteSource(label: string): boolean {
     return label === 'Aria2' || label === 'Aria2 批量' ||
-      label === '原生' || label === '原生+会话头';
+      label === '原生' || label === '原生+会话头' ||
+      label === '原生Range(BYTERANGE)' || label === '尾部竞速原生';
   }
 
   /**
@@ -892,6 +978,9 @@ export class HlsDownloader {
    * （markBrowserOnlyTask）与落盘标复核评估（fetchBatchSettled）。
    */
   private plainRouteProven(taskId: string): boolean {
+    if (this.plainRouteProvenTasks.has(taskId)) {
+      return true;
+    }
     const m: Map<number, string> | undefined = this.segBodySource.get(taskId);
     if (!m) {
       return false;
@@ -1274,10 +1363,21 @@ export class HlsDownloader {
     const f: fs.File = fs.openSync(path,
       fs.OpenMode.READ_WRITE | fs.OpenMode.CREATE | fs.OpenMode.TRUNC);
     try {
-      fs.writeSync(f.fd, buf);
-    } finally {
-      fs.closeSync(f);
+      writeFully(f.fd, buf);
+    } catch (e) {
+      try {
+        fs.closeSync(f);
+      } catch (e2) {
+        // 关失败不掩盖写失败
+      }
+      try {
+        fs.unlinkSync(path);
+      } catch (e2) {
+        // 残片删不掉不掩盖写失败
+      }
+      throw e as Error;
     }
+    fs.closeSync(f);
     let m: Map<number, string> | undefined = this.spoolSegs.get(task.id);
     if (!m) {
       m = new Map<number, string>();
@@ -1295,7 +1395,7 @@ export class HlsDownloader {
     const f: fs.File = fs.openSync(path, fs.OpenMode.READ_ONLY);
     try {
       const buf: ArrayBuffer = new ArrayBuffer(stat.size);
-      fs.readSync(f.fd, buf);
+      readFullyExact(f.fd, buf);
       return buf;
     } finally {
       fs.closeSync(f);
@@ -1321,6 +1421,7 @@ export class HlsDownloader {
     this.parkLatchTasks.delete(taskId);
     // r554：定责/解密计数两表随挂起状态一并清（任务完成/删除点位）
     this.segBodySource.delete(taskId);
+    this.plainRouteProvenTasks.delete(taskId);
     this.decryptFailCounts.delete(taskId);
   }
 
@@ -1352,7 +1453,7 @@ export class HlsDownloader {
    * Sec-Fetch-Site 也按这个地址算（r75）。
    */
   private headersFor(task: DownloadTaskInfo, url: string): Record<string, string> {
-    let cookies: string = task.cookies;
+    let cookies: string = sameSiteUrl(task.url, url) ? task.cookies : '';
     try {
       const urlCookies: string = webview.WebCookieManager.fetchCookieSync(url);
       if (urlCookies.length > 0) {
@@ -1402,8 +1503,8 @@ export class HlsDownloader {
    * 即日志里那串 Pixel 8 UA 的来源）。Cookie 的值绝不进日志，只回条数。
    */
   private sessionHeadersFor(task: DownloadTaskInfo, url: string): SessionHeaderSet {
-    let cookies: string = task.cookies;
-    if (task.referer.length > 0) {
+    let cookies: string = sameSiteUrl(task.url, url) ? task.cookies : '';
+    if (task.referer.length > 0 && sameSiteUrl(task.referer, url)) {
       try {
         const pageCookies: string = webview.WebCookieManager.fetchCookieSync(task.referer);
         if (pageCookies.length > 0) {
@@ -1440,7 +1541,7 @@ export class HlsDownloader {
    * （失败原因自带 HTTP 状态），供真机判断假设成败。 */
   private async fetchPlaylistViaSessionNative(playlistUrl: string, task: DownloadTaskInfo): Promise<string> {
     const session: SessionHeaderSet = this.sessionHeadersFor(task, playlistUrl);
-    logInfo(`清单改走原生+会话头（已附加会话头：Cookie ${session.cookieCount} 条）: ${playlistUrl.substring(0, 100)}`);
+    logInfo(`清单改走原生+会话头（已附加会话头：Cookie ${session.cookieCount} 条）: ${redactUrlForLog(playlistUrl)}`);
     const text: string = await HttpClient.fetchText(playlistUrl, session.headers);
     logInfo(`清单原生+会话头拉取成功: 正文 ${text.length} 字节`);
     return text;
@@ -1472,8 +1573,31 @@ export class HlsDownloader {
       lower.indexOf('ssl/tls') >= 0 && lower.indexOf('protocol error') >= 0;
   }
 
+  /** r751：清理过期的 Aria2 TLS 熔断记录，防 Map 无限增长。 */
+  private pruneAria2TlsRecords(nowMs: number): void {
+    const expiredCooldown: string[] = [];
+    this.aria2TlsCooldownUntil.forEach((until: number, host: string): void => {
+      if (until <= nowMs) {
+        expiredCooldown.push(host);
+      }
+    });
+    for (const host of expiredCooldown) {
+      this.aria2TlsCooldownUntil.delete(host);
+    }
+    const expiredFail: string[] = [];
+    this.aria2TlsFailHosts.forEach((ts: number, host: string): void => {
+      if (nowMs - ts >= 300000) {
+        expiredFail.push(host);
+      }
+    });
+    for (const host of expiredFail) {
+      this.aria2TlsFailHosts.delete(host);
+    }
+  }
+
   /** r605：某主机是否在 Aria2 TLS 熔断期内（到期顺手清账恢复试探）。 */
   private aria2TlsCooling(url: string): boolean {
+    this.pruneAria2TlsRecords(Date.now());
     if (this.aria2TlsGlobalUntil > 0) {
       if (Date.now() < this.aria2TlsGlobalUntil) {
         return true;
@@ -1508,6 +1632,7 @@ export class HlsDownloader {
     if (host.length === 0) {
       return;
     }
+    this.pruneAria2TlsRecords(Date.now());
     const wasCooling: boolean = this.aria2TlsCooling(url);
     this.aria2TlsCooldownUntil.set(host,
       Date.now() + HlsDownloader.ARIA2_TLS_COOLDOWN_MS);
@@ -1561,6 +1686,7 @@ export class HlsDownloader {
     onBytes?: (task: DownloadTaskInfo) => void): Promise<ArrayBuffer> {
     const session: SessionHeaderSet = this.sessionHeadersFor(task, seg.uri);
     let lastReceived: number = 0;
+    let counted: number = 0;
     try {
       let buf: ArrayBuffer;
       if (seg.byteRange.length > 0) {
@@ -1571,6 +1697,7 @@ export class HlsDownloader {
           throw new Error(`分片 BYTERANGE 非法: ${seg.byteRange}`);
         }
         buf = await HttpClient.fetchRange(seg.uri, off, off + len - 1, session.headers);
+        counted += buf.byteLength;
         task.downloadedSize += buf.byteLength;
         if (onBytes) {
           onBytes(task);
@@ -1581,6 +1708,7 @@ export class HlsDownloader {
             const delta: number = received - lastReceived;
             lastReceived = received;
             if (delta > 0) {
+              counted += delta;
               task.downloadedSize += delta;
               if (onBytes) {
                 onBytes(task);
@@ -1588,6 +1716,7 @@ export class HlsDownloader {
             }
           });
         if (buf.byteLength > lastReceived) {
+          counted += buf.byteLength - lastReceived;
           task.downloadedSize += buf.byteLength - lastReceived;
           if (onBytes) {
             onBytes(task);
@@ -1598,7 +1727,7 @@ export class HlsDownloader {
       this.noteSegBodySource(task, seg.index, '原生+会话头');
       return buf;
     } catch (e) {
-      task.downloadedSize = Math.max(0, task.downloadedSize - lastReceived);
+      task.downloadedSize = Math.max(0, task.downloadedSize - counted);
       throw HttpClient.normalizeError(e as Object);
     }
   }
@@ -1913,8 +2042,13 @@ export class HlsDownloader {
         }
         return;
       }
-      // 真相自相矛盾（声称字节比文件还多、或计数反低于真相）：不采信，
-      // 落到二级推断
+      if (truth.writtenBytes > fileSize) {
+        // 残余 2206：写盘字节超过文件大小，计数与真相都不可信；直接清零
+        // 整任务重下，绝不落入孤儿推断保留旧计数后 APPEND 续写丢数据。
+        logWarn(`HLS 续传校验：写盘真相字节 ${truth.writtenBytes} B 超过文件大小 ${fileSize} B，计数不可信，整任务重下`);
+        await applyCorrection(0, 0);
+        return;
+      }
       logWarn(`HLS 续传校验：写盘真相与落盘计数/文件大小自相矛盾（真相 ${truth.writtenSegments} 片/${truth.writtenBytes} B，计数 ${task.hlsDoneSegments} 片，文件 ${fileSize} B），改走暂存孤儿推断`);
     }
     // 二级：暂存孤儿推断（老任务无旁路真相时）
@@ -1938,7 +2072,7 @@ export class HlsDownloader {
         }
         try {
           const sst: fs.Stat = fs.statSync(`${dir}/${name}`);
-          if (sst.size > 0) {
+          if (sst.size > 0 && !spoolSizes.has(idx)) {
             spoolSizes.set(idx, sst.size);
           }
         } catch (e2) {
@@ -1989,7 +2123,7 @@ export class HlsDownloader {
       const tailBuf: ArrayBuffer = new ArrayBuffer(firstSpoolSize);
       const tf: fs.File = fs.openSync(task.filePath, fs.OpenMode.READ_ONLY);
       try {
-        fs.readSync(tf.fd, tailBuf, { offset: prefixBytes, length: firstSpoolSize });
+        readFullyExact(tf.fd, tailBuf, firstSpoolSize, prefixBytes);
       } finally {
         fs.closeSync(tf);
       }
@@ -2005,11 +2139,11 @@ export class HlsDownloader {
       verified = false;
     }
     if (!verified) {
-      logWarn(`HLS 续传校验：按暂存孤儿推断的缺口（第 ${gap} 片）未能通过逐字节核对，盘上状态与推断模型不符，按落盘计数原口径续传`);
+      logWarn(`HLS 续传校验：暂存孤儿（最小下标 ${minSpool}）未能通过逐字节核对，盘上状态与推断模型不符，按落盘计数原口径续传`);
       return;
     }
-    logWarn(`HLS 续传校验：落盘计数 ${task.hlsDoneSegments} 片与写盘真相不符——暂存孤儿最小下标 ${minSpool}、其前一片 ${gap} 从未写盘，文件尾部 ${spoolBytes} B 是缺口后分片的误写字节（已与暂存原件逐字节核对一致）；真实前缀 ${gap} 片、文件截断到 ${prefixBytes} B，按真实前缀从第 ${gap} 片续拉`);
-    await applyCorrection(gap, prefixBytes);
+    logWarn(`HLS 续传校验：文件偏移 ${prefixBytes} B 处与首个暂存孤儿（下标 ${minSpool}）逐字节核对一致，但无法确定真实前缀片数，为避免跳过连续缺片，整任务重新下载`);
+    await applyCorrection(0, 0);
     // 孤儿原件已完成使命：本进程内存暂存表为空时（重启后）直接清盘，
     // 防下一轮推断被陈旧孤儿干扰；同进程续传（内存表非空）时文件是
     // 活状态，由 start 的跨轮对账按新续传点取舍、复用 ≥ 缺口的暂存片
@@ -2034,6 +2168,7 @@ export class HlsDownloader {
   private endPassive(taskId: string): void {
     CdpPassiveSniffer.stopSession(taskId);
     this.playlistSegments.delete(taskId);
+    this.passiveSegmentInfoCache.delete(taskId);
   }
 
   /** 执行一个 HLS 任务：解析 → 下载 → 解密 → 合并 */
@@ -2144,6 +2279,8 @@ export class HlsDownloader {
       }
       // r516：登记全表，旁听建会话时取用（start() 各出口经 endPassive 清理）
       this.playlistSegments.set(task.id, segments);
+      this.sampleAesInitByTask.set(task.id,
+        playlist.initUri.length > 0 ? `${playlist.initUri}\n${playlist.initByteRange}` : '');
       // fMP4：成品是 MP4 不是 TS，文件名改叫 .mp4（建任务时清单还没拉到、不知道是 fMP4 的，在这里改）。
       if (playlist.initUri.length > 0 && task.filePath.toLowerCase().endsWith('.ts')) {
         // 改名也要查重：同名 .mp4 可能是别的任务或上一轮的残留，直接覆盖会把别人的文件写掉
@@ -2156,6 +2293,10 @@ export class HlsDownloader {
           mp4Name = `${base} (${n}).mp4`;
           mp4Path = `${dir}/${mp4Name}`;
           n++;
+        }
+        if (HlsDownloader.fileExists(mp4Path) && mp4Path !== task.filePath) {
+          mp4Name = `${base} (${Date.now()}_${Math.floor(Math.random() * 1000000)}).mp4`;
+          mp4Path = `${dir}/${mp4Name}`;
         }
         task.fileName = mp4Name;
         task.filePath = mp4Path;
@@ -2175,13 +2316,12 @@ export class HlsDownloader {
       // r585：旧格式指纹（r585 前落库、含签名 Query）迁移判定——总数一致
       // 即按同清单接受续传，存值随即在下方升级为 v2；避免存量任务一升级
       // 全整任务重下。v2 指纹比对已剥离签名，过期重抓只换 Query 不误判。
-      const legacyKeyMigrated: boolean = task.hlsPlaylistKey.length > 0 &&
-        task.hlsPlaylistKey !== playlistKey &&
-        HlsDownloader.isLegacyPlaylistKey(task.hlsPlaylistKey, segments.length);
-      const samePlaylist: boolean = task.hlsPlaylistKey.length === 0 ||
-        task.hlsPlaylistKey === playlistKey || legacyKeyMigrated;
-      if (legacyKeyMigrated && task.hlsDoneSegments > 0) {
-        logInfo(`清单指纹迁移：旧格式指纹分片总数一致（${segments.length} 片），按同清单续传、指纹升级 v2，已完成 ${task.hlsDoneSegments} 片保留`);
+      const samePlaylist: boolean = task.hlsDoneSegments <= 0 ||
+        task.hlsPlaylistKey === playlistKey;
+      if (!samePlaylist && task.hlsDoneSegments > 0 &&
+        (task.hlsPlaylistKey.length === 0 ||
+          HlsDownloader.isLegacyPlaylistKey(task.hlsPlaylistKey, segments.length))) {
+        logWarn(`清单指纹缺失/为旧格式，不认可续传，已完成 ${task.hlsDoneSegments} 片，整任务重下`);
       } else if (samePlaylist && task.hlsDoneSegments > 0 &&
         task.hlsPlaylistKey === playlistKey) {
         logInfo(`清单指纹一致（已剥离签名 Query），采用新签名续传，已完成 ${task.hlsDoneSegments} 片保留`);
@@ -2195,26 +2335,58 @@ export class HlsDownloader {
       let existingSize: number = 0;
       let alreadyDone: boolean = false;
       if (task.hlsDoneSegments > 0 && samePlaylist) {
+        let st: fs.Stat | null = null;
         try {
-          const st: fs.Stat = fs.statSync(task.filePath);
-          if (st.size > 0) {
-            if (task.hlsDoneSegments >= segments.length) {
-              alreadyDone = true;
-              existingSize = st.size;
-            } else {
-              // 记录比文件大说明记录不可信（文件被外部动过），按文件大小算
-              const bytes: number = (task.hlsBytesDone > 0 && task.hlsBytesDone <= st.size)
-                ? task.hlsBytesDone : st.size;
-              if (bytes < st.size) {
-                fs.truncateSync(task.filePath, bytes);
-                logWarn(`HLS 续传：清掉文件末尾半截分片，截到 ${bytes} B（原 ${st.size} B）`);
-              }
-              resumeFrom = task.hlsDoneSegments;
-              existingSize = bytes;
-            }
-          }
+          st = fs.statSync(task.filePath);
         } catch (e) {
-          // 文件不在了，从头来
+          let accessErr: string = '';
+          try {
+            fs.accessSync(task.filePath);
+          } catch (e2) {
+            accessErr = HlsDownloader.errorText(e2);
+          }
+          if (accessErr.length > 0) {
+            // 文件确实不在：从头来（计数在下方清零）
+            logWarn(`HLS 续传：文件不存在（stat: ${HlsDownloader.errorText(e)}；access: ${accessErr}），整任务重下`);
+          } else {
+            throw new Error(`HLS 续传状态读取失败：文件仍存在，stat 失败: ${HlsDownloader.errorText(e)}`);
+          }
+        }
+        if (st !== null && st.size > 0) {
+          if (task.hlsDoneSegments === segments.length) {
+            if (task.hlsBytesDone > 0 && task.hlsBytesDone <= st.size) {
+              if (st.size > task.hlsBytesDone) {
+                try {
+                  fs.truncateSync(task.filePath, task.hlsBytesDone);
+                } catch (e) {
+                  throw new Error(`HLS 续传截断失败：完成计数对账截到 ${task.hlsBytesDone} B，${HlsDownloader.errorText(e)}`);
+                }
+                logWarn(`HLS 已完成计数对账：截掉文件末尾未提交尾巴 ${st.size - task.hlsBytesDone} B`);
+              }
+              alreadyDone = true;
+              existingSize = task.hlsBytesDone;
+            } else {
+              logWarn(`HLS 完成计数不可信：已完成 ${task.hlsDoneSegments} 片但字节 ${task.hlsBytesDone} B 与文件 ${st.size} B 不符，整任务重下`);
+              task.hlsDoneSegments = 0;
+              task.hlsBytesDone = 0;
+            }
+          } else if (task.hlsDoneSegments < segments.length &&
+            task.hlsBytesDone > 0 && task.hlsBytesDone <= st.size) {
+            if (task.hlsBytesDone < st.size) {
+              try {
+                fs.truncateSync(task.filePath, task.hlsBytesDone);
+              } catch (e) {
+                throw new Error(`HLS 续传截断失败：清理半截分片截到 ${task.hlsBytesDone} B，${HlsDownloader.errorText(e)}`);
+              }
+              logWarn(`HLS 续传：清掉文件末尾半截分片，截到 ${task.hlsBytesDone} B（原 ${st.size} B）`);
+            }
+            resumeFrom = task.hlsDoneSegments;
+            existingSize = task.hlsBytesDone;
+          } else {
+            logWarn(`HLS 续传计数不可信：已完成 ${task.hlsDoneSegments} 片/${task.hlsBytesDone} B 与文件 ${st.size} B 不符，整任务重下`);
+            task.hlsDoneSegments = 0;
+            task.hlsBytesDone = 0;
+          }
         }
       }
       if (alreadyDone) {
@@ -2336,9 +2508,19 @@ export class HlsDownloader {
       // fMP4：先把初始化分片（#EXT-X-MAP）写到文件头，再写媒体分片，拼出来才是能播的 MP4。
       // 续传时初始化分片已在文件里，不重写。
       if (playlist.initUri.length > 0 && resumeFrom === 0) {
-        const initBuf: ArrayBuffer = await this.fetchInitSegment(playlist.initUri,
-          playlist.initByteRange, task);
-        fs.writeSync(fd, new Uint8Array(initBuf).buffer);
+        let initBuf: ArrayBuffer;
+        try {
+          initBuf = await this.fetchInitSegment(playlist.initUri,
+            playlist.initByteRange, task);
+          writeFully(fd, initBuf);
+        } catch (e) {
+          try {
+            fs.closeSync(fd);
+          } catch (e2) {
+            // 关失败不掩盖原错误
+          }
+          throw e as Error;
+        }
         written += initBuf.byteLength;
         // r550：初始化分片的字节也进写盘真相（writtenBytes 含它、
         // writtenSegments 只数媒体分片，与 hlsBytesDone 口径一致）
@@ -2403,7 +2585,7 @@ export class HlsDownloader {
           let data: Uint8Array = new Uint8Array(rawBuf);
           // r596 Phase3：SAMPLE-AES TS 解密靠首字节 0x47 分流，伪装头
           // 在密文外时须解密前先剥（仅 TS 路径：无 EXT-X-MAP）
-          if (playlist.initUri.length === 0 && seg.keyMethod === 'SAMPLE-AES') {
+          if (playlist.initUri.length === 0 && seg.keyMethod.startsWith('SAMPLE-AES')) {
             const pre: TsStripResult = stripTsDisguiseHeader(data);
             if (pre.stripped > 0) {
               logInfo(`TS 伪装头剥离：分片 ${seg.index} 解密前裁掉 ${pre.stripped} B`);
@@ -2426,7 +2608,7 @@ export class HlsDownloader {
             // 钥）——密钥取回后即缓存，稳态失败都是 cipher 类；取钥失
             // 败同受 3 次上限约束、终局错误原文不变。
             try {
-              if (seg.keyMethod === 'SAMPLE-AES') {
+              if (seg.keyMethod.startsWith('SAMPLE-AES')) {
                 data = await this.decryptSampleAes(data, seg, task);
               } else {
                 data = await this.decryptSegment(data, seg, task);
@@ -2469,7 +2651,7 @@ export class HlsDownloader {
               data = strip.data;
             }
           }
-          fs.writeSync(fd, data.buffer);
+          writeFully(fd, data.buffer.slice(data.byteOffset, data.byteOffset + data.byteLength));
           written += data.byteLength;
           done++;
           task.hlsDoneSegments = done;
@@ -2545,6 +2727,12 @@ export class HlsDownloader {
         // 页时全级未就绪秒败（见 fetchParkedSegment 注）。realAttempt
         // 供等待段安全阀判读：全轮未就绪秒败不算零进展。
         const fillParkedOnce = async (): Promise<ParkedFillResult> => {
+          const refillRunKey: string = this.runKeys.get(task.id) ?? '';
+          const refillStale = (): boolean => {
+            return (this.runKeys.get(task.id) ?? '') !== refillRunKey ||
+              this.cancelFlags.has(task.id) || this.pauseFlags.has(task.id) ||
+              !refillRoundAlive;
+          };
           const pk: Set<number> | undefined = this.parkedSegs.get(task.id);
           if (!pk || pk.size === 0) {
             return { filled: 0, realAttempt: false };
@@ -2567,7 +2755,7 @@ export class HlsDownloader {
           let filled: number = 0;
           let realAttempt: boolean = false;
           for (const idx of indices) {
-            if (this.cancelFlags.has(task.id) || this.pauseFlags.has(task.id)) {
+            if (refillStale()) {
               break;
             }
             if (idx < 0 || idx >= segments.length) {
@@ -2584,6 +2772,9 @@ export class HlsDownloader {
                 hooks.onProgress(task, done, segments.length);
               });
             if (pooledBuf !== null) {
+              if (refillStale()) {
+                break;
+              }
               this.noteDisplaySegment(task, seg.index);
               this.spoolBuf(task, seg, pooledBuf);
               pk.delete(idx);
@@ -2623,6 +2814,9 @@ export class HlsDownloader {
                   });
               }
               realAttempt = true;
+              if (refillStale()) {
+                break;
+              }
               this.noteDisplaySegment(task, seg.index);
               this.spoolBuf(task, seg, buf);
               pk.delete(idx);
@@ -2631,6 +2825,9 @@ export class HlsDownloader {
               // 不等下一批结算（写盘点仍由 flushSpool 按序推进）。
               hooks.onProgress(task, done, segments.length);
             } catch (e) {
+              if (refillStale()) {
+                break;
+              }
               const err: Error = HttpClient.normalizeError(e as Object);
               this.parkedErrors.set(task.id, err);
               // r549：本片一级旁听死于内部文件类错误时不算真尝试（与
@@ -2707,7 +2904,8 @@ export class HlsDownloader {
             try {
               res = await fillParkedOnce();
             } catch (e) {
-              // fillParkedOnce 内部逐片兜底、整体抛错极少；按无进展收口
+              logWarn(`挂起补片：任务 ${task.id} 整轮补抓异常（${HlsDownloader.errorText(e)}），按真尝试零进展计`);
+              res = { filled: 0, realAttempt: true };
             }
             refillPassRunning = false;
             if (res.filled > 0) {
@@ -2977,6 +3175,8 @@ export class HlsDownloader {
             playlistForFallback = refreshed.playlist;
             // r585：旁听分片表同步换新签名，防旁听按过期地址抄片
             this.playlistSegments.set(task.id, segments);
+            this.sampleAesInitByTask.set(task.id,
+              playlist.initUri.length > 0 ? `${playlist.initUri}\n${playlist.initByteRange}` : '');
             task.playlistText = refreshed.text;
             task.hlsPlaylistKey = refreshedKey;
             await store.updateTask(task);
@@ -3092,6 +3292,10 @@ export class HlsDownloader {
                 notReadyStreak++;
                 backoffMs = Math.min(backoffMs * 2, 30000);
                 if (notReadyStreak >= 3 && WebViewFetcher.isAppForeground() &&
+                  hostRebuildCount >= HOST_REBUILD_MAX) {
+                  throw new Error(`${ERR_WEBVIEW_UNAVAILABLE}: 挂起补片宿主重建 ${hostRebuildCount} 次后仍连续 3 轮未就绪`);
+                }
+                if (notReadyStreak >= 3 && WebViewFetcher.isAppForeground() &&
                   hostRebuildCount < HOST_REBUILD_MAX) {
                   hostRebuildCount++;
                   notReadyStreak = 0;
@@ -3135,12 +3339,22 @@ export class HlsDownloader {
         return;
       }
       // 合并完成后大小即最终大小：写进 totalSize，列表显示才不会“大小未知”
-      let finalSize = task.downloadedSize;
+      let finalSize: number = 0;
       try {
         const stat: fs.Stat = fs.statSync(task.filePath);
+        if (!stat.isFile()) {
+          throw new Error('HLS 最终文件校验失败：目标不是普通文件');
+        }
         finalSize = stat.size;
       } catch (e) {
-        // 读不到就用累计值
+        const text: string = HlsDownloader.errorText(e);
+        if (text.indexOf('HLS 最终文件校验失败') === 0) {
+          throw e as Error;
+        }
+        throw new Error(`HLS 最终文件状态读取失败：${text}`);
+      }
+      if (finalSize <= 0) {
+        throw new Error(`HLS 最终文件校验失败：文件大小为 ${finalSize} B`);
       }
       task.downloadedSize = finalSize;
       task.totalSize = finalSize;
@@ -3170,10 +3384,15 @@ export class HlsDownloader {
       // + 本地 .m3u8（保留 EXT-X-KEY/IV/MAP）+ remux 解密转封装。
       // 兜底成功按正常完成收尾；兜底也失败/暂停取消则回原失败口径。
       // 仅主轨 SAMPLE-AES 触发，AES-128/256 与其它失败不进此路。
-      if (msg.indexOf('SAMPLE-AES') >= 0 && playlistForFallback !== null &&
+      if (msg.indexOf('SAMPLE-AES') >= 0 &&
+        msg.indexOf('HLS 独立音轨阶段失败') < 0 && playlistForFallback !== null &&
         !this.pauseFlags.has(task.id) && !this.cancelFlags.has(task.id)) {
         const fbOk: boolean = await this.trySampleAesFfmpegFallback(task, playlistForFallback, hooks);
         if (fbOk) {
+          return;
+        }
+        if (this.pauseFlags.has(task.id) || this.cancelFlags.has(task.id)) {
+          logInfo('SAMPLE-AES FFmpeg 兜底期间被暂停/取消，静默退出不报失败');
           return;
         }
       }
@@ -3247,7 +3466,7 @@ export class HlsDownloader {
         const kf: fs.File = fs.openSync(`${dir}/${keyName}`,
           fs.OpenMode.CREATE | fs.OpenMode.WRITE_ONLY | fs.OpenMode.TRUNC);
         try {
-          fs.writeSync(kf.fd, new Uint8Array(key).buffer);
+          writeFully(kf.fd, key.buffer as ArrayBuffer);
         } finally {
           fs.closeSync(kf.fd);
         }
@@ -3259,7 +3478,7 @@ export class HlsDownloader {
         const inf: fs.File = fs.openSync(`${dir}/init.mp4`,
           fs.OpenMode.CREATE | fs.OpenMode.WRITE_ONLY | fs.OpenMode.TRUNC);
         try {
-          fs.writeSync(inf.fd, initBuf);
+          writeFully(inf.fd, initBuf);
         } finally {
           fs.closeSync(inf.fd);
         }
@@ -3267,9 +3486,12 @@ export class HlsDownloader {
       // 4 路并发重拉原始分片落本地（TS 先剥伪装头，FFmpeg 认不出伪装）
       let nextFetch: number = 0;
       let fetched: number = 0;
+      let stopWorkers: boolean = false;
+      let firstWorkerError: Error | null = null;
       const worker = async (): Promise<void> => {
+       try {
         while (nextFetch < segs.length) {
-          if (this.cancelFlags.has(task.id) || this.pauseFlags.has(task.id)) {
+          if (stopWorkers || this.cancelFlags.has(task.id) || this.pauseFlags.has(task.id)) {
             return;
           }
           const idx: number = nextFetch;
@@ -3286,19 +3508,28 @@ export class HlsDownloader {
           const sf: fs.File = fs.openSync(`${dir}/seg_${idx}.${segExt}`,
             fs.OpenMode.CREATE | fs.OpenMode.WRITE_ONLY | fs.OpenMode.TRUNC);
           try {
-            fs.writeSync(sf.fd, new Uint8Array(data).buffer);
+            writeFully(sf.fd, data.buffer as ArrayBuffer);
           } finally {
             fs.closeSync(sf.fd);
           }
           fetched++;
           hooks.onProgress(task, fetched, segs.length);
         }
+       } catch (e) {
+        if (firstWorkerError === null) {
+          firstWorkerError = HttpClient.normalizeError(e as Object);
+        }
+        stopWorkers = true;
+       }
       };
       const workers: Promise<void>[] = [];
       for (let w: number = 0; w < Math.min(4, segs.length); w++) {
         workers.push(worker());
       }
       await Promise.all(workers);
+      if (firstWorkerError !== null) {
+        throw firstWorkerError as Error;
+      }
       if (this.cancelFlags.has(task.id) || this.pauseFlags.has(task.id) ||
         fetched < segs.length) {
         logWarn(`SAMPLE-AES FFmpeg 兜底中断：已拉 ${fetched}/${segs.length} 片，回原失败口径`);
@@ -3333,9 +3564,6 @@ export class HlsDownloader {
               (seg.keyIv.length > 0 ? `,IV=0x${seg.keyIv}` : '') + '\n';
           }
         }
-        if (seg.byteRange.length > 0) {
-          text += `#EXT-X-BYTERANGE:${seg.byteRange}\n`;
-        }
         text += `#EXTINF:${seg.duration > 0 ? seg.duration : maxDur},\nseg_${i}.${segExt}\n`;
       }
       text += '#EXT-X-ENDLIST\n';
@@ -3343,12 +3571,17 @@ export class HlsDownloader {
       const mf: fs.File = fs.openSync(m3u8Path,
         fs.OpenMode.CREATE | fs.OpenMode.WRITE_ONLY | fs.OpenMode.TRUNC);
       try {
-        fs.writeSync(mf.fd, text);
+        writeTextFully(mf.fd, text);
       } finally {
         fs.closeSync(mf.fd);
       }
       const outTmp: string = `${dir}/out.mp4`;
       await MediaConverter.remuxLocalHls(m3u8Path, outTmp);
+      if (this.cancelFlags.has(task.id) || this.pauseFlags.has(task.id)) {
+        logWarn('SAMPLE-AES FFmpeg 转封装期间被暂停/取消，产物不落位');
+        cleanup();
+        return false;
+      }
       const outSize: number = fs.statSync(outTmp).size;
       if (outSize <= 0) {
         throw new Error('FFmpeg 本地清单解密产物为空');
@@ -3365,12 +3598,26 @@ export class HlsDownloader {
           mp4Path = `${outDir}/${mp4Name}`;
           n++;
         }
+        if (HlsDownloader.fileExists(mp4Path)) {
+          mp4Name = `${base} (${Date.now()}_${Math.floor(Math.random() * 1000000)}).mp4`;
+          mp4Path = `${outDir}/${mp4Name}`;
+        }
+        const oldTsPath: string = task.filePath;
         task.fileName = mp4Name;
         task.filePath = mp4Path;
+        TempDirs.moveTo(outTmp, task.filePath);
+        try {
+          fs.unlinkSync(oldTsPath);
+          logInfo(`SAMPLE-AES FFmpeg 兜底：原 .ts 部分文件已清理 ${oldTsPath}`);
+        } catch (e) {
+          logWarn(`SAMPLE-AES FFmpeg 兜底：原 .ts 部分文件清理失败: ${HlsDownloader.errorText(e)}`);
+        }
+      } else {
+        TempDirs.moveTo(outTmp, task.filePath);
       }
-      TempDirs.moveTo(outTmp, task.filePath);
       cleanup();
       task.hlsDoneSegments = segs.length;
+      task.hlsBytesDone = outSize;
       task.downloadedSize = outSize;
       task.totalSize = outSize;
       const store: DownloadStore = DownloadStore.getInstance();
@@ -3380,12 +3627,24 @@ export class HlsDownloader {
       if (!mergedAudio) {
         return true;
       }
-      let finalSize: number = outSize;
+      let finalSize: number = 0;
       try {
-        finalSize = fs.statSync(task.filePath).size;
+        const fst: fs.Stat = fs.statSync(task.filePath);
+        if (!fst.isFile()) {
+          throw new Error('HLS FFmpeg 兜底最终文件校验失败：目标不是普通文件');
+        }
+        finalSize = fst.size;
       } catch (e) {
-        // 读不到就用兜底产物大小
+        const text: string = HlsDownloader.errorText(e);
+        if (text.indexOf('HLS FFmpeg 兜底最终文件校验失败') === 0) {
+          throw e as Error;
+        }
+        throw new Error(`HLS FFmpeg 兜底最终文件状态读取失败：${text}`);
       }
+      if (finalSize <= 0) {
+        throw new Error(`HLS FFmpeg 兜底最终文件校验失败：文件大小为 ${finalSize} B`);
+      }
+      task.hlsBytesDone = finalSize;
       task.downloadedSize = finalSize;
       task.totalSize = finalSize;
       this.clearPersistedBrowserOnlyMark(task);
@@ -3429,6 +3688,8 @@ export class HlsDownloader {
     }
     try {
       return await this.downloadAudioAndMergeInner(task, hooks);
+    } catch (e) {
+      throw new Error(`HLS 独立音轨阶段失败：${HlsDownloader.errorText(e)}`);
     } finally {
       task.audioStage = '';
       task.audioDoneSegments = 0;
@@ -3441,8 +3702,8 @@ export class HlsDownloader {
     const store: DownloadStore = DownloadStore.getInstance();
     const dir: string = task.filePath.substring(0, task.filePath.lastIndexOf('/'));
     const audioTmp: string = `${TempDirs.taskTempDir(task)}/.hls_audio_${task.id}.tmp`;
-    const mergedTmp: string = `${TempDirs.taskTempDir(task)}/.hls_merged_${task.id}.mp4`;
-    logInfo(`独立音轨：开始拉音轨清单 ${task.audioUrl}`);
+    const mergedTmp: string = `${TempDirs.taskTempDir(task)}/.hls_merged_${task.id}_${Date.now()}_${Math.floor(Math.random() * 1000000)}.mp4`;
+    logInfo(`独立音轨：开始拉音轨清单 ${redactUrlForLog(task.audioUrl)}`);
     let audioPlaylist: HlsPlaylist;
     try {
       audioPlaylist = await this.parsePlaylist(task.audioUrl, task);
@@ -3476,17 +3737,25 @@ export class HlsDownloader {
         const initBuf: ArrayBuffer = await this.fetchInitSegment(
           audioPlaylist.initUri, audioPlaylist.initByteRange, task);
         const initData: Uint8Array = new Uint8Array(initBuf);
-        fs.writeSync(fd, new Uint8Array(initData).buffer);
+        writeFully(fd, initData.buffer as ArrayBuffer);
         audioBytes += initData.byteLength;
       }
       // 4 路工人并发拉取、按序写盘（乱序到手先暂存内存，音轨片小）
       const bufs: Map<number, Uint8Array> = new Map<number, Uint8Array>();
       let nextFetch: number = 0;
       let nextWrite: number = 0;
+      let bufferedBytes: number = 0;
+      let stopWorkers: boolean = false;
+      let firstWorkerError: Error | null = null;
       const worker = async (): Promise<void> => {
+       try {
         while (nextFetch < segs.length) {
-          if (this.cancelFlags.has(task.id) || this.pauseFlags.has(task.id)) {
+          if (stopWorkers || this.cancelFlags.has(task.id) || this.pauseFlags.has(task.id)) {
             return;
+          }
+          if (nextFetch - nextWrite >= 16 || bufferedBytes >= 32 * 1024 * 1024) {
+            await HlsDownloader.sleep(50);
+            continue;
           }
           const idx: number = nextFetch;
           nextFetch++;
@@ -3496,7 +3765,7 @@ export class HlsDownloader {
           // r634：独立音轨补 TS 伪装头剥离（与主轨 writeOneBuf 同口径：
           // SAMPLE-AES TS 解密靠首字节 0x47 分流须解密前剥，解密后/无加密
           // 落盘前再剥；fMP4 initUri 非空不剥）
-          if (audioPlaylist.initUri.length === 0 && seg.keyMethod === 'SAMPLE-AES') {
+          if (audioPlaylist.initUri.length === 0 && seg.keyMethod.startsWith('SAMPLE-AES')) {
             const pre: TsStripResult = stripTsDisguiseHeader(data);
             if (pre.stripped > 0) {
               logInfo(`TS 伪装头剥离：音轨分片 ${seg.index} 解密前裁掉 ${pre.stripped} B`);
@@ -3504,7 +3773,7 @@ export class HlsDownloader {
             }
           }
           if (seg.keyUri.length > 0) {
-            data = seg.keyMethod === 'SAMPLE-AES' ?
+            data = seg.keyMethod.startsWith('SAMPLE-AES') ?
               await this.decryptSampleAes(data, seg, task) :
               await this.decryptSegment(data, seg, task);
           }
@@ -3516,10 +3785,12 @@ export class HlsDownloader {
             }
           }
           bufs.set(idx, data);
+          bufferedBytes += data.byteLength;
           while (bufs.has(nextWrite)) {
             const chunk: Uint8Array = bufs.get(nextWrite) as Uint8Array;
             bufs.delete(nextWrite);
-            fs.writeSync(fd, new Uint8Array(chunk).buffer);
+            bufferedBytes -= chunk.byteLength;
+            writeFully(fd, chunk.buffer as ArrayBuffer);
             audioBytes += chunk.byteLength;
             nextWrite++;
             task.audioDoneSegments = nextWrite;
@@ -3531,12 +3802,21 @@ export class HlsDownloader {
             }
           }
         }
+       } catch (e) {
+        if (firstWorkerError === null) {
+          firstWorkerError = HttpClient.normalizeError(e as Object);
+        }
+        stopWorkers = true;
+       }
       };
       const workers: Promise<void>[] = [];
       for (let w: number = 0; w < Math.min(4, segs.length); w++) {
         workers.push(worker());
       }
       await Promise.all(workers);
+      if (firstWorkerError !== null) {
+        throw firstWorkerError as Error;
+      }
       if (this.cancelFlags.has(task.id) || this.pauseFlags.has(task.id)) {
         logInfo('独立音轨：下载中被暂停/取消，音轨临时文件清理，续传时重拉音轨合并');
         return false;
@@ -3549,6 +3829,8 @@ export class HlsDownloader {
         logInfo('独立音轨：下载中被暂停/取消，音轨临时文件清理，续传时重拉音轨合并');
         return false;
       }
+      try { fs.unlinkSync(audioTmp); } catch (e2) { /* 不存在 */ }
+      try { fs.unlinkSync(mergedTmp); } catch (e2) { /* 不存在 */ }
       throw new Error(`独立音轨下载失败（视频已下完保留，续传重试音轨）: ${HlsDownloader.errorText(e)}`);
     } finally {
       try {
@@ -3556,7 +3838,8 @@ export class HlsDownloader {
       } catch (e) {
         // 已关
       }
-      if (this.cancelFlags.has(task.id) || this.pauseFlags.has(task.id)) {
+      if (this.cancelFlags.has(task.id) || this.pauseFlags.has(task.id) ||
+        audioBytes === 0) {
         try {
           fs.unlinkSync(audioTmp);
         } catch (e) {
@@ -3584,6 +3867,12 @@ export class HlsDownloader {
       }
       throw new Error(`独立音轨合并失败（视频已下完保留，续传重试合并）: ${HlsDownloader.errorText(e)}`);
     }
+    if (this.cancelFlags.has(task.id) || this.pauseFlags.has(task.id)) {
+      logWarn('独立音轨：合并期间被暂停/取消，产物不落位，续传时重拉音轨合并');
+      try { fs.unlinkSync(audioTmp); } catch (e) { /* 不存在 */ }
+      try { fs.unlinkSync(mergedTmp); } catch (e) { /* 不存在 */ }
+      return false;
+    }
     // 合并产物落位：统一 .mp4。视频 .ts → 产物改名同基名 .mp4（查重）、删 .ts；
     // 视频已 .mp4 → 产物替换原文件。
     const lower: string = task.filePath.toLowerCase();
@@ -3597,9 +3886,15 @@ export class HlsDownloader {
         mp4Path = `${dir}/${mp4Name}`;
         n++;
       }
+      if (HlsDownloader.fileExists(mp4Path)) {
+        mp4Name = `${base} (${Date.now()}_${Math.floor(Math.random() * 1000000)}).mp4`;
+        mp4Path = `${dir}/${mp4Name}`;
+      }
       try {
         TempDirs.moveTo(mergedTmp, mp4Path);
       } catch (e) {
+        try { fs.unlinkSync(audioTmp); } catch (e2) { /* 不存在 */ }
+        try { fs.unlinkSync(mergedTmp); } catch (e2) { /* 不存在 */ }
         throw new Error(`独立音轨合并产物落位失败: ${HlsDownloader.errorText(e)}`);
       }
       try {
@@ -3613,6 +3908,8 @@ export class HlsDownloader {
       try {
         TempDirs.moveTo(mergedTmp, task.filePath);
       } catch (e) {
+        try { fs.unlinkSync(audioTmp); } catch (e2) { /* 不存在 */ }
+        try { fs.unlinkSync(mergedTmp); } catch (e2) { /* 不存在 */ }
         throw new Error(`独立音轨合并产物落位失败: ${HlsDownloader.errorText(e)}`);
       }
     }
@@ -3665,24 +3962,30 @@ export class HlsDownloader {
     if (segs.length === 0) {
       return '';
     }
-    const first: HlsSegment = segs[0];
-    const last: HlsSegment = segs[segs.length - 1];
-    const raw: string = `${segs.length}|${HlsDownloader.stripUriQuery(first.uri)}|` +
-      `${HlsDownloader.stripUriQuery(last.uri)}|${HlsDownloader.stripUriQuery(first.keyUri)}|` +
-      `${HlsDownloader.stripUriQuery(playlist.initUri)}`;
-    // 简单多项式哈希（模 2^31-1）：只用来判断“是不是同一份清单”，不需要抗碰撞
     let h: number = 5381;
-    for (let i = 0; i < raw.length; i++) {
-      h = (h * 33 + raw.charCodeAt(i)) % 2147483647;
+    const mix = (text: string): void => {
+      for (let i = 0; i < text.length; i++) {
+        h = (h * 33 + text.charCodeAt(i)) % 2147483647;
+      }
+      h = (h * 33 + 124) % 2147483647;
+    };
+    mix(HlsDownloader.stripUriQuery(playlist.initUri));
+    mix(playlist.initByteRange);
+    for (const seg of segs) {
+      mix(HlsDownloader.stripUriQuery(seg.uri));
+      mix(seg.byteRange);
+      mix(seg.keyMethod);
+      mix(HlsDownloader.stripUriQuery(seg.keyUri));
+      mix(seg.keyIv);
     }
-    return `${segs.length}_v2_${h.toString(16)}`;
+    return `${segs.length}_v3_${h.toString(16)}`;
   }
 
   /** r585：旧格式指纹（无 _v2_）且分片总数与当前清单一致——旧哈希含
    * Query 无法反推路径比对，迁移判定只能核总数；总数一致即按同清单
    * 接受并在 start 里把存值升级为 v2（一次性）。总数不一致仍判换内容。 */
   private static isLegacyPlaylistKey(key: string, segCount: number): boolean {
-    if (key.length === 0 || key.indexOf('_v2_') >= 0) {
+    if (key.length === 0 || key.indexOf('_v3_') >= 0) {
       return false;
     }
     const us: number = key.indexOf('_');
@@ -3710,7 +4013,7 @@ export class HlsDownloader {
    * 任务）不代表清单拉不到，逐次一试的成本只是一次快速失败。
    */
   private async fetchPlaylistViaUtls(playlistUrl: string, task: DownloadTaskInfo): Promise<string> {
-    const tmpPath: string = `${TempDirs.taskTempDir(task)}/.hls_utls_playlist_${task.id}.tmp`;
+    const tmpPath: string = `${TempDirs.taskTempDir(task)}/.hls_utls_playlist_${task.id}_${Date.now()}_${++HlsDownloader.fetchTmpSeq}.tmp`;
     let failReason: string = '';
     try {
       const bridge: typeof import('./UtlsProbeBridge') | null = await HlsDownloader.getUtls();
@@ -3737,13 +4040,13 @@ export class HlsDownloader {
             let buf: ArrayBuffer;
             try {
               buf = new ArrayBuffer(stat.size);
-              fs.readSync(f.fd, buf);
+              readFullyExact(f.fd, buf);
             } finally {
               fs.closeSync(f);
             }
             const body: string = new util.TextDecoder().decodeToString(new Uint8Array(buf));
             if (body.trim().length > 0) {
-              logInfo(`清单（uTLS）：取到正文（${body.length} 字符）: ${playlistUrl.substring(0, 100)}`);
+              logInfo(`清单（uTLS）：取到正文（${body.length} 字符）: ${redactUrlForLog(playlistUrl)}`);
               return body;
             }
             failReason = '正文为空';
@@ -3763,7 +4066,7 @@ export class HlsDownloader {
       }
     }
     this.lastPlaylistUtls403 = failReason.indexOf('403') >= 0;
-    logWarn(`清单（uTLS）：未取到正文（${failReason}），回落现行清单链: ${playlistUrl.substring(0, 100)}`);
+    logWarn(`清单（uTLS）：未取到正文（${failReason}），回落现行清单链: ${redactUrlForLog(playlistUrl)}`);
     return '';
   }
 
@@ -3910,6 +4213,10 @@ export class HlsDownloader {
         return pageText;
       } catch (e) {
         const err: Error = HttpClient.normalizeError(e as Object);
+        if (playlistMemHit) {
+          BrowserGateHosts.dropPlaylistRoute(plHost608);
+          logWarn(`清单：host ${plHost608} 前置链路线记忆失效（浏览器页链失败：${err.message}），已删账恢复全链`);
+        }
         // r523：场景重评——浏览器页链以分离类错误（或导航取流超时）收场、
         // 且此刻复查确认浏览器页已不在（同步信号已灭或探针转阴）：不是
         // 链本身不行，是进链时页面刚被弹出、分流判据被陈旧探针骗过
@@ -3962,7 +4269,7 @@ export class HlsDownloader {
     // r239：再试 CDP——页面内 fetch 是子资源请求（CDN 放行），Network.getResponseBody
     // 在网络层读正文，CORS 拦不住（导航已死：r238 日志 CDN 对导航直接 403）。
     if (CdpFetcher.isAvailable()) {
-      logWarn(`清单改走 CDP: ${playlistUrl}`);
+      logWarn(`清单改走 CDP: ${redactUrlForLog(playlistUrl)}`);
       try {
         const cdpText: string = await CdpFetcher.fetchText(playlistUrl, referer);
         if (cdpText.trim().length > 0) {
@@ -4091,9 +4398,10 @@ export class HlsDownloader {
   }
 
   /** 拉取一个 m3u8 清单（先取正文，再解析） */
-  private async parsePlaylist(playlistUrl: string, task: DownloadTaskInfo): Promise<HlsPlaylist> {
+  private async parsePlaylist(playlistUrl: string, task: DownloadTaskInfo,
+    depth: number = 0, visited: string[] = []): Promise<HlsPlaylist> {
     const text: string = await this.fetchPlaylistText(playlistUrl, task);
-    return await this.parsePlaylistContent(text, playlistUrl, task);
+    return await this.parsePlaylistContent(text, playlistUrl, task, depth, visited);
   }
 
   /**
@@ -4126,7 +4434,14 @@ export class HlsDownloader {
 
   /** 解析 m3u8 正文：主播放列表自动选最高码率变体；媒体播放列表解析分片 */
   private async parsePlaylistContent(text: string, baseUrl: string,
-    task: DownloadTaskInfo): Promise<HlsPlaylist> {
+    task: DownloadTaskInfo, depth: number = 0,
+    visited: string[] = []): Promise<HlsPlaylist> {
+    if (depth > 5) {
+      throw new Error('主播放列表嵌套过深（超过 5 层），疑似循环引用');
+    }
+    if (visited.indexOf(baseUrl) >= 0) {
+      throw new Error('主播放列表循环引用，已停止解析');
+    }
     const body: string = (text ?? '').trimStart();
     if (body.length === 0) {
       throw new Error('播放列表为空');
@@ -4140,12 +4455,14 @@ export class HlsDownloader {
     // 媒体分片的 #EXT-X-BYTERANGE 仍不支持，在 parseMediaPlaylist 里按行判（MAP 行里的 BYTERANGE 不算）。
     // 主播放列表：按 BANDWIDTH 选最高码率的变体
     if (body.includes('#EXT-X-STREAM-INF')) {
-      const pick: VariantPick | null = HlsDownloader.pickBestVariant(body, baseUrl);
+      const pick: VariantPick | null = HlsDownloader.pickVariant(body, baseUrl,
+        task.qualityKey ?? '', task.qualityBandwidth ?? 0);
       if (!pick) {
         throw new Error('主播放列表中没有可用的变体流');
       }
-      logInfo(`主播放列表，选用变体: ${pick.url}`);
-      const playlist: HlsPlaylist = await this.parsePlaylist(pick.url, task);
+      logInfo(`主播放列表，选用变体: ${redactUrlForLog(pick.url)} bandwidth=${pick.bandwidth} height=${pick.height} qualityKey=${task.qualityKey ?? ''} qualityBandwidth=${task.qualityBandwidth ?? 0}`);
+      const playlist: HlsPlaylist = await this.parsePlaylist(pick.url, task,
+        depth + 1, visited.concat([baseUrl]));
       // r614：变体带 AUDIO 组 = 分离音轨（视频流本身无声）。在主清单
       // EXT-X-MEDIA 里按 GROUP-ID 选音轨（DEFAULT=YES 优先、其次
       // AUTOSELECT=YES、再取组内第一条带 URI 的）；选不到带 URI 的
@@ -4156,7 +4473,7 @@ export class HlsDownloader {
         if (audio) {
           playlist.audioUrl = audio.url;
           playlist.audioName = audio.audioGroup;
-          logInfo(`独立音轨：EXT-X-MEDIA 组 ${pick.audioGroup} 选用「${audio.audioGroup}」清单 ${audio.url}，视频下完后拉音轨合并`);
+          logInfo(`独立音轨：EXT-X-MEDIA 组 ${pick.audioGroup} 选用「${audio.audioGroup}」清单 ${redactUrlForLog(audio.url)}，视频下完后拉音轨合并`);
         } else {
           logWarn(`独立音轨：变体声明 AUDIO 组 ${pick.audioGroup}，但主清单无带 URI 的 TYPE=AUDIO 条目，成品可能无声`);
         }
@@ -4167,6 +4484,100 @@ export class HlsDownloader {
   }
 
   /** 解析 EXT-X-* 属性表（值可带引号、引号内可含逗号） */
+  private static collectVariants(text: string, baseUrl: string): VariantPick[] {
+    const variants: VariantPick[] = [];
+    const lines: string[] = text.split(/\r?\n/);
+    for (let i: number = 0; i < lines.length; i++) {
+      const line: string = lines[i].trim();
+      if (!line.startsWith('#EXT-X-STREAM-INF:')) {
+        continue;
+      }
+      const attrs: Map<string, string> = HlsDownloader.parseHlsAttrs(
+        line.substring('#EXT-X-STREAM-INF:'.length));
+      const parsedBandwidth: number = parseInt(attrs.get('BANDWIDTH') ?? '', 10);
+      const bandwidth: number = Number.isFinite(parsedBandwidth) && parsedBandwidth > 0 ?
+        parsedBandwidth : 0;
+      const resolution: string = attrs.get('RESOLUTION') ?? '';
+      const resMatch: RegExpMatchArray | null = resolution.match(/^(\d+)[xX](\d+)$/);
+      let width: number = 0;
+      let height: number = 0;
+      if (resMatch !== null) {
+        width = parseInt(resMatch[1], 10);
+        height = parseInt(resMatch[2], 10);
+      }
+      const codecs: string = attrs.get('CODECS') ?? '';
+      const audioGroup: string = attrs.get('AUDIO') ?? '';
+      let effectiveBandwidth: number = bandwidth;
+      if (audioGroup.length > 0 && /ac-3|ec-3/i.test(codecs)) {
+        effectiveBandwidth = Math.floor(bandwidth * 0.9);
+      }
+      let uri: string = '';
+      for (let j: number = i + 1; j < lines.length; j++) {
+        const cand: string = lines[j].trim();
+        if (cand.length === 0) {
+          continue;
+        }
+        if (cand.startsWith('#EXT-X-STREAM-INF:')) {
+          break;
+        }
+        if (cand.startsWith('#')) {
+          continue;
+        }
+        uri = cand;
+        i = j;
+        break;
+      }
+      if (uri.length === 0) {
+        continue;
+      }
+      variants.push({
+        url: resolveUrl(baseUrl, uri),
+        audioGroup: audioGroup,
+        bandwidth: bandwidth,
+        height: height,
+        width: width,
+        codecs: codecs,
+        effectiveBandwidth: effectiveBandwidth
+      });
+    }
+    return variants;
+  }
+
+  /**
+   * 列出主播放列表全部画质选项（去重后按码率降序）。
+   * 非 m3u8 正文抛错；媒体播放列表（无变体）返回空数组。
+   */
+  static listQualities(text: string, baseUrl: string): HlsQualityOption[] {
+    const body: string = text.trimStart();
+    if (!body.startsWith('#EXTM3U')) {
+      throw new Error('清单不是 m3u8 格式（可能被 CDN 拦截）');
+    }
+    const options: HlsQualityOption[] = [];
+    if (body.indexOf('#EXT-X-STREAM-INF:') < 0) {
+      return options;
+    }
+    const variants: VariantPick[] = HlsDownloader.collectVariants(body, baseUrl);
+    const seen: Set<string> = new Set<string>();
+    for (const variant of variants) {
+      const key: string = HlsDownloader.stripUriQuery(variant.url);
+      const dedupeKey: string = `${key}\n${variant.bandwidth}\n${variant.height}`;
+      if (seen.has(dedupeKey)) {
+        continue;
+      }
+      seen.add(dedupeKey);
+      const option: HlsQualityOption = new HlsQualityOption();
+      option.key = key;
+      option.bandwidth = variant.bandwidth;
+      option.width = variant.width;
+      option.height = variant.height;
+      option.codecs = variant.codecs;
+      option.audioGroup = variant.audioGroup;
+      options.push(option);
+    }
+    options.sort((a: HlsQualityOption, b: HlsQualityOption) => b.bandwidth - a.bandwidth);
+    return options;
+  }
+
   private static parseHlsAttrs(line: string): Map<string, string> {
     const attrs: Map<string, string> = new Map<string, string>();
     const re: RegExp = /([A-Z0-9-]+)=("[^"]*"|[^,]*)/g;
@@ -4182,35 +4593,51 @@ export class HlsDownloader {
     return attrs;
   }
 
-  /** 从主播放列表选最高 BANDWIDTH 的变体（带其 AUDIO 组 id） */
-  private static pickBestVariant(text: string, baseUrl: string): VariantPick | null {
-    const lines: string[] = text.split('\n').map((l: string) => l.trim());
-    let best: VariantPick | null = null;
-    let bestBandwidth = -1;
-    for (let i = 0; i < lines.length; i++) {
-      const line: string = lines[i];
-      if (line.startsWith('#EXT-X-STREAM-INF')) {
-        const attrs: Map<string, string> = HlsDownloader.parseHlsAttrs(line);
-        let bandwidth: number = parseInt(attrs.get('BANDWIDTH') ?? '0', 10);
-        // r614：分离音轨为 ac-3/ec-3 的变体做兼容性折算——同画质档常有
-        // AAC 组与 AC3 组两条，AC3 进 MP4 封装兼容性差（合并易失败），
-        // 码率接近时优先 AAC 组；AC3 档码率明显更高时仍选它。
-        const codecs: string = (attrs.get('CODECS') ?? '').toLowerCase();
-        if ((attrs.get('AUDIO') ?? '').length > 0 &&
-          (codecs.includes('ac-3') || codecs.includes('ec-3'))) {
-          bandwidth = Math.floor(bandwidth * 0.9);
+  /** r751：按画质偏好选变体：qualityKey 精确匹配优先，其次
+   * qualityBandwidth 上限内最高有效码率，最后全局最高有效码率。 */
+  private static pickVariant(text: string, baseUrl: string,
+    qualityKey: string, qualityBandwidth: number): VariantPick | null {
+    const variants: VariantPick[] = HlsDownloader.collectVariants(text, baseUrl);
+    if (variants.length === 0) {
+      return null;
+    }
+    const better = (a: VariantPick, b: VariantPick): boolean => {
+      if (a.effectiveBandwidth !== b.effectiveBandwidth) {
+        return a.effectiveBandwidth > b.effectiveBandwidth;
+      }
+      if (a.bandwidth !== b.bandwidth) {
+        return a.bandwidth > b.bandwidth;
+      }
+      return a.height > b.height;
+    };
+    if (qualityKey.length > 0) {
+      let exact: VariantPick | null = null;
+      for (const v of variants) {
+        if (HlsDownloader.stripUriQuery(v.url) === qualityKey &&
+          (exact === null || better(v, exact))) {
+          exact = v;
         }
-        for (let j = i + 1; j < lines.length; j++) {
-          const uriLine: string = lines[j];
-          if (uriLine.length > 0 && !uriLine.startsWith('#')) {
-            if (bandwidth > bestBandwidth) {
-              bestBandwidth = bandwidth;
-              best = { url: resolveUrl(baseUrl, uriLine),
-                audioGroup: attrs.get('AUDIO') ?? '' };
-            }
-            break;
-          }
+      }
+      if (exact !== null) {
+        return exact;
+      }
+    }
+    if (qualityBandwidth > 0) {
+      let capped: VariantPick | null = null;
+      for (const v of variants) {
+        if (v.bandwidth > 0 && v.bandwidth <= qualityBandwidth &&
+          (capped === null || better(v, capped))) {
+          capped = v;
         }
+      }
+      if (capped !== null) {
+        return capped;
+      }
+    }
+    let best: VariantPick = variants[0];
+    for (const v of variants) {
+      if (better(v, best)) {
+        best = v;
       }
     }
     return best;
@@ -4244,7 +4671,7 @@ export class HlsDownloader {
       const lang: string = attrs.get('LANGUAGE') ?? '';
       const label: string = lang.length > 0 && name.length > 0 ?
         `${name} (${lang})` : (name.length > 0 ? name : lang);
-      const cand: VariantPick = { url: resolveUrl(baseUrl, uri), audioGroup: label };
+      const cand: VariantPick = { url: resolveUrl(baseUrl, uri), audioGroup: label, bandwidth: 0, height: 0, width: 0, codecs: '', effectiveBandwidth: 0 };
       if (attrs.get('DEFAULT') === 'YES') {
         return cand;
       }
@@ -4273,37 +4700,50 @@ export class HlsDownloader {
     // r186 M-32：#EXT-X-BYTERANGE 是“下一分片的字节区间”，@o 省略时从上一分片结尾接着算
     let pendingByteRange = '';
     let nextByteOffset = 0;
+    let prevSegUri = '';
+    let prevSegWasRange = false;
     for (const line of lines) {
       if (line.startsWith('#EXT-X-MAP')) {
-        // fMP4 初始化分片：URI="init.mp4"，可带 BYTERANGE="720@0"（只拉该区间）
         const uriMatch: RegExpExecArray | null = /URI="([^"]+)"/.exec(line);
-        if (uriMatch) {
-          const newInitUri: string = resolveUrl(baseUrl, uriMatch[1]);
-          // r585：清单中途换初始化分片（多 #EXT-X-MAP）暂不支持逐段切换，
-          // 只用最后一个——打日志留痕，成品异常时可定位
-          if (initUri.length > 0 && segments.length > 0 &&
-            HlsDownloader.stripUriQuery(newInitUri) !== HlsDownloader.stripUriQuery(initUri)) {
-            logWarn(`fMP4 清单中途更换初始化分片（第 ${segments.length} 片处），暂不支持逐段切换、仅用最后一个，成品可能异常`);
-          }
-          initUri = newInitUri;
-        }
         const rangeMatch: RegExpExecArray | null = /BYTERANGE="([^"]+)"/.exec(line);
-        if (rangeMatch) {
-          initByteRange = rangeMatch[1];
+        const newInitUri: string = uriMatch ? resolveUrl(baseUrl, uriMatch[1]) : '';
+        const newInitRange: string = rangeMatch ? rangeMatch[1] : '';
+        if (newInitRange.length > 0 && parseByteRangeSpec(newInitRange) === null) {
+          throw new Error(`初始化分片 BYTERANGE 非法:${newInitRange}`);
+        }
+        if (initUri.length === 0 && segments.length > 0) {
+          throw new Error('暂不支持首个 EXT-X-MAP 出现在媒体分片之后的 HLS 流');
+        }
+        if (initUri.length > 0 &&
+          (HlsDownloader.stripUriQuery(newInitUri) !== HlsDownloader.stripUriQuery(initUri) ||
+            newInitRange !== initByteRange)) {
+          throw new Error('暂不支持清单中途更换初始化分片（多 EXT-X-MAP）的 HLS 流');
+        }
+        if (newInitUri.length > 0) {
+          initUri = newInitUri;
+          initByteRange = newInitRange;
         }
       } else if (line.startsWith('#EXT-X-BYTERANGE')) {
-        // r186 M-32：媒体分片的字节区间（独立一行，作用于下一行分片 URI）
-        const m: RegExpExecArray | null = /#EXT-X-BYTERANGE:(\d+)(?:@(\d+))?/.exec(line);
+        const m: RegExpExecArray | null = /^#EXT-X-BYTERANGE:(\d+)(?:@(\d+))?$/.exec(line);
         if (!m) {
           throw new Error(`#EXT-X-BYTERANGE 格式非法: ${line}`);
         }
-        const len: number = parseInt(m[1], 10);
-        const off: number = m[2] !== undefined ? parseInt(m[2], 10) : nextByteOffset;
-        if (isNaN(len) || isNaN(off) || len <= 0 || off < 0) {
+        const len: number = Number(m[1]);
+        if (!Number.isSafeInteger(len) || len <= 0) {
           throw new Error(`#EXT-X-BYTERANGE 非法: ${line}`);
         }
+        let off: number;
+        if (m[2] !== undefined) {
+          off = Number(m[2]);
+          if (!Number.isSafeInteger(off) || off < 0) {
+            throw new Error(`#EXT-X-BYTERANGE 非法: ${line}`);
+          }
+        } else {
+          // 省略偏移只能沿用同资源前一区间分片的结束位置，下一行 URI
+          // 尚未知，先记待定标记，落分片时核对同 URI。
+          off = -1;
+        }
         pendingByteRange = `${len}@${off}`;
-        nextByteOffset = off + len;
       } else if (line.startsWith('#EXT-X-MEDIA-SEQUENCE')) {
         const m: RegExpExecArray | null = /#EXT-X-MEDIA-SEQUENCE:(\d+)/.exec(line);
         if (m) {
@@ -4316,7 +4756,7 @@ export class HlsDownloader {
           keyUri = '';
           keyIv = '';
           keyMethod = '';
-        } else if (method === 'AES-128' || method === 'AES-256' || method === 'SAMPLE-AES') {
+        } else if (method === 'AES-128' || method === 'AES-256' || method === 'SAMPLE-AES' || method === 'SAMPLE-AES-CTR') {
           // r186 M-31：AES-256 与 AES-128 同格式（密钥地址 + 可选 IV），密钥长度决定算法
           // r188 M-31：SAMPLE-AES 同样是密钥地址 + 可选 IV，但解密走按样本 CTR（decryptSampleAesSegment）
           const uriMatch: RegExpExecArray | null = /URI="([^"]+)"/.exec(line);
@@ -4324,11 +4764,11 @@ export class HlsDownloader {
           if (keyUri.length === 0) {
             throw new Error(`${method} 加密但缺少密钥地址（KEY URI）`);
           }
-          const ivMatch: RegExpExecArray | null = /IV=0x([0-9a-fA-F]+)/.exec(line);
+          const ivMatch: RegExpExecArray | null = /IV=0[xX]([0-9a-fA-F]+)/.exec(line);
           keyIv = ivMatch ? ivMatch[1] : '';
           keyMethod = method;
         } else {
-          throw new Error(`暂不支持 ${method.length > 0 ? method : '未知'} 加密的 HLS 流（仅支持 AES-128 / AES-256 / SAMPLE-AES / 不加密）`);
+          throw new Error(`暂不支持 ${method.length > 0 ? method : '未知'} 加密的 HLS 流（仅支持 AES-128 / AES-256 / SAMPLE-AES / SAMPLE-AES-CTR / 不加密）`);
         }
       } else if (line.startsWith('#EXTINF')) {
         const m: RegExpExecArray | null = /#EXTINF:([\d.]+)/.exec(line);
@@ -4342,7 +4782,21 @@ export class HlsDownloader {
         seg.keyMethod = keyMethod;
         seg.index = index;
         // r186 M-32：本分片的字节区间（没有就是整文件）
-        seg.byteRange = pendingByteRange;
+        if (pendingByteRange.length > 0) {
+          const specParts: string[] = pendingByteRange.split('@');
+          if (specParts[1] === '-1') {
+            if (!prevSegWasRange || prevSegUri !== seg.uri) {
+              throw new Error('#EXT-X-BYTERANGE 省略偏移但前一分片不是同资源的区间分片，无法推导偏移');
+            }
+            seg.byteRange = `${specParts[0]}@${nextByteOffset}`;
+          } else {
+            seg.byteRange = pendingByteRange;
+          }
+          const resolved: ByteRangeSpec | null = parseByteRangeSpec(seg.byteRange);
+          nextByteOffset = resolved ? resolved.start + resolved.length : 0;
+        }
+        prevSegUri = seg.uri;
+        prevSegWasRange = seg.byteRange.length > 0;
         pendingByteRange = '';
         segments.push(seg);
         index++;
@@ -4402,8 +4856,8 @@ export class HlsDownloader {
       await WebViewFetcher.waitUntilReady(HlsDownloader.WEBVIEW_REMOUNT_WAIT_MS);
       // r229：先试 WebView“下载”（不走 CORS，初始化分片是二进制文件，fetch 会被 CORS 拦）
       try {
-        logWarn(`初始化分片原生拉取失败（${lastError.message}），改走 WebView 下载: ${uri}`);
-        const tmpPath: string = `${TempDirs.taskTempDir(task)}/.hls_init_${task.id}.tmp`;
+        logWarn(`初始化分片原生拉取失败（${lastError.message}），改走 WebView 下载: ${redactUrlForLog(uri)}`);
+        const tmpPath: string = `${TempDirs.taskTempDir(task)}/.hls_init_${task.id}_${Date.now()}_${++HlsDownloader.fetchTmpSeq}.tmp`;
         try {
           await WebViewDownloader.download(uri, tmpPath);
           const stat: fs.Stat = fs.statSync(tmpPath);
@@ -4421,7 +4875,7 @@ export class HlsDownloader {
             const f: fs.File = fs.openSync(tmpPath, fs.OpenMode.READ_ONLY);
             try {
               initBuf = new ArrayBuffer(len);
-              fs.readSync(f.fd, initBuf, { offset: off, length: len });
+              readFullyExact(f.fd, initBuf, len, off);
             } finally {
               fs.closeSync(f);
             }
@@ -4429,7 +4883,7 @@ export class HlsDownloader {
             const f: fs.File = fs.openSync(tmpPath, fs.OpenMode.READ_ONLY);
             try {
               initBuf = new ArrayBuffer(stat.size);
-              fs.readSync(f.fd, initBuf);
+              readFullyExact(f.fd, initBuf);
             } finally {
               fs.closeSync(f);
             }
@@ -4449,7 +4903,7 @@ export class HlsDownloader {
       // r239：CDP（页面 fetch 是子资源请求，getResponseBody 在网络层读正文，CORS 拦不住）。
       if (CdpFetcher.isAvailable()) {
         try {
-          logWarn(`初始化分片改走 CDP: ${uri}`);
+          logWarn(`初始化分片改走 CDP: ${redactUrlForLog(uri)}`);
           return await this.fetchInitSegmentViaCdp(uri, byteRange, task);
         } catch (e) {
           lastError = HttpClient.normalizeError(e as Object);
@@ -4457,20 +4911,9 @@ export class HlsDownloader {
         }
       }
       try {
-        const webHeaders: Record<string, string> = {};
-        for (const k of Object.keys(headers)) {
-          webHeaders[k] = headers[k];
-        }
-        if (byteRange.length > 0) {
-          const parts: string[] = byteRange.split('@');
-          const len: number = parseInt(parts[0], 10);
-          const off: number = parts.length > 1 ? parseInt(parts[1], 10) : 0;
-          if (!isNaN(len) && !isNaN(off) && len > 0 && off >= 0) {
-            webHeaders['Range'] = `bytes=${off}-${off + len - 1}`;
-          }
-        }
-        logWarn(`初始化分片改走 WebView fetch: ${uri}`);
-        return await WebViewFetcher.fetchArrayBuffer(uri, webHeaders);
+        logWarn(`初始化分片改走 WebView fetch: ${redactUrlForLog(uri)}`);
+        return await HlsDownloader.fetchCheckedWebBuffer(
+          undefined, uri, byteRange, headers, false);
       } catch (e) {
         lastError = HttpClient.normalizeError(e as Object);
       }
@@ -4501,13 +4944,84 @@ export class HlsDownloader {
    * 下载不走 CORS，.ts 分片不再被“Failed to fetch”拦）。下到临时文件再读进内存。
    * 带 BYTERANGE 时整文件下下来再截该区间（罕见，接受重复下载的代价）。
    */
+  /** r751：WebView/host fetch 统一拉取：BYTERANGE 校验回包长度，
+   * 服务端忽略 Range 回整文件时截取区间；进度按有效字节记账，
+   * 失败回滚已计入增量。task 为 undefined 时不记账（init 分片）。 */
+  private static async fetchCheckedWebBuffer(
+    task: DownloadTaskInfo | undefined, uri: string, byteRange: string,
+    headers: Record<string, string>, viaHost: boolean,
+    onBytes?: (task: DownloadTaskInfo) => void): Promise<ArrayBuffer> {
+    const spec: ByteRangeSpec | null = byteRange.length > 0 ?
+      parseByteRangeSpec(byteRange) : null;
+    if (byteRange.length > 0 && spec === null) {
+      throw new Error(`BYTERANGE 非法: ${byteRange}`);
+    }
+    const webHeaders: Record<string, string> = {};
+    for (const k of Object.keys(headers)) {
+      webHeaders[k] = headers[k];
+    }
+    if (spec !== null) {
+      webHeaders['Range'] = `bytes=${spec.start}-${spec.start + spec.length - 1}`;
+    }
+    let lastReceived: number = 0;
+    const reportBytes = (received: number): void => {
+      if (!task) {
+        return;
+      }
+      const effective: number = spec !== null ?
+        Math.min(received, spec.length) : received;
+      const delta: number = effective - lastReceived;
+      if (delta > 0) {
+        lastReceived = effective;
+        task.downloadedSize += delta;
+        if (onBytes) {
+          onBytes(task);
+        }
+      }
+    };
+    try {
+      let buf: ArrayBuffer = viaHost ?
+        await WebViewFetcher.fetchArrayBufferViaHost(uri, webHeaders, reportBytes) :
+        await WebViewFetcher.fetchArrayBuffer(uri, webHeaders, reportBytes);
+      if (spec !== null) {
+        if (buf.byteLength === spec.length) {
+          // 区间回包，整段即所需
+        } else if (buf.byteLength >= spec.start + spec.length) {
+          buf = buf.slice(spec.start, spec.start + spec.length);
+        } else {
+          throw new Error(`BYTERANGE 回包长度不足：实际=${buf.byteLength}，需要=${spec.length}@${spec.start}`);
+        }
+      }
+      if (task) {
+        const adjust: number = buf.byteLength - lastReceived;
+        if (adjust !== 0) {
+          task.downloadedSize = Math.max(0, task.downloadedSize + adjust);
+          lastReceived = buf.byteLength;
+          if (onBytes) {
+            onBytes(task);
+          }
+        }
+      }
+      return buf;
+    } catch (e) {
+      if (task && lastReceived > 0) {
+        task.downloadedSize = Math.max(0, task.downloadedSize - lastReceived);
+        lastReceived = 0;
+        if (onBytes) {
+          onBytes(task);
+        }
+      }
+      throw e as Error;
+    }
+  }
+
   private async fetchSegmentViaWebViewDownload(task: DownloadTaskInfo, seg: HlsSegment,
     onBytes?: (task: DownloadTaskInfo) => void): Promise<ArrayBuffer> {
     if (!WebViewDownloader.available()) {
       throw new Error('WebView 未就绪');
     }
     // 临时文件：和任务文件同目录（不跨盘），文件名带分片序号防重名
-    const tmpPath: string = `${TempDirs.taskTempDir(task)}/.hls_seg_${task.id}_${seg.index}.tmp`;
+    const tmpPath: string = `${TempDirs.taskTempDir(task)}/.hls_seg_${task.id}_${seg.index}_${Date.now()}_${++HlsDownloader.fetchTmpSeq}.tmp`;
     let lastReceived: number = 0;
     try {
       await WebViewDownloader.download(seg.uri, tmpPath, (received: number): void => {
@@ -4535,7 +5049,7 @@ export class HlsDownloader {
         const f: fs.File = fs.openSync(tmpPath, fs.OpenMode.READ_ONLY);
         try {
           buf = new ArrayBuffer(len);
-          fs.readSync(f.fd, buf, { offset: off, length: len });
+          readFullyExact(f.fd, buf, len, off);
         } finally {
           fs.closeSync(f);
         }
@@ -4543,7 +5057,7 @@ export class HlsDownloader {
         const f: fs.File = fs.openSync(tmpPath, fs.OpenMode.READ_ONLY);
         try {
           buf = new ArrayBuffer(stat.size);
-          fs.readSync(f.fd, buf);
+          readFullyExact(f.fd, buf);
         } finally {
           fs.closeSync(f);
         }
@@ -4558,6 +5072,12 @@ export class HlsDownloader {
       await SpeedLimiter.getInstance().throttle(task.id, task.url, buf.byteLength);
       this.noteSegBodySource(task, seg.index, 'WebView 下载');
       return buf;
+    } catch (e) {
+      task.downloadedSize = Math.max(0, task.downloadedSize - lastReceived);
+      if (onBytes) {
+        onBytes(task);
+      }
+      throw e as Error;
     } finally {
       try {
         fs.unlinkSync(tmpPath);
@@ -4579,7 +5099,7 @@ export class HlsDownloader {
     if (!WebViewDownloader.available()) {
       throw new Error('WebView 未就绪');
     }
-    const tmpPath: string = `${TempDirs.taskTempDir(task)}/.hls_key_${task.id}.tmp`;
+    const tmpPath: string = `${TempDirs.taskTempDir(task)}/.hls_key_${task.id}_${Date.now()}_${++HlsDownloader.fetchTmpSeq}.tmp`;
     try {
       await WebViewDownloader.download(keyUri, tmpPath);
       const stat: fs.Stat = fs.statSync(tmpPath);
@@ -4589,7 +5109,7 @@ export class HlsDownloader {
       const f: fs.File = fs.openSync(tmpPath, fs.OpenMode.READ_ONLY);
       try {
         const buf: ArrayBuffer = new ArrayBuffer(stat.size);
-        fs.readSync(f.fd, buf);
+        readFullyExact(f.fd, buf);
         return buf;
       } finally {
         fs.closeSync(f);
@@ -4607,39 +5127,8 @@ export class HlsDownloader {
   private async fetchSegmentViaWebView(task: DownloadTaskInfo, seg: HlsSegment,
     headers: Record<string, string>,
     onBytes?: (task: DownloadTaskInfo) => void): Promise<ArrayBuffer> {
-    let lastReceived = 0;
-    // r186 M-32：带 BYTERANGE 的分片走 WebView 时也带 Range 头，只拉该区间
-    const webHeaders: Record<string, string> = {};
-    for (const k of Object.keys(headers)) {
-      webHeaders[k] = headers[k];
-    }
-    if (seg.byteRange.length > 0) {
-      const parts: string[] = seg.byteRange.split('@');
-      const len: number = parseInt(parts[0], 10);
-      const off: number = parts.length > 1 ? parseInt(parts[1], 10) : 0;
-      if (!isNaN(len) && !isNaN(off) && len > 0 && off >= 0) {
-        webHeaders['Range'] = `bytes=${off}-${off + len - 1}`;
-      }
-    }
-    const buf: ArrayBuffer = await WebViewFetcher.fetchArrayBuffer(seg.uri, webHeaders,
-      (received: number) => {
-        // base64 截到达就累加进度，别等整段拉完才跳变（否则界面一直 0 B，看着像卡死）
-        const delta: number = received - lastReceived;
-        lastReceived = received;
-        if (delta > 0) {
-          task.downloadedSize += delta;
-          if (onBytes) {
-            onBytes(task);
-          }
-        }
-      });
-    // base64 估算的零头（末尾补位）在这里校准成实际字节数
-    if (buf.byteLength > lastReceived) {
-      task.downloadedSize += buf.byteLength - lastReceived;
-      if (onBytes) {
-        onBytes(task);
-      }
-    }
+    const buf: ArrayBuffer = await HlsDownloader.fetchCheckedWebBuffer(
+      task, seg.uri, seg.byteRange, headers, false, onBytes);
     await SpeedLimiter.getInstance().throttle(task.id, task.url, buf.byteLength);
     this.noteSegBodySource(task, seg.index, 'WebView fetch');
     return buf;
@@ -4698,36 +5187,8 @@ export class HlsDownloader {
   private async fetchSegmentViaHostFetch(task: DownloadTaskInfo, seg: HlsSegment,
     onBytes?: (task: DownloadTaskInfo) => void): Promise<ArrayBuffer> {
     const headers: Record<string, string> = this.headersFor(task, seg.uri);
-    let lastReceived = 0;
-    const webHeaders: Record<string, string> = {};
-    for (const k of Object.keys(headers)) {
-      webHeaders[k] = headers[k];
-    }
-    if (seg.byteRange.length > 0) {
-      const parts: string[] = seg.byteRange.split('@');
-      const len: number = parseInt(parts[0], 10);
-      const off: number = parts.length > 1 ? parseInt(parts[1], 10) : 0;
-      if (!isNaN(len) && !isNaN(off) && len > 0 && off >= 0) {
-        webHeaders['Range'] = `bytes=${off}-${off + len - 1}`;
-      }
-    }
-    const buf: ArrayBuffer = await WebViewFetcher.fetchArrayBufferViaHost(seg.uri, webHeaders,
-      (received: number) => {
-        const delta: number = received - lastReceived;
-        lastReceived = received;
-        if (delta > 0) {
-          task.downloadedSize += delta;
-          if (onBytes) {
-            onBytes(task);
-          }
-        }
-      });
-    if (buf.byteLength > lastReceived) {
-      task.downloadedSize += buf.byteLength - lastReceived;
-      if (onBytes) {
-        onBytes(task);
-      }
-    }
+    const buf: ArrayBuffer = await HlsDownloader.fetchCheckedWebBuffer(
+      task, seg.uri, seg.byteRange, headers, true, onBytes);
     await SpeedLimiter.getInstance().throttle(task.id, task.url, buf.byteLength);
     this.noteSegBodySource(task, seg.index, '宿主 fetch');
     return buf;
@@ -4751,8 +5212,8 @@ export class HlsDownloader {
     if (!bridge) {
       throw new Error('Aria2 不可用');
     }
-    const tmpPath: string = `${TempDirs.taskTempDir(task)}/.hls_aria2_playlist_${task.id}.tmp`;
-    logInfo(`Aria2 拉清单: ${playlistUrl.substring(0, 100)}`);
+    const tmpPath: string = `${TempDirs.taskTempDir(task)}/.hls_aria2_playlist_${task.id}_${Date.now()}_${++HlsDownloader.fetchTmpSeq}.tmp`;
+    logInfo(`Aria2 拉清单: ${redactUrlForLog(playlistUrl)}`);
     // r605：单级时限竞速——超时按取消键掐断 native 会话快速回落，
     // 不陪握手卡死吃满 connect-timeout/max-tries（见常量注）。取消键
     // 独立于任务 runKey，掐清单不误伤同任务在途分片批。迟到落定的
@@ -4764,16 +5225,24 @@ export class HlsDownloader {
     fetchPromise.catch((): void => {
       // 超时取消后的迟到拒绝：竞速分支已处置
     });
-    const text: string = await Promise.race([
-      fetchPromise,
-      new Promise<string>((_resolve: (v: string) => void,
-        reject: (err: Error) => void): void => {
-        setTimeout((): void => {
-          bridge.cancelDownload(cancelKey);
-          reject(new Error(`Aria2 拉清单超时（${Math.round(HlsDownloader.ARIA2_PLAYLIST_TIMEOUT_MS / 1000)} 秒未回，已取消本级快速回落）`));
-        }, HlsDownloader.ARIA2_PLAYLIST_TIMEOUT_MS);
-      })
-    ]);
+    let timer: number = -1;
+    let text: string;
+    try {
+      text = await Promise.race([
+        fetchPromise,
+        new Promise<string>((_resolve: (v: string) => void,
+          reject: (err: Error) => void): void => {
+          timer = setTimeout((): void => {
+            bridge.cancelDownload(cancelKey);
+            reject(new Error(`Aria2 拉清单超时（${Math.round(HlsDownloader.ARIA2_PLAYLIST_TIMEOUT_MS / 1000)} 秒未回，已取消本级快速回落）`));
+          }, HlsDownloader.ARIA2_PLAYLIST_TIMEOUT_MS);
+        })
+      ]);
+    } finally {
+      if (timer >= 0) {
+        clearTimeout(timer);
+      }
+    }
     logInfo(`Aria2 拉清单完成: ${text.length} 字节`);
     return text;
   }
@@ -4799,7 +5268,7 @@ export class HlsDownloader {
       }
       range = `${off}-${off + len - 1}`;
     }
-    logInfo(`Aria2 拉分片 ${seg.index}: ${seg.uri.substring(0, 100)}`);
+    logInfo(`Aria2 拉分片 ${seg.index}: ${redactUrlForLog(seg.uri)}`);
     // 本分片 native 已报字节数（增量基准）：进度回调报的是本分片绝对字节，
     // 转增量再累加；完成时按实际字节数补齐余量，不双算。
     // r456：带本轮取消键——暂停/取消时 native 按键摘除本分片（见 pause）。
@@ -4848,7 +5317,7 @@ export class HlsDownloader {
     const f: fs.File = fs.openSync(tmpPath, fs.OpenMode.READ_ONLY);
     try {
       const buf: ArrayBuffer = new ArrayBuffer(stat.size);
-      fs.readSync(f.fd, buf);
+      readFullyExact(f.fd, buf);
       return buf;
     } finally {
       fs.closeSync(f);
@@ -4885,20 +5354,22 @@ export class HlsDownloader {
         throw new Error(`分片 BYTERANGE 非法: ${seg.byteRange}`);
       }
       buf = await HttpClient.fetchRange(seg.uri, off, off + len - 1, headers);
-      counted.bytes += buf.byteLength;
-      task.downloadedSize += buf.byteLength;
+      if (!counted.settled) {
+        counted.bytes += buf.byteLength;
+        task.downloadedSize += buf.byteLength;
+      }
     } else {
       let lastReceived: number = 0;
       buf = await HttpClient.fetchArrayBufferWithProgress(seg.uri, headers,
         (received: number): void => {
           const delta: number = received - lastReceived;
           lastReceived = received;
-          if (delta > 0) {
+          if (delta > 0 && !counted.settled) {
             counted.bytes += delta;
             task.downloadedSize += delta;
           }
         });
-      if (buf.byteLength > lastReceived) {
+      if (buf.byteLength > lastReceived && !counted.settled) {
         counted.bytes += buf.byteLength - lastReceived;
         task.downloadedSize += buf.byteLength - lastReceived;
       }
@@ -4919,60 +5390,67 @@ export class HlsDownloader {
       return await primary();
     }
     const t0: number = Date.now();
-    let primarySettled: boolean = false;
-    const primaryP: Promise<ArrayBuffer> = primary().then(
-      (buf: ArrayBuffer): ArrayBuffer => {
-        primarySettled = true;
-        return buf;
+    let primaryDone: boolean = false;
+    const primaryP: Promise<HedgeResult> = primary().then(
+      (buf: ArrayBuffer): HedgeResult => {
+        primaryDone = true;
+        return { buf: buf, isHedge: false };
       },
-      (e: Object): ArrayBuffer => {
-        primarySettled = true;
+      (e: Object): HedgeResult => {
+        primaryDone = true;
         throw e instanceof Error ? e : new Error(`${e}`);
       });
     const timerP: Promise<null> = new Promise<null>((resolve: (v: null) => void): void => {
       setTimeout((): void => resolve(null), TAIL_HEDGE_AFTER_MS);
     });
-    const first: ArrayBuffer | null = await Promise.race([primaryP, timerP]);
-    if (first !== null || primarySettled) {
-      return await primaryP;
+    const first: HedgeResult | null = await Promise.race([primaryP, timerP]);
+    if (first !== null || primaryDone) {
+      return (await primaryP).buf;
     }
     if (state.active >= TAIL_HEDGE_MAX || state.hedged.has(seg.index) ||
       this.pauseFlags.has(task.id) || this.cancelFlags.has(task.id)) {
-      return await primaryP;
+      return (await primaryP).buf;
     }
     state.hedged.add(seg.index);
     state.active++;
     logInfo(`尾部竞速：分片 ${seg.index} 原请求已 ${Date.now() - t0}ms 未完成，另起原生备用路竞速（在途竞速 ${state.active}/${TAIL_HEDGE_MAX}）`);
-    const counted: TailHedgeCounted = { bytes: 0 };
-    let hedgeWon: boolean = false;
-    const hedgeP: Promise<ArrayBuffer> = this.fetchTailHedgeNative(task, seg, counted)
-      .then((buf: ArrayBuffer): ArrayBuffer => {
-        state.active--;
-        return buf;
-      }, (e: Object): ArrayBuffer => {
-        state.active--;
-        // 竞速败者进度扣回，失败不计三振、不结算
+    const counted: TailHedgeCounted = { bytes: 0, settled: false };
+    const settleCounted = (deduct: boolean): void => {
+      if (counted.settled) {
+        return;
+      }
+      counted.settled = true;
+      if (deduct && counted.bytes > 0) {
         task.downloadedSize = Math.max(0, task.downloadedSize - counted.bytes);
+      }
+      counted.bytes = 0;
+    };
+    const hedgeP: Promise<HedgeResult> = this.fetchTailHedgeNative(task, seg, counted)
+      .then((buf: ArrayBuffer): HedgeResult => {
+        state.active--;
+        return { buf: buf, isHedge: true };
+      }, (e: Object): HedgeResult => {
+        state.active--;
+        settleCounted(true);
         throw e instanceof Error ? e : new Error(`${e}`);
       });
     try {
-      const winner: ArrayBuffer = await Promise.any([primaryP, hedgeP]);
-      hedgeWon = !primarySettled;
-      if (hedgeWon) {
+      const winner: HedgeResult = await Promise.any([primaryP, hedgeP]);
+      if (winner.isHedge) {
+        settleCounted(false);
         logInfo(`尾部竞速：分片 ${seg.index} 备用路先完成（${Date.now() - t0}ms），原请求结果将丢弃`);
         this.noteSegBodySource(task, seg.index, '尾部竞速原生');
       } else {
-        // 原请求胜：竞速败者落定后扣回其进度增量
-        hedgeP.then((buf: ArrayBuffer): void => {
-          task.downloadedSize = Math.max(0, task.downloadedSize - counted.bytes);
-        }, (e: Object): void => {
-          // 失败路径已在 hedgeP 内扣回
+        hedgeP.then((_r: HedgeResult): void => {
+          settleCounted(true);
+        }, (_e: Object): void => {
+          // 失败路径已在 hedgeP 内结算扣回
         });
       }
-      return winner;
+      return winner.buf;
     } catch (e) {
-      // 两路都失败：抛原请求错误（竞速失败不改变结算口径）
-      return await primaryP;
+      settleCounted(true);
+      return (await primaryP).buf;
     }
   }
 
@@ -5459,7 +5937,7 @@ export class HlsDownloader {
     const batchStartMs: number = Date.now();
     // r591：整批 BYTERANGE 时 items=0，不打 Aria2 批量行误导日志
     if (items.length > 0) {
-      logInfo(`Aria2 批量拉分片 ${batch[0].index}~${batch[batch.length - 1].index}（${items.length} 片一会话${batch.length > HlsDownloader.concurrency() ? `，滑动窗口预取、在途由 Aria2 并发上限封顶、完成即补发` : ''}）: ${batch[0].uri.substring(0, 100)}`);
+      logInfo(`Aria2 批量拉分片 ${batch[0].index}~${batch[batch.length - 1].index}（${items.length} 片一会话${batch.length > HlsDownloader.concurrency() ? `，滑动窗口预取、在途由 Aria2 并发上限封顶、完成即补发` : ''}）: ${redactUrlForLog(batch[0].uri)}`);
     }
     if (nativeRangeIdx.length > 0) {
       logInfo(`BYTERANGE 分片 ${nativeRangeIdx.length} 片走原生Range(BYTERANGE) 精确区间，不进 Aria2 批量` +
@@ -5585,6 +6063,11 @@ export class HlsDownloader {
         } catch (e2) {
           // 临时文件删不掉也不阻塞
         }
+        try {
+          fs.unlinkSync(tmpPath + '.aria2');
+        } catch (e2) {
+          // 控制文件不存在就不管
+        }
       }
     }
     // 失败片的临时文件清掉（aria2 可能留了半截文件；与单片路径
@@ -5595,6 +6078,11 @@ export class HlsDownloader {
         fs.unlinkSync(`${TempDirs.taskTempDir(task)}/.hls_aria2_seg_${task.id}_${seg.index}.tmp`);
       } catch (e) {
         // 不存在/删不掉都不阻塞
+      }
+      try {
+        fs.unlinkSync(`${TempDirs.taskTempDir(task)}/.hls_aria2_seg_${task.id}_${seg.index}.tmp.aria2`);
+      } catch (e) {
+        // 控制文件不存在就不管
       }
     }
     await this.runCappedPool(fallbackIdx.length, HlsDownloader.concurrency(),
@@ -5624,7 +6112,7 @@ export class HlsDownloader {
     if (!bridge) {
       throw new Error('Aria2 不可用');
     }
-    const tmpPath: string = `${TempDirs.taskTempDir(task)}/.hls_aria2_init_${task.id}.tmp`;
+    const tmpPath: string = `${TempDirs.taskTempDir(task)}/.hls_aria2_init_${task.id}_${Date.now()}_${++HlsDownloader.fetchTmpSeq}.tmp`;
     let range: string = '';
     if (byteRange.length > 0) {
       const parts: string[] = byteRange.split('@');
@@ -5635,7 +6123,7 @@ export class HlsDownloader {
       }
       range = `${off}-${off + len - 1}`;
     }
-    logInfo(`Aria2 拉初始化分片: ${uri.substring(0, 100)}`);
+    logInfo(`Aria2 拉初始化分片: ${redactUrlForLog(uri)}`);
     const buf: ArrayBuffer = await bridge.fetchArrayBuffer(uri, headers, tmpPath, range,
       undefined, '', true);
     if (byteRange.length > 0) {
@@ -5655,8 +6143,8 @@ export class HlsDownloader {
     if (!bridge) {
       throw new Error('Aria2 不可用');
     }
-    const tmpPath: string = `${TempDirs.taskTempDir(task)}/.hls_aria2_key_${task.id}.tmp`;
-    logInfo(`Aria2 拉密钥: ${keyUri.substring(0, 100)}`);
+    const tmpPath: string = `${TempDirs.taskTempDir(task)}/.hls_aria2_key_${task.id}_${Date.now()}_${++HlsDownloader.fetchTmpSeq}.tmp`;
+    logInfo(`Aria2 拉密钥: ${redactUrlForLog(keyUri)}`);
     return await bridge.fetchArrayBuffer(keyUri, headers, tmpPath, '', undefined, '', true);
   }
 
@@ -5677,7 +6165,7 @@ export class HlsDownloader {
       if (HlsDownloader.is403(e as Error) && WebViewFetcher.hasWebController()) {
         // r515：先等 WebView 重新挂载（回前台续传竞态）。
         await WebViewFetcher.waitUntilReady(HlsDownloader.WEBVIEW_REMOUNT_WAIT_MS);
-        logWarn(`密钥原生拉取 403，改走 WebView 下载: ${keyUri}`);
+        logWarn(`密钥原生拉取 403，改走 WebView 下载: ${redactUrlForLog(keyUri)}`);
         try {
           return await this.fetchKeyViaWebViewDownload(keyUri, task);
         } catch (err) {
@@ -5748,9 +6236,17 @@ export class HlsDownloader {
       throw new Error('旁听终止：无清单上下文（start 未登记分片表）');
     }
     const dir: string = TempDirs.taskTempDir(task); // r631：旁听抄片进临时子目录
-    const infos: PassiveSegmentInfo[] = segments.map((s: HlsSegment): PassiveSegmentInfo => {
-      return { index: s.index, uri: s.uri, duration: s.duration };
-    });
+    let infos: PassiveSegmentInfo[];
+    const cachedInfos: PassiveInfoCacheEntry | undefined =
+      this.passiveSegmentInfoCache.get(task.id);
+    if (cachedInfos && cachedInfos.source === segments) {
+      infos = cachedInfos.infos;
+    } else {
+      infos = segments.map((s: HlsSegment): PassiveSegmentInfo => {
+        return { index: s.index, uri: s.uri, duration: s.duration };
+      });
+      this.passiveSegmentInfoCache.set(task.id, { source: segments, infos: infos });
+    }
     // r527 诊断：P0 基线 = 现行「原生+会话头」口径中的身份三件（UA+Referer+
     // Cookie，按本分片地址现拼，与原生通道实际所发一致），随会话交给旁听器
     // 内的探针电池。Cookie 值只在内存里传递、不进日志（sessionHeadersFor
@@ -5833,13 +6329,15 @@ export class HlsDownloader {
       throw new Error(`旁听正文未落盘: 分片 ${seg.index}（计数播种误报已覆盖）`);
     }
     if (stat.size <= 0) {
-      throw new Error('旁听：抄到的分片是空文件');
+      CdpPassiveSniffer.uncoverIndex(task.id, seg.index);
+      logWarn(`旁听：分片 ${seg.index} 标记已覆盖但正文为空，摘除标记按未抄到处理`);
+      throw new Error(`旁听正文未落盘: 分片 ${seg.index}（空文件，已摘覆盖标记）`);
     }
     const f: fs.File = fs.openSync(path, fs.OpenMode.READ_ONLY);
     let buf: ArrayBuffer;
     try {
       buf = new ArrayBuffer(stat.size);
-      fs.readSync(f.fd, buf);
+      readFullyExact(f.fd, buf);
     } finally {
       fs.closeSync(f);
     }
@@ -5893,7 +6391,7 @@ export class HlsDownloader {
           let buf: ArrayBuffer;
           try {
             buf = new ArrayBuffer(stat.size);
-            fs.readSync(f.fd, buf);
+            readFullyExact(f.fd, buf);
           } finally {
             fs.closeSync(f);
           }
@@ -5930,7 +6428,7 @@ export class HlsDownloader {
       const f: fs.File = fs.openSync(path,
         fs.OpenMode.CREATE | fs.OpenMode.TRUNC | fs.OpenMode.READ_WRITE);
       try {
-        fs.writeSync(f.fd, JSON.stringify(Array.from(ids)));
+        writeTextFully(f.fd, JSON.stringify(Array.from(ids)));
       } finally {
         fs.closeSync(f);
       }
@@ -6020,6 +6518,7 @@ export class HlsDownloader {
       return;
     }
     CdpPassiveSniffer.seedVerdict(task.id, rec.verdict);
+    this.restoredRecipeMarks.set(task.id, rec);
     logInfo(`HLS：任务 ${task.id} 从落盘恢复探针配方（P7=${rec.verdict.p7Status} P1=${rec.verdict.p1Status}，存于 ${new Date(rec.savedAt).toLocaleString()}），本轮免重跑探针直接判读接管`);
   }
 
@@ -6071,15 +6570,28 @@ export class HlsDownloader {
    */
   private persistTakeoverRecipe(task: DownloadTaskInfo, verdict: DiagTakeoverVerdict): void {
     try {
+      const restored: PersistedTakeoverRecipe | undefined =
+        this.restoredRecipeMarks.get(task.id);
+      const sameVerdict: boolean = restored !== undefined &&
+        restored.verdict === verdict;
+      if (!sameVerdict) {
+        this.restoredRecipeMarks.delete(task.id);
+      }
       const rec: PersistedTakeoverRecipe = {
         taskId: task.id,
-        savedAt: Date.now(),
+        savedAt: sameVerdict && restored ? restored.savedAt : Date.now(),
         verdict: verdict
       };
+      const text: string = JSON.stringify(rec);
+      if (new util.TextEncoder().encodeInto(text).length > 16384) {
+        logWarn(`HLS：任务 ${task.id} 探针配方超过读端上限 16384 字节，不落盘并删除旧配方`);
+        this.deleteTakeoverRecipe(task);
+        return;
+      }
       const f: fs.File = fs.openSync(HlsDownloader.takeoverRecipePath(task),
         fs.OpenMode.CREATE | fs.OpenMode.TRUNC | fs.OpenMode.READ_WRITE);
       try {
-        fs.writeSync(f.fd, JSON.stringify(rec));
+        writeTextFully(f.fd, text);
       } finally {
         fs.closeSync(f);
       }
@@ -6106,7 +6618,7 @@ export class HlsDownloader {
       let text: string = '';
       try {
         const buf: ArrayBuffer = new ArrayBuffer(st.size);
-        fs.readSync(f.fd, buf);
+        readFullyExact(f.fd, buf);
         text = new util.TextDecoder().decodeToString(new Uint8Array(buf));
       } finally {
         fs.closeSync(f);
@@ -6132,6 +6644,7 @@ export class HlsDownloader {
 
   /** r707：删落盘配方（任务完成/删除/接管判死失效回退时调，删不掉不阻塞）。 */
   private deleteTakeoverRecipe(task: DownloadTaskInfo): void {
+    this.restoredRecipeMarks.delete(task.id);
     try {
       fs.unlinkSync(HlsDownloader.takeoverRecipePath(task));
     } catch (e) {
@@ -6176,10 +6689,19 @@ export class HlsDownloader {
       writtenBytes: writtenBytes
     };
     try {
+      const text: string = JSON.stringify(rec);
+      if (new util.TextEncoder().encodeInto(text).length > 4096) {
+        if (!this.writeTruthWarned.has(task.id)) {
+          this.writeTruthWarned.add(task.id);
+          logWarn('写盘真相超过读端上限 4096 字节，不落盘并删除旧真相（本任务只记一次）');
+        }
+        this.deleteWriteTruth(task);
+        return;
+      }
       const f: fs.File = fs.openSync(HlsDownloader.writeTruthPath(task),
         fs.OpenMode.CREATE | fs.OpenMode.TRUNC | fs.OpenMode.READ_WRITE);
       try {
-        fs.writeSync(f.fd, JSON.stringify(rec));
+        writeTextFully(f.fd, text);
       } finally {
         fs.closeSync(f);
       }
@@ -6204,7 +6726,7 @@ export class HlsDownloader {
       let text: string = '';
       try {
         const buf: ArrayBuffer = new ArrayBuffer(st.size);
-        fs.readSync(f.fd, buf);
+        readFullyExact(f.fd, buf);
         text = new util.TextDecoder().decodeToString(new Uint8Array(buf));
       } finally {
         fs.closeSync(f);
@@ -6424,10 +6946,8 @@ export class HlsDownloader {
       rateSuccessStreak: 0,
       adaptSegs: 0,
       adaptMsTotal: 0,
-      host5xxTimes: [],
-      hostBreakerUntil: 0,
-      hostBreakerLevel: 0,
-      hostProbing: false,
+      hostBreakers: new Map<string, HostBreaker>(),
+      hedgeActive: 0,
       adaptLastChangeAt: 0,
       adaptLastDir: 0,
       eofTimes: [],
@@ -6464,7 +6984,7 @@ export class HlsDownloader {
    */
   private static rewriteSegHost(seg: HlsSegment, fromHost: string,
     toHost: string): HlsSegment | null {
-    const m: RegExpExecArray | null = /^(https?:\/\/)([^\/]+)(\/.*)?$/i.exec(seg.uri);
+    const m: RegExpExecArray | null = /^(https?:\/\/)([^/?#]+)([/?#].*)?$/i.exec(seg.uri);
     if (!m || m[2].toLowerCase() !== fromHost) {
       return null;
     }
@@ -6509,7 +7029,6 @@ export class HlsDownloader {
     // r563：同时在途对冲路数（本批内计数；批间串行结算，等价于
     // 本任务封顶）。对冲只在原请求超 TAKEOVER_HEDGE_AFTER_MS 未
     // 完成时起、每片至多 1 次，封顶防慢片成片时请求量翻倍失控。
-    let hedgeActive: number = 0;
     // r565：自适应并发在途闸门——工人循环开满上限个，实际同时取片
     // 数由 state.concurrency 卡住：降并发时在途片自然落定、闸门外
     // 工人轮询等待不再补片；升并发时等待工人在轮询间隔内补上。
@@ -6576,7 +7095,13 @@ export class HlsDownloader {
         // r604：5xx 熔断闸门——冷却期/探针期新片等待不发请求；
         // 冷却到期首个工人认领探针（检查与认领同 tick，单线程安全）
         let isHostProbe: boolean = false;
-        while (state.hostBreakerUntil > Date.now() || state.hostProbing) {
+        const effHost: string = hostnameOf(effSeg.uri);
+        let breaker: HostBreaker | undefined = state.hostBreakers.get(effHost);
+        if (!breaker) {
+          breaker = { times: [], until: 0, level: 0, probing: false };
+          state.hostBreakers.set(effHost, breaker);
+        }
+        while (breaker.until > Date.now() || breaker.probing) {
           if (this.cancelFlags.has(task.id) || this.pauseFlags.has(task.id) ||
             this.takeoverDeadTasks.has(task.id)) {
             break;
@@ -6585,21 +7110,33 @@ export class HlsDownloader {
             setTimeout(resolve, 500);
           });
         }
-        if (state.hostBreakerUntil > 0 && state.hostBreakerUntil <= Date.now() &&
-          !state.hostProbing) {
-          state.hostProbing = true;
+        if (this.cancelFlags.has(task.id) || this.pauseFlags.has(task.id) ||
+          this.takeoverDeadTasks.has(task.id)) {
+          settledErrs[idx] = new Error('ARIA2_CANCELLED: 下载已被暂停取消');
+          active--;
+          continue;
+        }
+        if (breaker.until > 0 && breaker.until <= Date.now() &&
+          !breaker.probing) {
+          breaker.probing = true;
           isHostProbe = true;
-          logInfo(`直拉接管：主机 5xx 熔断冷却到期，分片 ${seg.index} 单探针试探恢复`);
+          logInfo(`直拉接管：主机 ${effHost} 5xx 熔断冷却到期，分片 ${seg.index} 单探针试探恢复`);
         }
         const segT0: number = Date.now();
         const fetchOnce = async (hedge: boolean): Promise<TakeoverFetchOutcome> => {
           try {
             let buf: ArrayBuffer;
+            const authorizedHost: boolean = effHost === state.playerHost ||
+              effHost === state.playlistHost || sameSiteUrl(task.url, effSeg.uri);
             if (state.route === 'utls' && state.recipe) {
-              buf = await this.fetchSegmentViaUtls(task, effSeg, undefined, state.recipe,
+              const recipe: UtlsRecipe = authorizedHost ? state.recipe :
+                { ua: state.recipe.ua, referer: state.recipe.referer, cookie: '' };
+              buf = await this.fetchSegmentViaUtls(task, effSeg, undefined, recipe,
                 hedge ? '_h' : '', true);
             } else {
-              buf = await this.fetchSegmentViaPlayerNative(task, effSeg, state.headers,
+              const headers: Record<string, string> = authorizedHost ?
+                state.headers : this.headersFor(task, effSeg.uri);
+              buf = await this.fetchSegmentViaPlayerNative(task, effSeg, headers,
                 undefined, true);
             }
             return { ok: true, buf: buf, err: null, who: hedge ? '对冲' : '原请求', ms: Date.now() - segT0 };
@@ -6621,13 +7158,22 @@ export class HlsDownloader {
           })
         ]);
         if (outcome === null && state.concurrency > TAKEOVER_CONC_MIN &&
-          hedgeActive < (HlsDownloader.takeoverPoolTasks.size > 1 ? 1 : TAKEOVER_HEDGE_MAX) &&
+          state.hedgeActive < (HlsDownloader.takeoverPoolTasks.size > 1 ? 1 : TAKEOVER_HEDGE_MAX) &&
           !this.takeoverDeadTasks.has(task.id) &&
           !this.cancelFlags.has(task.id) && !this.pauseFlags.has(task.id)) {
           hedged = true;
-          hedgeActive++;
-          logInfo(`直拉接管对冲：分片 ${seg.index} 原请求已 ${Date.now() - segT0}ms 未完成，另起一路对冲（在途对冲 ${hedgeActive}/${HlsDownloader.takeoverPoolTasks.size > 1 ? 1 : TAKEOVER_HEDGE_MAX}）`);
+          state.hedgeActive++;
+          logInfo(`直拉接管对冲：分片 ${seg.index} 原请求已 ${Date.now() - segT0}ms 未完成，另起一路对冲（在途对冲 ${state.hedgeActive}/${HlsDownloader.takeoverPoolTasks.size > 1 ? 1 : TAKEOVER_HEDGE_MAX}）`);
           const hedgeP: Promise<TakeoverFetchOutcome> = fetchOnce(true);
+          let hedgeRemaining: number = 2;
+          const releaseHedge = (): void => {
+            hedgeRemaining--;
+            if (hedgeRemaining === 0) {
+              state.hedgeActive--;
+            }
+          };
+          origP.then(releaseHedge, releaseHedge);
+          hedgeP.then(releaseHedge, releaseHedge);
           outcome = await new Promise<TakeoverFetchOutcome>(
             (resolve: (o: TakeoverFetchOutcome) => void): void => {
               let settled: boolean = false;
@@ -6675,7 +7221,6 @@ export class HlsDownloader {
               };
               setTimeout(tick, 500);
             });
-          hedgeActive--;
           logInfo(`直拉接管对冲：分片 ${seg.index} ${outcome.ok ? `胜者=${outcome.who}，耗时 ${outcome.ms}ms` : '两路皆败，按原请求错误回落'}`);
         } else if (outcome === null) {
           // r607：未起对冲的在途片也要响应暂停——旧口径裸 await 原请求，
@@ -6800,25 +7345,26 @@ export class HlsDownloader {
             break;
           }
           const bNow: number = Date.now();
-          state.host5xxTimes = state.host5xxTimes.filter(
+          breaker.times = breaker.times.filter(
             (t: number): boolean => bNow - t <= TAKEOVER_5XX_WINDOW_MS);
-          state.host5xxTimes.push(bNow);
-          if (state.host5xxTimes.length < TAKEOVER_5XX_THRESHOLD &&
-            state.hostBreakerUntil <= bNow) {
+          breaker.times.push(bNow);
+          if (breaker.times.length < TAKEOVER_5XX_THRESHOLD &&
+            breaker.until <= bNow) {
             break;
           }
-          if (state.hostBreakerUntil <= bNow) {
-            state.hostBreakerLevel++;
+          if (breaker.until <= bNow) {
+            breaker.level++;
             const coolMs: number = Math.min(TAKEOVER_5XX_COOLDOWN_MAX_MS,
-              TAKEOVER_5XX_COOLDOWN_MS * Math.pow(2, state.hostBreakerLevel - 1));
-            state.hostBreakerUntil = bNow + coolMs;
-            logWarn(`直拉接管：同主机 5xx 熔断（${TAKEOVER_5XX_WINDOW_MS / 1000}s 内 ${state.host5xxTimes.length} 次，最新 HTTP ${bst}），暂停直拉 ${Math.round(coolMs / 1000)}s，失败片延后直拉重试不涌旁听（不计判死）`);
+              TAKEOVER_5XX_COOLDOWN_MS * Math.pow(2, breaker.level - 1));
+            breaker.until = bNow + coolMs;
+            logWarn(`直拉接管：同主机 5xx 熔断（${TAKEOVER_5XX_WINDOW_MS / 1000}s 内 ${breaker.times.length} 次，最新 HTTP ${bst}），暂停直拉 ${Math.round(coolMs / 1000)}s，失败片延后直拉重试不涌旁听（不计判死）`);
           }
           if (isHostProbe) {
-            state.hostProbing = false;
+            breaker.probing = false;
             isHostProbe = false;
+            logWarn(`直拉接管：主机 ${effHost} 5xx 熔断探针失败（状态=${bst}），重新冷却 ${Math.round(Math.max(0, breaker.until - Date.now()) / 1000)}s 后再探`);
           }
-          while (state.hostBreakerUntil > Date.now() || state.hostProbing) {
+          while (breaker.until > Date.now() || breaker.probing) {
             if (this.cancelFlags.has(task.id) || this.pauseFlags.has(task.id)) {
               break;
             }
@@ -6829,8 +7375,8 @@ export class HlsDownloader {
           if (this.cancelFlags.has(task.id) || this.pauseFlags.has(task.id)) {
             break;
           }
-          if (!state.hostProbing && state.hostBreakerUntil > 0) {
-            state.hostProbing = true;
+          if (!breaker.probing && breaker.until > 0) {
+            breaker.probing = true;
             isHostProbe = true;
           }
           breakerRetry++;
@@ -6840,12 +7386,12 @@ export class HlsDownloader {
           outcome.ms = Date.now() - bRetryT0;
         }
         if (isHostProbe) {
-          state.hostProbing = false;
+          breaker.probing = false;
           if (outcome.ok) {
-            state.hostBreakerUntil = 0;
-            state.host5xxTimes = [];
-            if (state.hostBreakerLevel > 0) {
-              state.hostBreakerLevel--;
+            breaker.until = 0;
+            breaker.times = [];
+            if (breaker.level > 0) {
+              breaker.level--;
             }
             logInfo('直拉接管：主机 5xx 熔断探针成功，恢复直拉（并发由自适应渐进）');
           }
@@ -7113,6 +7659,7 @@ export class HlsDownloader {
     // 改由接管池在胜者确定后统一记一次。进度由逐片跳变（与 uTLS
     // 路线同口径）。
     let lastReceived: number = 0;
+    let counted: number = 0;
     try {
       let buf: ArrayBuffer;
       if (seg.byteRange.length > 0) {
@@ -7124,6 +7671,7 @@ export class HlsDownloader {
         }
         buf = await HttpClient.fetchRange(seg.uri, off, off + len - 1, headers);
         if (!deferAccounting) {
+          counted += buf.byteLength;
           task.downloadedSize += buf.byteLength;
           if (onBytes) {
             onBytes(task);
@@ -7135,6 +7683,7 @@ export class HlsDownloader {
             const delta: number = received - lastReceived;
             lastReceived = received;
             if (delta > 0 && !deferAccounting) {
+              counted += delta;
               task.downloadedSize += delta;
               if (onBytes) {
                 onBytes(task);
@@ -7142,6 +7691,7 @@ export class HlsDownloader {
             }
           });
         if (!deferAccounting && buf.byteLength > lastReceived) {
+          counted += buf.byteLength - lastReceived;
           task.downloadedSize += buf.byteLength - lastReceived;
           if (onBytes) {
             onBytes(task);
@@ -7155,7 +7705,7 @@ export class HlsDownloader {
       return buf;
     } catch (e) {
       if (!deferAccounting) {
-        task.downloadedSize = Math.max(0, task.downloadedSize - lastReceived);
+        task.downloadedSize = Math.max(0, task.downloadedSize - counted);
       }
       throw HttpClient.normalizeError(e as Object);
     }
@@ -7230,7 +7780,7 @@ export class HlsDownloader {
       cookie = session.headers['Cookie'] ?? '';
       referer = task.referer;
     }
-    const tmpPath: string = `${TempDirs.taskTempDir(task)}/.hls_utls_seg_${task.id}_${seg.index}${tmpSuffix}.tmp`;
+    const tmpPath: string = `${TempDirs.taskTempDir(task)}/.hls_utls_seg_${task.id}_${seg.index}${tmpSuffix}_${Date.now()}_${++HlsDownloader.fetchTmpSeq}.tmp`;
     const segStartMs: number = Date.now();
     const text: string = await bridge.utlsFetchToFileText(seg.uri, referer, cookie, ua, tmpPath);
     // r535：Go 侧证书放宽过（CERT_RELAXED: 1）先记账（每任务一行明示）
@@ -7273,13 +7823,14 @@ export class HlsDownloader {
     // 读 Go 侧落下的分片文件（与旁听级同口径：读完删临时文件）
     const stat: fs.Stat = fs.statSync(tmpPath);
     if (stat.size <= 0) {
+      try { fs.unlinkSync(tmpPath); } catch (e) { /* 不存在 */ }
       throw new Error('uTLS 直拉：落盘的分片是空文件');
     }
     const f: fs.File = fs.openSync(tmpPath, fs.OpenMode.READ_ONLY);
     let buf: ArrayBuffer;
     try {
       buf = new ArrayBuffer(stat.size);
-      fs.readSync(f.fd, buf);
+      readFullyExact(f.fd, buf);
     } finally {
       fs.closeSync(f);
     }
@@ -7433,7 +7984,7 @@ export class HlsDownloader {
     } catch (e) {
       lastError = HttpClient.normalizeError(e as Object);
     }
-    throw lastError ?? new Error(`挂起分片补抓失败: ${seg.uri}`);
+    throw lastError ?? new Error(`挂起分片补抓失败: ${redactUrlForLog(seg.uri)}`);
   }
 
   /**
@@ -7466,7 +8017,7 @@ export class HlsDownloader {
       lastError = HttpClient.normalizeError(e as Object);
       logWarn(`挂起补片：分片 ${seg.index} 宿主 fetch 也失败: ${lastError.message}`);
     }
-    throw lastError ?? new Error(`挂起分片补抓失败: ${seg.uri}`);
+    throw lastError ?? new Error(`挂起分片补抓失败: ${redactUrlForLog(seg.uri)}`);
   }
 
   /**
@@ -7516,7 +8067,7 @@ export class HlsDownloader {
             logWarn(`分片 ${seg.index} 漏接宿主补抓失败（${lastError.message}，本级用时 ${Date.now() - rescueStart}ms），续走 WebView 下载各级`);
           }
         } else {
-          logWarn(`分片旁听失败（${lastError.message}，本级用时 ${Date.now() - sniffStart}ms），改试 WebView 下载: ${seg.uri.substring(0, 100)}`);
+          logWarn(`分片旁听失败（${lastError.message}，本级用时 ${Date.now() - sniffStart}ms），改试 WebView 下载: ${redactUrlForLog(seg.uri)}`);
         }
       }
     }
@@ -7539,23 +8090,23 @@ export class HlsDownloader {
       return buf;
     } catch (e) {
       lastError = HttpClient.normalizeError(e as Object);
-      logWarn(`分片 WebView 下载失败（${lastError.message}，本级用时 ${Date.now() - dlStart}ms），改试 CDP: ${seg.uri.substring(0, 100)}`);
+      logWarn(`分片 WebView 下载失败（${lastError.message}，本级用时 ${Date.now() - dlStart}ms），改试 CDP: ${redactUrlForLog(seg.uri)}`);
     }
     if (CdpFetcher.isAvailable()) {
       try {
         return await this.fetchSegmentViaCdp(task, seg, this.headersFor(task, seg.uri), onBytes);
       } catch (e) {
         lastError = HttpClient.normalizeError(e as Object);
-        logWarn(`分片 CDP 失败（${lastError.message}），改试 WebView fetch: ${seg.uri.substring(0, 100)}`);
+        logWarn(`分片 CDP 失败（${lastError.message}），改试 WebView fetch: ${redactUrlForLog(seg.uri)}`);
       }
     }
     try {
       return await this.fetchSegmentViaWebView(task, seg, this.headersFor(task, seg.uri), onBytes);
     } catch (e) {
       lastError = HttpClient.normalizeError(e as Object);
-      logWarn(`分片 WebView fetch 也失败: ${seg.uri.substring(0, 100)} - ${lastError.message}`);
+      logWarn(`分片 WebView fetch 也失败: ${redactUrlForLog(seg.uri)} - ${lastError.message}`);
     }
-    throw lastError ?? new Error(`分片下载失败: ${seg.uri}`);
+    throw lastError ?? new Error(`分片下载失败: ${redactUrlForLog(seg.uri)}`);
   }
 
   /** 拉取一个分片的二进制内容，带 3 次重试 */
@@ -7577,7 +8128,7 @@ export class HlsDownloader {
         try {
           return await this.fetchSegmentViaUtlsCounted(task, seg, onBytes);
         } catch (e) {
-          logWarn(`分片 ${seg.index} uTLS 直拉失败（${(e as Error).message}），改走浏览器链: ${seg.uri.substring(0, 100)}`);
+          logWarn(`分片 ${seg.index} uTLS 直拉失败（${(e as Error).message}），改走浏览器链: ${redactUrlForLog(seg.uri)}`);
         }
       }
       return await this.fetchSegmentViaBrowserChain(task, seg, onBytes);
@@ -7679,21 +8230,21 @@ export class HlsDownloader {
         try {
           return await this.fetchSegmentViaWebViewDownload(task, seg, onBytes);
         } catch (e) {
-          logWarn(`分片 WebView 下载失败（${(e as Error).message}），改试 CDP: ${seg.uri.substring(0, 100)}`);
+          logWarn(`分片 WebView 下载失败（${(e as Error).message}），改试 CDP: ${redactUrlForLog(seg.uri)}`);
         }
         // r239：CDP（页面 fetch 是子资源请求，getResponseBody 在网络层读正文，CORS 拦不住）。
         if (CdpFetcher.isAvailable()) {
           try {
             return await this.fetchSegmentViaCdp(task, seg, headers, onBytes);
           } catch (e) {
-            logWarn(`分片 CDP 失败（${(e as Error).message}），改试 WebView fetch: ${seg.uri.substring(0, 100)}`);
+            logWarn(`分片 CDP 失败（${(e as Error).message}），改试 WebView fetch: ${redactUrlForLog(seg.uri)}`);
           }
         }
         try {
           return await this.fetchSegmentViaWebView(task, seg, headers, onBytes);
         } catch (e) {
           lastError = e as Error;
-          logWarn(`分片 WebView 拉取失败（${lastError.message}），改回原生再试: ${seg.uri.substring(0, 100)}`);
+          logWarn(`分片 WebView 拉取失败（${lastError.message}），改回原生再试: ${redactUrlForLog(seg.uri)}`);
           this.webViewPreferredTasks.delete(task.id);
         }
       }
@@ -7804,7 +8355,7 @@ export class HlsDownloader {
           logWarn(`分片 ${seg.index} 原生 TLS 握手失败，不重试同路线、直接降级兜底: ${lastError.message}`);
           break;
         }
-        logWarn(`分片下载失败（第 ${attempt + 1} 次）: ${seg.uri} - ${(e as Error).message}`);
+        logWarn(`分片下载失败（第 ${attempt + 1} 次）: ${redactUrlForLog(seg.uri)} - ${(e as Error).message}`);
         // r618：连接层（VPN 抖动）退避拉长 2/4/8s，给隧道恢复窗口；
         // 非连接类维持 1/2/3s。
         await HlsDownloader.sleep(HttpClient.isConnectionError(lastError) ?
@@ -7856,7 +8407,7 @@ export class HlsDownloader {
           logInfo(`分片 ${seg.index} 经 uTLS 直拉取到（${buf.byteLength} 字节）：任务 ${task.id} 后续分片直走 uTLS 通道`);
           return buf;
         } catch (e) {
-          logWarn(`分片 ${seg.index} uTLS 直拉失败（${HttpClient.normalizeError(e as Object).message}），改试浏览器兜底各级: ${seg.uri.substring(0, 100)}`);
+          logWarn(`分片 ${seg.index} uTLS 直拉失败（${HttpClient.normalizeError(e as Object).message}），改试浏览器兜底各级: ${redactUrlForLog(seg.uri)}`);
         }
       }
       // r517：browserOnly 任务先走旁听级——这是 r516 旁听真机零启动的根因处：
@@ -7884,7 +8435,7 @@ export class HlsDownloader {
           logInfo(`分片 ${seg.index} 经 uTLS 直拉取到（${buf.byteLength} 字节）`);
           return buf;
         } catch (e) {
-          logWarn(`分片 ${seg.index} uTLS 直拉失败（${(e as Error).message}），改试浏览器兜底各级: ${seg.uri.substring(0, 100)}`);
+          logWarn(`分片 ${seg.index} uTLS 直拉失败（${(e as Error).message}），改试浏览器兜底各级: ${redactUrlForLog(seg.uri)}`);
         }
       }
       if (this.browserOnlyTasks.has(task.id) &&
@@ -7905,10 +8456,10 @@ export class HlsDownloader {
               logInfo(`分片 ${seg.index} 经漏接宿主补抓取到（${buf.byteLength} 字节）`);
               return buf;
             } catch (e2) {
-              logWarn(`分片 ${seg.index} 漏接宿主补抓失败（${(e2 as Error).message}），续走浏览器兜底各级: ${seg.uri.substring(0, 100)}`);
+              logWarn(`分片 ${seg.index} 漏接宿主补抓失败（${(e2 as Error).message}），续走浏览器兜底各级: ${redactUrlForLog(seg.uri)}`);
             }
           } else {
-            logWarn(`分片旁听失败（${sniffErr.message}，本级用时 ${Date.now() - sniffStart}ms），改试浏览器兜底各级: ${seg.uri.substring(0, 100)}`);
+            logWarn(`分片旁听失败（${sniffErr.message}，本级用时 ${Date.now() - sniffStart}ms），改试浏览器兜底各级: ${redactUrlForLog(seg.uri)}`);
           }
         }
       }
@@ -7938,34 +8489,34 @@ export class HlsDownloader {
         // r515：先等 WebView 重新挂载（回前台续传竞态）。
         await WebViewFetcher.waitUntilReady(HlsDownloader.WEBVIEW_REMOUNT_WAIT_MS);
         try {
-          logWarn(`分片原生拉取失败（${lastError.message}），改走 WebView 下载: ${seg.uri}`);
+          logWarn(`分片原生拉取失败（${lastError.message}），改走 WebView 下载: ${redactUrlForLog(seg.uri)}`);
           const buf: ArrayBuffer = await this.fetchSegmentViaWebViewDownload(task, seg, onBytes);
           this.webViewPreferredTasks.add(task.id);
           return buf;
         } catch (e) {
           lastError = e as Error;
-          logWarn(`分片 WebView 下载也失败，改试 CDP: ${seg.uri} - ${lastError.message}`);
+          logWarn(`分片 WebView 下载也失败，改试 CDP: ${redactUrlForLog(seg.uri)} - ${lastError.message}`);
         }
         // r239：CDP（页面 fetch 是子资源请求，getResponseBody 在网络层读正文，CORS 拦不住）。
         if (CdpFetcher.isAvailable()) {
           try {
-            logWarn(`分片改走 CDP: ${seg.uri}`);
+            logWarn(`分片改走 CDP: ${redactUrlForLog(seg.uri)}`);
             const buf: ArrayBuffer = await this.fetchSegmentViaCdp(task, seg, headers, onBytes);
             this.webViewPreferredTasks.add(task.id);
             return buf;
           } catch (e) {
             lastError = e as Error;
-            logWarn(`分片 CDP 也失败，改试 WebView fetch: ${seg.uri} - ${lastError.message}`);
+            logWarn(`分片 CDP 也失败，改试 WebView fetch: ${redactUrlForLog(seg.uri)} - ${lastError.message}`);
           }
         }
         try {
-          logWarn(`分片改走 WebView fetch: ${seg.uri}`);
+          logWarn(`分片改走 WebView fetch: ${redactUrlForLog(seg.uri)}`);
           const buf: ArrayBuffer = await this.fetchSegmentViaWebView(task, seg, headers, onBytes);
           this.webViewPreferredTasks.add(task.id);
           return buf;
         } catch (e) {
           lastError = e as Error;
-          logWarn(`分片 WebView 兜底也失败: ${seg.uri} - ${lastError.message}`);
+          logWarn(`分片 WebView 兜底也失败: ${redactUrlForLog(seg.uri)} - ${lastError.message}`);
         }
       }
     }
@@ -7985,7 +8536,7 @@ export class HlsDownloader {
       }
       throw lastError;
     }
-    throw new Error(`分片下载失败: ${seg.uri}`);
+    throw new Error(`分片下载失败: ${redactUrlForLog(seg.uri)}`);
   }
 
   /** AES-128/AES-256-CBC 解密单个分片（密钥长度定算法：16 字节 = AES-128，32 字节 = AES-256） */
@@ -7998,23 +8549,41 @@ export class HlsDownloader {
     return this.decryptSampleAesSegment(data, seg, task);
   }
 
-  /** r189 M-31：TS 的 SAMPLE-AES 解密：解析 188 字节 TS 包，找出各 PID 的 PES 包，
-   * 每包的加密载荷（PES 头之后的 elementary stream 数据，跨多个 TS 包拼成一段）用 AES-128-CTR 解密。
-   * IV = 分片 IV + PES 包序号（每 PID 各自从 0 计数）；PES 头、PAT/PMT、adaptation field 都不加密、不动。
-   * 假设：IV 按 PES 包递增（每 PID 一条计数器），与 fMP4 的“每样本递增”对应；若某条流音画只有一路花，
-   * 说明那路的 IV 语义不同（可能是按 access unit 递增），再按日志调整。 */
-  private async decryptSampleAesTsSegment(data: Uint8Array, seg: HlsSegment, task: DownloadTaskInfo): Promise<Uint8Array> {
-    const headers: Record<string, string> = this.headersFor(task, seg.keyUri);
-    let key: Uint8Array | undefined = this.keyCache.get(seg.keyUri);
-    if (!key) {
-      const keyBuffer: ArrayBuffer = await this.fetchKeyBuffer(seg.keyUri, headers, task);
-      key = new Uint8Array(keyBuffer);
-      // SAMPLE-AES 固定 AES-128，密钥必须是 16 字节
-      if (key.byteLength !== 16) {
-        throw new Error(`SAMPLE-AES 密钥长度异常: ${key.byteLength} 字节，应为 16 字节`);
-      }
-      this.keyCache.set(seg.keyUri, key);
+  /** r751：统一取 SAMPLE-AES 密钥（结果缓存 + 在途 Promise 复用，
+   * 同一 keyUri 并发只拉一次，防临时文件互踩）。 */
+  private async getSampleAesKey(seg: HlsSegment, task: DownloadTaskInfo): Promise<Uint8Array> {
+    const cached: Uint8Array | undefined = this.keyCache.get(seg.keyUri);
+    if (cached) {
+      return cached;
     }
+    let inFlight: Promise<Uint8Array> | undefined = this.keyInFlight.get(seg.keyUri);
+    if (!inFlight) {
+      const keyUri: string = seg.keyUri;
+      inFlight = (async (): Promise<Uint8Array> => {
+        const headers: Record<string, string> = this.headersFor(task, keyUri);
+        const keyBuffer: ArrayBuffer = await this.fetchKeyBuffer(keyUri, headers, task);
+        const key: Uint8Array = new Uint8Array(keyBuffer);
+        if (key.byteLength !== 16) {
+          throw new Error(`SAMPLE-AES 密钥长度异常: ${key.byteLength} 字节，应为 16 字节`);
+        }
+        this.keyCache.set(keyUri, key);
+        return key;
+      })();
+      this.keyInFlight.set(seg.keyUri, inFlight);
+      inFlight.then((_k: Uint8Array): void => {
+        this.keyInFlight.delete(keyUri);
+      }, (_e: Object): void => {
+        this.keyInFlight.delete(keyUri);
+      });
+    }
+    return await inFlight;
+  }
+
+  private async decryptSampleAesTsSegment(data: Uint8Array, seg: HlsSegment, task: DownloadTaskInfo): Promise<Uint8Array> {
+    if (seg.keyMethod !== 'SAMPLE-AES-CTR') {
+      return this.decryptTsPesStandardCbc(data, seg, task);
+    }
+    const key: Uint8Array = await this.getSampleAesKey(seg, task);
     const ivHex: string = seg.keyIv.length > 0 ? seg.keyIv : '00000000000000000000000000000000';
     const baseIv: Uint8Array = HlsDownloader.hexToBytes(ivHex);
     const pesPackets: TsPesPacket[] = HlsDownloader.parseTsPesPackets(data);
@@ -8047,6 +8616,159 @@ export class HlsDownloader {
     return out;
   }
 
+  /** r751：pattern 加密的块偏移（相对样本/PES 载荷起点）：cryptBlocks
+   * 个加密块、skipBlocks 个明文块循环；pattern 未知/为 0 时整段按块。 */
+  private static patternBlockOffsets(start: number, length: number,
+    cryptBlocks: number, skipBlocks: number): number[] {
+    const offsets: number[] = [];
+    const end: number = start + length;
+    if (cryptBlocks <= 0 || skipBlocks <= 0) {
+      for (let off: number = start; off + 16 <= end; off += 16) {
+        offsets.push(off);
+      }
+      return offsets;
+    }
+    const cycle: number = (cryptBlocks + skipBlocks) * 16;
+    for (let base: number = start; base < end; base += cycle) {
+      for (let b: number = 0; b < cryptBlocks; b++) {
+        const off: number = base + b * 16;
+        if (off + 16 <= end) {
+          offsets.push(off);
+        }
+      }
+    }
+    return offsets;
+  }
+
+  /** r751：把解密后的块散射回 PES spans（虚拟载荷偏移 → 物理偏移）。 */
+  private static scatterPesBlocks(out: Uint8Array, pes: TsPesPacket,
+    plain: Uint8Array, offsets: number[]): void {
+    if (plain.byteLength !== offsets.length * 16) {
+      throw new Error(`TS SAMPLE-AES 解密长度异常：PID=${pes.pid}，PES=${pes.index}，明文长度=${plain.byteLength}，偏移数量=${offsets.length}`);
+    }
+    for (let i: number = 0; i < offsets.length; i++) {
+      let virtual: number = offsets[i];
+      let placed: boolean = false;
+      for (const span of pes.spans) {
+        if (virtual < span.len) {
+          if (virtual + 16 > span.len) {
+            // 块跨 span：逐字节散射
+            let src: number = i * 16;
+            let remain: number = 16;
+            let v: number = virtual;
+            for (const sp of pes.spans) {
+              if (remain <= 0) {
+                break;
+              }
+              if (v >= sp.len) {
+                v -= sp.len;
+                continue;
+              }
+              const take: number = Math.min(remain, sp.len - v);
+              out.set(plain.subarray(src, src + take), sp.off + v);
+              src += take;
+              remain -= take;
+              v = 0;
+            }
+            placed = remain === 0;
+          } else {
+            out.set(plain.subarray(i * 16, i * 16 + 16), span.off + virtual);
+            placed = true;
+          }
+          break;
+        }
+        virtual -= span.len;
+      }
+      if (!placed) {
+        throw new Error(`TS SAMPLE-AES 写回偏移异常：PID=${pes.pid}，PES=${pes.index}，偏移=${offsets[i]}`);
+      }
+    }
+  }
+
+  /** r751：TS SAMPLE-AES 标准选择性 CBC：音频 ADTS 帧内首块、
+   * 视频/其它 PES 载荷自 32 字节后每 160 字节一块，IV=分片 IV+PES 序号。 */
+  private async decryptTsPesStandardCbc(data: Uint8Array, seg: HlsSegment,
+    task: DownloadTaskInfo): Promise<Uint8Array> {
+    const key: Uint8Array = await this.getSampleAesKey(seg, task);
+    const ivHex: string = seg.keyIv.length > 0 ? seg.keyIv : '00000000000000000000000000000000';
+    const baseIv: Uint8Array = HlsDownloader.hexToBytes(ivHex);
+    const pesPackets: TsPesPacket[] = HlsDownloader.parseTsPesPackets(data);
+    if (pesPackets.length === 0) {
+      throw new Error('SAMPLE-AES TS 分片里找不到 PES 包，无法按样本解密');
+    }
+    const out: Uint8Array = new Uint8Array(data);
+    for (const pes of pesPackets) {
+      let totalLen: number = 0;
+      for (const s of pes.spans) {
+        totalLen += s.len;
+      }
+      if (totalLen === 0) {
+        continue;
+      }
+      const payload: Uint8Array = new Uint8Array(totalLen);
+      let p: number = 0;
+      for (const s of pes.spans) {
+        payload.set(data.subarray(s.off, s.off + s.len), p);
+        p += s.len;
+      }
+      const offsets: number[] = [];
+      const isAudio: boolean = pes.streamId >= 0xc0 && pes.streamId <= 0xdf;
+      if (isAudio && totalLen >= 7 && payload[0] === 0xff && (payload[1] & 0xf6) === 0xf0) {
+        let frameOff: number = 0;
+        let frames: number = 0;
+        while (frameOff + 7 <= totalLen) {
+          if (payload[frameOff] !== 0xff || (payload[frameOff + 1] & 0xf6) !== 0xf0) {
+            break;
+          }
+          const frameLen: number = ((payload[frameOff + 3] & 0x03) << 11) |
+            (payload[frameOff + 4] << 3) | ((payload[frameOff + 5] >> 5) & 0x07);
+          const headerLen: number = (payload[frameOff + 1] & 0x01) === 0 ? 9 : 7;
+          if (frameLen < headerLen || frameOff + frameLen > totalLen) {
+            let firstNonZero: number = -1;
+            for (let i: number = frameOff; i < totalLen; i++) {
+              if (payload[i] !== 0) {
+                firstNonZero = i;
+                break;
+              }
+            }
+            throw new Error(`TS SAMPLE-AES ADTS 帧截断、帧头异常或同步字错误：PID=${pes.pid}，PES=${pes.index}，已解析帧数=${frames}，异常帧起始偏移=${frameOff}，剩余字节=${totalLen - frameOff}，首个非零偏移=${firstNonZero}`);
+          }
+          if (frameOff + 16 + 16 <= frameOff + frameLen) {
+            offsets.push(frameOff + 16);
+          }
+          frameOff += frameLen;
+          frames++;
+        }
+      } else {
+        for (let off: number = 32; off + 16 <= totalLen; off += 160) {
+          offsets.push(off);
+        }
+      }
+      if (offsets.length === 0) {
+        continue;
+      }
+      const encBuf: Uint8Array = new Uint8Array(offsets.length * 16);
+      for (let i: number = 0; i < offsets.length; i++) {
+        encBuf.set(payload.subarray(offsets[i], offsets[i] + 16), i * 16);
+      }
+      const iv: Uint8Array = HlsDownloader.addIvCounter(baseIv, pes.index);
+      const plain: Uint8Array = await this.decryptCbc(key, iv, encBuf);
+      HlsDownloader.scatterPesBlocks(out, pes, plain, offsets);
+    }
+    return out;
+  }
+
+  /** r751：AES-128-CBC 无填充解密（SAMPLE-AES 块级）。 */
+  private async decryptCbc(key: Uint8Array, iv: Uint8Array, data: Uint8Array): Promise<Uint8Array> {
+    const keyGen = cryptoFramework.createSymKeyGenerator('AES128');
+    const symKey = await keyGen.convertKey({ data: key } as cryptoFramework.DataBlob);
+    const cipher = cryptoFramework.createCipher('AES128|CBC|NoPadding');
+    const ivParams: cryptoFramework.IvParamsSpec = { algName: 'IvParamsSpec', iv: { data: iv } };
+    await cipher.init(cryptoFramework.CryptoMode.DECRYPT_MODE, symKey, ivParams);
+    const out = await cipher.doFinal({ data } as cryptoFramework.DataBlob);
+    return new Uint8Array(out.data);
+  }
+
   /** r190 M-31：把字节数组前 n 字节转成十六进制串（诊断用，同步失败时打进日志看分片到底是什么） */
   private static hexHead(data: Uint8Array, n: number): string {
     const count: number = Math.min(n, data.byteLength);
@@ -8066,23 +8788,25 @@ export class HlsDownloader {
    * PUSI=0 的包是当前 PES 包的延续，整段载荷都算加密部分。PAT/PMT 不含 PES 起始码，不会被追踪。 */
   private static parseTsPesPackets(data: Uint8Array): TsPesPacket[] {
     const pesPackets: TsPesPacket[] = [];
-    const openPes: Map<number, TsPesPacket> = new Map<number, TsPesPacket>();
+    const openPes: Map<number, PesState> = new Map<number, PesState>();
     const pesIndexByPid: Map<number, number> = new Map<number, number>();
-    // r190：包长自适应（标准 TS 是 188；192 是 M2TS，204 是带 FEC 的）
-    let TS_LEN: number = 188;
+    let physLen: number = 188;
+    let coreOff: number = 0;
     let detected: boolean = false;
     const candidates: number[] = [188, 192, 204];
     for (const cand of candidates) {
+      const core: number = cand === 192 ? 4 : 0;
       let ok: boolean = true;
       for (let k: number = 0; k < 5; k++) {
-        const pos: number = k * cand;
+        const pos: number = k * cand + core;
         if (pos >= data.byteLength || data[pos] !== 0x47) {
           ok = false;
           break;
         }
       }
       if (ok) {
-        TS_LEN = cand;
+        physLen = cand;
+        coreOff = core;
         detected = true;
         break;
       }
@@ -8090,64 +8814,92 @@ export class HlsDownloader {
     if (!detected) {
       throw new Error(`TS 分片同步字节错误：188/192/204 三种包长前 5 个包都对不上 0x47，分片不是标准 TS。头 32 字节 hex=${HlsDownloader.hexHead(data, 32)}，长度=${data.byteLength}`);
     }
-    if (TS_LEN !== 188) {
-      logInfo(`TS 分片包长非常规：${TS_LEN} 字节（标准 188），按 ${TS_LEN} 解析`);
+    if (data.byteLength % physLen !== 0) {
+      const rem: number = data.byteLength % physLen;
+      throw new Error(`TS 分片同步字节错误：分片末尾存在不完整物理包，包长=${physLen}，分片长度=${data.byteLength}，残余字节=${rem}，残余起始偏移=${data.byteLength - rem}`);
     }
-    let off: number = 0;
-    while (off + TS_LEN <= data.byteLength) {
+    if (physLen !== 188) {
+      logInfo(`TS 分片包长非常规：${physLen} 字节（标准 188），按 ${physLen} 解析`);
+    }
+    for (let phys: number = 0; phys + physLen <= data.byteLength; phys += physLen) {
+      const off: number = phys + coreOff;
+      const coreEnd: number = off + 188;
       if (data[off] !== 0x47) {
-        throw new Error(`TS 分片同步字节错误（偏移 ${off} 处不是 0x47），包长 ${TS_LEN}。头 32 字节 hex=${HlsDownloader.hexHead(data, 32)}`);
+        throw new Error(`TS 分片同步字节错误（偏移 ${off} 处不是 0x47），包长 ${physLen}。头 32 字节 hex=${HlsDownloader.hexHead(data, 32)}`);
       }
       const pusi: number = (data[off + 1] >> 6) & 1;
       const pid: number = ((data[off + 1] & 0x1f) << 8) | data[off + 2];
       const afc: number = (data[off + 3] >> 4) & 3;
       let payloadStart: number = off + 4;
       if (afc === 2 || afc === 3) {
-        // 有 adaptation field：首字节是 adaptation_field_length
         const afl: number = data[payloadStart];
         payloadStart += 1 + afl;
+        if (payloadStart > coreEnd) {
+          throw new Error(`TS 分片同步字节错误：adaptation field 长度越界，PID=${pid}，TS 核心偏移=${off}，包长=${physLen}，adaptation_field_length=${afl}，载荷起始偏移=${payloadStart}，核心末尾=${coreEnd}`);
+        }
       }
-      if (afc === 1 || afc === 3) {
-        const payloadLen: number = off + TS_LEN - payloadStart;
-        if (payloadLen > 0) {
-          if (pusi === 1) {
-            // 新 PES 包开始：上一个同 PID 的包收尾
-            const prev: TsPesPacket | undefined = openPes.get(pid);
-            if (prev) {
-              pesPackets.push(prev);
-              openPes.delete(pid);
+      if (afc !== 1 && afc !== 3) {
+        continue;
+      }
+      const payloadLen: number = coreEnd - payloadStart;
+      if (payloadLen <= 0) {
+        continue;
+      }
+      if (pusi === 1) {
+        const prev: PesState | undefined = openPes.get(pid);
+        if (prev) {
+          if (prev.headerLeft > 0) {
+            throw new Error(`TS PES 头未完成即遇到新 PUSI：PID=${pid}，TS 核心偏移=${off}，固定头已收集=${Math.max(0, 9 - prev.headerLeft)}/9，可选头剩余=${prev.headerLeft}`);
+          }
+          pesPackets.push(prev.pes);
+          openPes.delete(pid);
+        }
+        if (payloadLen >= 4 && data[payloadStart] === 0 && data[payloadStart + 1] === 0 &&
+          data[payloadStart + 2] === 1) {
+          const streamId: number = data[payloadStart + 3];
+          const isPes: boolean = (streamId >= 0xc0 && streamId <= 0xdf) ||
+            (streamId >= 0xe0 && streamId <= 0xef) || streamId === 0xbd;
+          if (isPes) {
+            const idx: number = pesIndexByPid.get(pid) ?? 0;
+            pesIndexByPid.set(pid, idx + 1);
+            const pes: TsPesPacket = { pid: pid, streamId: streamId, spans: [], index: idx };
+            let headerLeft: number = 9;
+            let cursor: number = payloadStart;
+            let remain: number = payloadLen;
+            // 固定头 9 字节可能跨包：先收集，header_data_length 在第 9 字节
+            if (remain >= 9) {
+              headerLeft = 9 + data[payloadStart + 8];
             }
-            // PES 起始码 00 00 01 + 音视频 stream_id 才算 PES 包
-            if (payloadLen >= 9 && data[payloadStart] === 0 && data[payloadStart + 1] === 0 && data[payloadStart + 2] === 1) {
-              const streamId: number = data[payloadStart + 3];
-              const isPes: boolean = (streamId >= 0xc0 && streamId <= 0xdf) || (streamId >= 0xe0 && streamId <= 0xef) || streamId === 0xbd;
-              if (isPes) {
-                const headerDataLen: number = data[payloadStart + 8];
-                const encStart: number = payloadStart + 9 + headerDataLen;
-                const encLen: number = off + TS_LEN - encStart;
-                const idx: number = pesIndexByPid.get(pid) ?? 0;
-                pesIndexByPid.set(pid, idx + 1);
-                const pes: TsPesPacket = { pid: pid, spans: [], index: idx };
-                if (encLen > 0) {
-                  pes.spans.push({ off: encStart, len: encLen });
-                }
-                openPes.set(pid, pes);
-              }
+            const skip: number = Math.min(remain, headerLeft);
+            cursor += skip;
+            remain -= skip;
+            headerLeft -= skip;
+            if (remain > 0 && headerLeft === 0) {
+              pes.spans.push({ off: cursor, len: remain });
             }
-          } else {
-            // 延续包：属于当前同 PID 的 PES 包，整段载荷都是加密数据
-            const cur: TsPesPacket | undefined = openPes.get(pid);
-            if (cur) {
-              cur.spans.push({ off: payloadStart, len: payloadLen });
-            }
+            openPes.set(pid, { pes: pes, headerLeft: headerLeft });
+          }
+        }
+      } else {
+        const cur: PesState | undefined = openPes.get(pid);
+        if (cur) {
+          let cursor: number = payloadStart;
+          let remain: number = payloadLen;
+          if (cur.headerLeft > 0) {
+            // 跨包 PES 头：header_data_length 字节可能在本包内出现
+            const skip: number = Math.min(remain, cur.headerLeft);
+            cursor += skip;
+            remain -= skip;
+            cur.headerLeft -= skip;
+          }
+          if (remain > 0 && cur.headerLeft === 0) {
+            cur.pes.spans.push({ off: cursor, len: remain });
           }
         }
       }
-      off += TS_LEN;
     }
-    // 收尾：把还在组装的 PES 包都收进来
-    openPes.forEach((pes: TsPesPacket) => {
-      pesPackets.push(pes);
+    openPes.forEach((st: PesState): void => {
+      pesPackets.push(st.pes);
     });
     return pesPackets;
   }
@@ -8155,21 +8907,152 @@ export class HlsDownloader {
   /** r188 M-31：SAMPLE-AES 解密：fMP4 分片按样本 AES-128-CTR 解密，返回解密后的新缓冲。
    * 样本定位来自 moof/trun（senc 有则按子样本，未指定 IV 时用分片序号）；
    * 每样本 IV = 分片 IV + 样本序号（128 位大端加法）；senc 的 IV 优先。 */
-  private async decryptSampleAesSegment(data: Uint8Array, seg: HlsSegment, task: DownloadTaskInfo): Promise<Uint8Array> {
-    const headers: Record<string, string> = this.headersFor(task, seg.keyUri);
-    let key: Uint8Array | undefined = this.keyCache.get(seg.keyUri);
-    if (!key) {
-      const keyBuffer: ArrayBuffer = await this.fetchKeyBuffer(seg.keyUri, headers, task);
-      key = new Uint8Array(keyBuffer);
-      // SAMPLE-AES 固定 AES-128，密钥必须是 16 字节
-      if (key.byteLength !== 16) {
-        throw new Error(`SAMPLE-AES 密钥长度异常: ${key.byteLength} 字节，应为 16 字节`);
-      }
-      this.keyCache.set(seg.keyUri, key);
+  /** r751：拉取并解析 init 加密参数（schm/tenc/trex），带日志。 */
+  private async fetchSampleAesInitInfo(task: DownloadTaskInfo, initUri: string,
+    initByteRange: string): Promise<SampleAesInitInfo> {
+    const initBuf: ArrayBuffer = await this.fetchInitSegment(initUri, initByteRange, task);
+    const tracks: SampleAesTrackInfo[] =
+      HlsDownloader.parseInitEncryption(new Uint8Array(initBuf));
+    const parts: string[] = [];
+    for (const t of tracks) {
+      parts.push(`track=${t.trackId} scheme=${t.scheme} pattern=${t.cryptBlocks}/${t.skipBlocks} ivSize=${t.ivSize}`);
     }
+    logInfo(`SAMPLE-AES init 加密参数: ${parts.join(', ')}`);
+    return { tracks: tracks };
+  }
+
+  /** r751：按任务缓存 init 加密参数；拉取失败回 null 按 METHOD 默认 scheme。 */
+  private async loadSampleAesInitInfo(task: DownloadTaskInfo,
+    seg: HlsSegment): Promise<SampleAesInitInfo | null> {
+    const initRef: string = this.sampleAesInitByTask.get(task.id) ?? '';
+    if (initRef.length === 0) {
+      return null;
+    }
+    const sep: number = initRef.indexOf('\n');
+    const initUri: string = sep >= 0 ? initRef.substring(0, sep) : initRef;
+    const initByteRange: string = sep >= 0 ? initRef.substring(sep + 1) : '';
+    const cacheKey: string = `${task.id}\n${initUri}\n${initByteRange}`;
+    if (this.sampleAesInitCache.has(cacheKey)) {
+      return this.sampleAesInitCache.get(cacheKey) ?? null;
+    }
+    try {
+      const info: SampleAesInitInfo =
+        await this.fetchSampleAesInitInfo(task, initUri, initByteRange);
+      this.sampleAesInitCache.set(cacheKey, info);
+      return info;
+    } catch (e) {
+      logWarn(`SAMPLE-AES init 参数拉取失败，按 METHOD 默认 scheme 解: ${HlsDownloader.errorText(e)}`);
+      this.sampleAesInitCache.set(cacheKey, null);
+      return null;
+    }
+  }
+
+  private static resolveTrackInfo(infos: SampleAesTrackInfo[],
+    trackId: number): SampleAesTrackInfo | null {
+    for (const info of infos) {
+      if (info.trackId === trackId) {
+        return info;
+      }
+    }
+    return infos.length === 1 ? infos[0] : null;
+  }
+
+  /** r751：解析 init（moov）各轨 schm/tenc 与 trex 默认样本大小。 */
+  private static parseInitEncryption(data: Uint8Array): SampleAesTrackInfo[] {
+    const tracks: SampleAesTrackInfo[] = [];
+    const trexSizes: Map<number, number> = new Map<number, number>();
+    const walk = (start: number, end: number, depth: number,
+      current: SampleAesTrackInfo | null): void => {
+      if (depth > 8) {
+        return;
+      }
+      const boxes: Fmp4Box[] = HlsDownloader.readBoxes(data, start, end);
+      for (const box of boxes) {
+        if (box.type === 'trak') {
+          const info: SampleAesTrackInfo = {
+            trackId: 0, scheme: '', cryptBlocks: 0, skipBlocks: 0,
+            patternKnown: false, ivSize: 0, constantIv: null,
+            isProtected: false, defaultSampleSize: 0
+          };
+          walk(box.contentStart, box.end, depth + 1, info);
+          if (info.trackId !== 0 || info.scheme.length > 0) {
+            tracks.push(info);
+          }
+        } else if (box.type === 'tkhd' && current !== null) {
+          const version: number = data[box.contentStart];
+          const idOff: number = box.contentStart + (version === 1 ? 20 : 12);
+          if (idOff + 4 <= box.end) {
+            current.trackId = HlsDownloader.u32be(data, idOff);
+          }
+        } else if (box.type === 'schm' && current !== null) {
+          if (box.contentStart + 8 <= box.end) {
+            current.scheme = String.fromCharCode(data[box.contentStart + 4],
+              data[box.contentStart + 5], data[box.contentStart + 6],
+              data[box.contentStart + 7]);
+          }
+        } else if (box.type === 'tenc' && current !== null) {
+          const version: number = data[box.contentStart];
+          let p: number = box.contentStart + 5;
+          if (version > 0) {
+            if (p < box.end) {
+              current.cryptBlocks = (data[p] >> 4) & 0x0f;
+              current.skipBlocks = data[p] & 0x0f;
+              current.patternKnown = true;
+            }
+            p++;
+          }
+          if (p + 1 < box.end) {
+            current.isProtected = data[p] !== 0;
+            current.ivSize = data[p + 1];
+            p += 2 + 16;
+            if (current.ivSize === 0 && p < box.end) {
+              const civSize: number = data[p];
+              p++;
+              if (civSize > 0 && p + civSize <= box.end) {
+                const civ: Uint8Array = new Uint8Array(16);
+                civ.set(data.subarray(p, p + Math.min(16, civSize)),
+                  Math.max(0, 16 - civSize));
+                current.constantIv = civ;
+              }
+            }
+          }
+        } else if (box.type === 'trex') {
+          if (box.contentStart + 16 <= box.end) {
+            const trackId: number = HlsDownloader.u32be(data, box.contentStart + 4);
+            trexSizes.set(trackId, HlsDownloader.u32be(data, box.contentStart + 12));
+          }
+        } else if (box.type === 'moov' || box.type === 'mdia' ||
+          box.type === 'minf' || box.type === 'stbl' || box.type === 'sinf' ||
+          box.type === 'mvex' || box.type === 'encv' || box.type === 'enca' ||
+          box.type === 'enct' || box.type === 'encs') {
+          walk(box.contentStart, box.end, depth + 1, current);
+        } else if (box.type === 'stsd') {
+          walk(box.contentStart + 8, box.end, depth + 1, current);
+        } else if (current !== null && box.end - box.contentStart > 8) {
+          // encv/enca 等样本条目：内部 sinf 在固定头之后，递归扫描子盒
+          walk(box.contentStart + 8, box.end, depth + 1, current);
+        }
+      }
+    };
+    walk(0, data.byteLength, 0, null);
+    for (const t of tracks) {
+      const sz: number | undefined = trexSizes.get(t.trackId);
+      if (sz !== undefined) {
+        t.defaultSampleSize = sz;
+      }
+      if (t.scheme.length === 0) {
+        t.scheme = 'cenc';
+      }
+    }
+    return tracks;
+  }
+
+  private async decryptSampleAesSegment(data: Uint8Array, seg: HlsSegment, task: DownloadTaskInfo): Promise<Uint8Array> {
+    const key: Uint8Array = await this.getSampleAesKey(seg, task);
     const ivHex: string = seg.keyIv.length > 0 ? seg.keyIv : '00000000000000000000000000000000';
     const baseIv: Uint8Array = HlsDownloader.hexToBytes(ivHex);
-    const samples: Fmp4Sample[] = HlsDownloader.parseSampleAesSamples(data, baseIv);
+    const initInfo: SampleAesInitInfo | null = await this.loadSampleAesInitInfo(task, seg);
+    const samples: Fmp4Sample[] = HlsDownloader.parseSampleAesSamples(data, baseIv, initInfo);
     if (samples.length === 0) {
       throw new Error('SAMPLE-AES 分片不是 fMP4（找不到 moof/样本），无法按样本解密');
     }
@@ -8178,34 +9061,77 @@ export class HlsDownloader {
       if (s.start < 0 || s.length < 0 || s.start + s.length > data.byteLength) {
         throw new Error(`SAMPLE-AES 样本越界: start=${s.start} len=${s.length} 分片=${data.byteLength}`);
       }
+      const info: SampleAesTrackInfo | null = initInfo ?
+        HlsDownloader.resolveTrackInfo(initInfo.tracks, s.trackId) : null;
+      if (s.hasExplicitIv && info === null && initInfo !== null) {
+        throw new Error(`SAMPLE-AES 轨道 ${s.trackId} 带 senc 显式 IV，但 init 中找不到匹配的加密参数`);
+      }
+      let scheme: string = info && info.scheme.length > 0 ? info.scheme :
+        (seg.keyMethod === 'SAMPLE-AES-CTR' ? 'cenc' : 'cbcs');
+      if (seg.keyMethod === 'SAMPLE-AES-CTR' && scheme === 'cbcs') {
+        scheme = 'cens';
+      }
+      if (scheme !== 'cenc' && scheme !== 'cens' && scheme !== 'cbc1' && scheme !== 'cbcs') {
+        throw new Error(`SAMPLE-AES 不支持的加密 scheme: ${scheme}`);
+      }
+      const ranges: TsSpan[] = [];
       if (s.subsamples.length > 0) {
-        // 子样本加密：只解密 encrypted 段；把各段拼成一段 CTR 流（clear 字节不消耗密钥流），解密后再写回原位
-        let totalEnc: number = 0;
+        let sum: number = 0;
+        let cursor: number = 0;
         for (const sub of s.subsamples) {
-          totalEnc += sub.encrypted;
-        }
-        if (totalEnc === 0) {
-          continue;
-        }
-        const encBuf: Uint8Array = new Uint8Array(totalEnc);
-        let p: number = 0;
-        let cursor: number = s.start;
-        for (const sub of s.subsamples) {
-          encBuf.set(data.subarray(cursor + sub.clear, cursor + sub.clear + sub.encrypted), p);
-          p += sub.encrypted;
+          sum += sub.clear + sub.encrypted;
+          if (sub.encrypted > 0) {
+            ranges.push({ off: cursor + sub.clear, len: sub.encrypted });
+          }
           cursor += sub.clear + sub.encrypted;
         }
-        const dec: Uint8Array = await this.decryptCtr(key, s.iv, encBuf);
-        let q: number = 0;
-        cursor = s.start;
-        for (const sub of s.subsamples) {
-          out.set(dec.subarray(q, q + sub.encrypted), cursor + sub.clear);
-          q += sub.encrypted;
-          cursor += sub.clear + sub.encrypted;
+        if (sum !== s.length) {
+          throw new Error(`SAMPLE-AES 子样本长度和 ${sum} 与样本长 ${s.length} 不符，拒绝解密`);
         }
-      } else {
-        const plain: Uint8Array = await this.decryptCtr(key, s.iv, data.subarray(s.start, s.start + s.length));
-        out.set(plain, s.start);
+      } else if (s.length > 0) {
+        ranges.push({ off: 0, len: s.length });
+      }
+      const isPattern: boolean = scheme === 'cbcs' || scheme === 'cens';
+      const cryptBlocks: number = info && info.patternKnown ? info.cryptBlocks : 1;
+      const skipBlocks: number = info && info.patternKnown ? info.skipBlocks : 9;
+      const blocks: BlockRef[] = [];
+      for (const range of ranges) {
+        if (isPattern) {
+          for (const off of HlsDownloader.patternBlockOffsets(range.off, range.len,
+            cryptBlocks, skipBlocks)) {
+            blocks.push({ off: off, len: 16 });
+          }
+        } else {
+          for (let off: number = range.off; off < range.off + range.len; off += 16) {
+            const len: number = Math.min(16, range.off + range.len - off);
+            if (scheme === 'cbc1' && len < 16) {
+              break;
+            }
+            blocks.push({ off: off, len: len });
+          }
+        }
+      }
+      if (blocks.length === 0) {
+        continue;
+      }
+      let totalEnc: number = 0;
+      for (const b of blocks) {
+        totalEnc += b.len;
+      }
+      const encBuf: Uint8Array = new Uint8Array(totalEnc);
+      let p: number = 0;
+      for (const b of blocks) {
+        encBuf.set(data.subarray(s.start + b.off, s.start + b.off + b.len), p);
+        p += b.len;
+      }
+      const useCtr: boolean = scheme === 'cenc' || scheme === 'cens';
+      const dec: Uint8Array = useCtr ?
+        await this.decryptCtr(key, s.iv, encBuf) :
+        await this.decryptCbc(key, s.iv, encBuf);
+      let q: number = 0;
+      for (const b of blocks) {
+        out.set(dec.subarray(q, q + b.len), s.start + b.off);
+        q += b.len;
       }
     }
     return out;
@@ -8255,14 +9181,19 @@ export class HlsDownloader {
   private static readBoxes(data: Uint8Array, start: number, end: number): Fmp4Box[] {
     const boxes: Fmp4Box[] = [];
     let off: number = start;
-    while (off + 8 <= end) {
+    while (off < end) {
+      if (boxes.length >= 20000) {
+        throw new Error('fMP4 盒子数超过上限，拒绝解析');
+      }
+      if (off + 8 > end) {
+        throw new Error(`fMP4 盒子头截断: 剩余 ${end - off} 字节不足一个盒子头`);
+      }
       let size: number = HlsDownloader.u32be(data, off);
       const type: string = String.fromCharCode(data[off + 4], data[off + 5], data[off + 6], data[off + 7]);
       let header: number = 8;
       if (size === 1) {
-        // 64 位 largesize：高 32 位必须为 0（分片不会超过 4GB）
         if (off + 16 > end) {
-          break;
+          throw new Error(`fMP4 盒子 ${type} 头截断`);
         }
         const high: number = HlsDownloader.u32be(data, off + 8);
         if (high !== 0) {
@@ -8274,7 +9205,7 @@ export class HlsDownloader {
         size = end - off;
       }
       if (size < header || off + size > end) {
-        break;
+        throw new Error(`fMP4 盒子 ${type} 大小非法: size=${size} 剩余=${end - off}`);
       }
       boxes.push({ type: type, start: off, contentStart: off + header, end: off + size });
       off += size;
@@ -8282,36 +9213,93 @@ export class HlsDownloader {
     return boxes;
   }
 
-  /** r188 M-31：解析 fMP4 分片的 moof，定位每个媒体样本（起始偏移、长度、IV、子样本分段）。
-   * 样本数据起点：tfhd 显式 base-data-offset > default-base-is-moof（= moof 开头）> moof 结尾
-   * （mdat 紧跟 moof 的常见布局）；trun 有 data-offset 时相对 base，无则接着上一个 trun。
-   * IV：senc 有则用 senc 的，否则分片 IV + 样本序号（本 traf 内序号）。 */
-  private static parseSampleAesSamples(data: Uint8Array, baseIv: Uint8Array): Fmp4Sample[] {
+  /** r751：按 tenc 的 ivSize/constantIv 解析 senc；结构非法回 null。 */
+  private static tryParseSenc(data: Uint8Array, start: number, end: number,
+    flags: number, ivSize: number,
+    constantIv: Uint8Array | null): Fmp4SencEntry[] | null {
+    if (start + 8 > end) {
+      return null;
+    }
+    const count: number = HlsDownloader.u32be(data, start + 4);
+    if (count > 200000) {
+      return null;
+    }
+    const hasSub: boolean = (flags & 0x000002) !== 0;
+    let p: number = start + 8;
+    const entries: Fmp4SencEntry[] = [];
+    for (let i: number = 0; i < count; i++) {
+      const iv: Uint8Array = new Uint8Array(16);
+      let hasExplicitIv: boolean = false;
+      if (ivSize > 0) {
+        if (p + ivSize > end) {
+          return null;
+        }
+        iv.set(data.subarray(p, p + Math.min(16, ivSize)),
+          Math.max(0, 16 - ivSize));
+        p += ivSize;
+        hasExplicitIv = true;
+      } else if (constantIv !== null) {
+        iv.set(constantIv);
+      }
+      const subs: Fmp4Subsample[] = [];
+      if (hasSub) {
+        if (p + 2 > end) {
+          return null;
+        }
+        const subCount: number = HlsDownloader.u16be(data, p);
+        p += 2;
+        for (let sIdx: number = 0; sIdx < subCount; sIdx++) {
+          if (p + 6 > end) {
+            return null;
+          }
+          subs.push({
+            clear: HlsDownloader.u16be(data, p),
+            encrypted: HlsDownloader.u32be(data, p + 2)
+          });
+          p += 6;
+        }
+      }
+      entries.push({ iv: iv, subsamples: subs, hasExplicitIv: hasExplicitIv });
+    }
+    return entries;
+  }
+
+  private static parseSampleAesSamples(data: Uint8Array, baseIv: Uint8Array,
+    initInfo: SampleAesInitInfo | null = null): Fmp4Sample[] {
     const samples: Fmp4Sample[] = [];
     const top: Fmp4Box[] = HlsDownloader.readBoxes(data, 0, data.byteLength);
+    const mdatRanges: TsSpan[] = [];
+    for (const box of top) {
+      if (box.type === 'mdat') {
+        mdatRanges.push({ off: box.contentStart, len: box.end - box.contentStart });
+      }
+    }
     for (const box of top) {
       if (box.type !== 'moof') {
         continue;
       }
       const moofStart: number = box.start;
-      const moofEnd: number = box.end;
       const moofChildren: Fmp4Box[] = HlsDownloader.readBoxes(data, box.contentStart, box.end);
+      let prevTrafDataEnd: number = -1;
+      let trafIndex: number = 0;
       for (const traf of moofChildren) {
         if (traf.type !== 'traf') {
           continue;
         }
         const trafChildren: Fmp4Box[] = HlsDownloader.readBoxes(data, traf.contentStart, traf.end);
+        let trackId: number = 0;
         let hasBaseDataOffset: boolean = false;
         let baseDataOffset: number = 0;
         let defaultBaseIsMoof: boolean = false;
         let defaultSampleSize: number = 0;
         const truns: Fmp4Trun[] = [];
-        let sencEntries: Fmp4SencEntry[] = [];
+        let sencBox: Fmp4Box | null = null;
         for (const child of trafChildren) {
           if (child.type === 'tfhd') {
             const vflags: number = HlsDownloader.u32be(data, child.contentStart);
             const flags: number = vflags & 0xffffff;
-            let p: number = child.contentStart + 8; // version/flags + track_ID
+            trackId = HlsDownloader.u32be(data, child.contentStart + 4);
+            let p: number = child.contentStart + 8;
             if ((flags & 0x000001) !== 0) {
               const high: number = HlsDownloader.u32be(data, p);
               const low: number = HlsDownloader.u32be(data, p + 4);
@@ -8323,23 +9311,26 @@ export class HlsDownloader {
               p += 8;
             }
             if ((flags & 0x000002) !== 0) {
-              p += 4; // sample-description-index
+              p += 4;
             }
             if ((flags & 0x000008) !== 0) {
-              p += 4; // default-sample-duration
+              p += 4;
             }
             if ((flags & 0x000010) !== 0) {
               defaultSampleSize = HlsDownloader.u32be(data, p);
               p += 4;
             }
             if ((flags & 0x000020) !== 0) {
-              p += 4; // default-sample-flags
+              p += 4;
             }
             defaultBaseIsMoof = (flags & 0x020000) !== 0;
           } else if (child.type === 'trun') {
             const vflags: number = HlsDownloader.u32be(data, child.contentStart);
             const flags: number = vflags & 0xffffff;
             const count: number = HlsDownloader.u32be(data, child.contentStart + 4);
+            if (count > 100000) {
+              throw new Error(`SAMPLE-AES trun 样本数超过上限: ${count}`);
+            }
             let p: number = child.contentStart + 8;
             let hasDataOffset: boolean = false;
             let dataOffset: number = 0;
@@ -8349,12 +9340,12 @@ export class HlsDownloader {
               p += 4;
             }
             if ((flags & 0x000004) !== 0) {
-              p += 4; // first-sample-flags
+              p += 4;
             }
             const sizes: number[] = [];
             for (let i: number = 0; i < count; i++) {
               if ((flags & 0x000100) !== 0) {
-                p += 4; // sample-duration
+                p += 4;
               }
               let sz: number = defaultSampleSize;
               if ((flags & 0x000200) !== 0) {
@@ -8362,69 +9353,113 @@ export class HlsDownloader {
                 p += 4;
               }
               if ((flags & 0x000400) !== 0) {
-                p += 4; // sample-flags
+                p += 4;
               }
               if ((flags & 0x000800) !== 0) {
-                p += 4; // sample-composition-time-offset
+                p += 4;
+              }
+              if (p > child.end) {
+                throw new Error('SAMPLE-AES trun 盒子截断，拒绝解析');
               }
               sizes.push(sz);
             }
             truns.push({ hasDataOffset: hasDataOffset, dataOffset: dataOffset, sizes: sizes });
           } else if (child.type === 'senc') {
-            const vflags: number = HlsDownloader.u32be(data, child.contentStart);
-            const flags: number = vflags & 0xffffff;
-            const count: number = HlsDownloader.u32be(data, child.contentStart + 4);
-            let p: number = child.contentStart + 8;
-            const entries: Fmp4SencEntry[] = [];
-            const hasSub: boolean = (flags & 0x000002) !== 0;
-            for (let i: number = 0; i < count; i++) {
-              const iv: Uint8Array = new Uint8Array(16);
-              for (let b: number = 0; b < 16; b++) {
-                iv[b] = data[p + b];
-              }
-              p += 16;
-              const subs: Fmp4Subsample[] = [];
-              if (hasSub) {
-                const subCount: number = HlsDownloader.u16be(data, p);
-                p += 2;
-                for (let s: number = 0; s < subCount; s++) {
-                  const clear: number = HlsDownloader.u16be(data, p);
-                  const encrypted: number = HlsDownloader.u32be(data, p + 2);
-                  p += 6;
-                  subs.push({ clear: clear, encrypted: encrypted });
-                }
-              }
-              entries.push({ iv: iv, subsamples: subs });
-            }
-            sencEntries = entries;
+            sencBox = child;
           }
         }
-        // senc 样本数与 trun 样本总数对不上时 senc 不可信，直接丢弃（回落到分片 IV 递增 + 整样本加密）
+        const info: SampleAesTrackInfo | null = initInfo ?
+          HlsDownloader.resolveTrackInfo(initInfo.tracks, trackId) : null;
+        if (defaultSampleSize === 0 && info !== null && info.defaultSampleSize > 0) {
+          defaultSampleSize = info.defaultSampleSize;
+          for (const t of truns) {
+            for (let i: number = 0; i < t.sizes.length; i++) {
+              if (t.sizes[i] === 0) {
+                t.sizes[i] = defaultSampleSize;
+              }
+            }
+          }
+        }
         let totalSamples: number = 0;
         for (const t of truns) {
           totalSamples += t.sizes.length;
         }
-        if (sencEntries.length > 0 && sencEntries.length !== totalSamples) {
-          logWarn(`SAMPLE-AES：senc 样本数 ${sencEntries.length} 与 trun 总数 ${totalSamples} 不符，忽略 senc`);
-          sencEntries = [];
+        if (samples.length + totalSamples > 200000) {
+          throw new Error(`SAMPLE-AES 单分片样本总数超过上限: ${samples.length + totalSamples}`);
         }
-        const base: number = hasBaseDataOffset ? baseDataOffset : (defaultBaseIsMoof ? moofStart : moofEnd);
+        let sencEntries: Fmp4SencEntry[] = [];
+        if (sencBox !== null) {
+          const vflags: number = HlsDownloader.u32be(data, sencBox.contentStart);
+          const flags: number = vflags & 0xffffff;
+          const ivSize: number = info !== null ? info.ivSize : 16;
+          const parsed: Fmp4SencEntry[] | null = HlsDownloader.tryParseSenc(
+            data, sencBox.contentStart, sencBox.end, flags, ivSize,
+            info !== null ? info.constantIv : null);
+          if (parsed === null) {
+            throw new Error(info !== null ?
+              `SAMPLE-AES senc 解析失败（ivSize=${ivSize}），拒绝解密` :
+              'SAMPLE-AES senc 解析失败且 init 加密参数不可确定，拒绝解密');
+          }
+          if (parsed.length !== totalSamples) {
+            throw new Error(`SAMPLE-AES senc 样本数 ${parsed.length} 与 trun 总数 ${totalSamples} 不符，拒绝解密`);
+          }
+          sencEntries = parsed;
+        }
+        // 残余 8411：tfhd 未指定 base-data-offset 且未设
+        // default-base-is-moof 时，首个 traf 隐式基址为 moof 起点，
+        // 后续 traf 按前一轨片段数据结束位置推导，不能用 moofEnd。
+        let base: number;
+        if (hasBaseDataOffset) {
+          base = baseDataOffset;
+        } else if (defaultBaseIsMoof || trafIndex === 0) {
+          base = moofStart;
+        } else {
+          base = prevTrafDataEnd >= 0 ? prevTrafDataEnd : moofStart;
+        }
         let cursor: number = base;
         let sampleIndex: number = 0;
+        let trafDataEnd: number = base;
         for (const trun of truns) {
           const dataStart: number = trun.hasDataOffset ? base + trun.dataOffset : cursor;
           let off: number = dataStart;
           for (let i: number = 0; i < trun.sizes.length; i++) {
             const len: number = trun.sizes[i];
-            const senc: Fmp4SencEntry | undefined = sampleIndex < sencEntries.length ? sencEntries[sampleIndex] : undefined;
-            const iv: Uint8Array = senc ? senc.iv : HlsDownloader.addIvCounter(baseIv, sampleIndex);
-            const subs: Fmp4Subsample[] = senc ? senc.subsamples : [];
-            samples.push({ start: off, length: len, iv: iv, subsamples: subs });
+            if (off < 0 || len < 0 || off + len > data.byteLength) {
+              throw new Error(`SAMPLE-AES 样本定位越界: start=${off} len=${len} 分片=${data.byteLength}`);
+            }
+            if (mdatRanges.length > 0 && len > 0) {
+              let inMdat: boolean = false;
+              for (const range of mdatRanges) {
+                if (off >= range.off && off + len <= range.off + range.len) {
+                  inMdat = true;
+                  break;
+                }
+              }
+              if (!inMdat) {
+                throw new Error(`SAMPLE-AES 样本超出 mdat 载荷区间: start=${off} len=${len}`);
+              }
+            }
+            const senc: Fmp4SencEntry | undefined =
+              sampleIndex < sencEntries.length ? sencEntries[sampleIndex] : undefined;
+            const iv: Uint8Array = senc ? senc.iv :
+              (info !== null && info.constantIv !== null ? info.constantIv :
+                HlsDownloader.addIvCounter(baseIv, sampleIndex));
+            samples.push({
+              start: off, length: len, iv: iv,
+              subsamples: senc ? senc.subsamples : [],
+              trackId: trackId,
+              hasExplicitIv: senc ? senc.hasExplicitIv : false
+            });
             off += len;
             sampleIndex++;
           }
           cursor = off;
+          if (off > trafDataEnd) {
+            trafDataEnd = off;
+          }
         }
+        prevTrafDataEnd = trafDataEnd;
+        trafIndex++;
       }
     }
     return samples;
@@ -8458,8 +9493,11 @@ export class HlsDownloader {
 
   /** 十六进制字符串转字节数组 */
   private static hexToBytes(hex: string): Uint8Array {
-    const clean: string = hex.replace(/^0x/, '');
-    const len: number = Math.floor(clean.length / 2);
+    const clean: string = hex.replace(/^0[xX]/, '');
+    if (clean.length % 2 !== 0 || !/^[0-9a-fA-F]*$/.test(clean)) {
+      throw new Error(`十六进制字符串非法（长度 ${clean.length}），拒绝转换`);
+    }
+    const len: number = clean.length / 2;
     const out: Uint8Array = new Uint8Array(len);
     for (let i = 0; i < len; i++) {
       out[i] = parseInt(clean.substring(i * 2, i * 2 + 2), 16);

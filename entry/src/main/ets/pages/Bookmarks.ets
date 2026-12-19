@@ -78,7 +78,11 @@ export struct Bookmarks {
 
   /** r310：删除这条书签（原行内「删除」按钮的逻辑：立即删除，无确认无 toast） */
   private async deleteBookmark(b: Bookmark): Promise<void> {
-    await BookmarkStore.getInstance().remove(b.id);
+    try {
+      await BookmarkStore.getInstance().remove(b.id);
+    } catch (e) {
+      promptAction.showToast({ message: `删除书签失败: ${(e as Error).message || ''}` });
+    }
     await this.reload();
   }
 
@@ -144,11 +148,21 @@ export struct Bookmarks {
         Button('清空').border({ width: 1, color: Theme.controlBorder() }).padding({ left: 18, right: 18 }).onClick(async () => {
           const store: BookmarkStore = BookmarkStore.getInstance();
           const all: Bookmark[] = store.getAll('');
+          // r751：逐条统计成败如实提示（原先任一条抛错整批中断且无提示）
+          let done: number = 0;
+          let failed: number = 0;
           for (const b of all) {
-            await store.remove(b.id);
+            try {
+              await store.remove(b.id);
+              done++;
+            } catch (e) {
+              failed++;
+            }
           }
           await this.reload();
-          promptAction.showToast({ message: '书签已清空' });
+          promptAction.showToast({
+            message: failed > 0 ? `书签删除成功 ${done} 条，失败 ${failed} 条` : '书签已清空'
+          });
         }).systemMaterial(Theme.material()).backgroundColor(Theme.glass()).fontColor(Theme.text()).backgroundBlurStyle(BlurStyle.Thin)
       }.padding({ left: 16, right: 16, top: 12, bottom: 12 }).width('100%')
 
@@ -205,7 +219,7 @@ export struct Bookmarks {
           .onClick(() => {
             this.showEdit = false;
           })
-        Column() {
+        Column({ space: 12 }) {
           Text('编辑书签').fontSize(18).fontWeight(FontWeight.Bold).fontColor(Theme.text())
           TextInput({ placeholder: '标题', text: this.editTitle })
             .onChange((v: string) => {
@@ -234,7 +248,7 @@ export struct Bookmarks {
         }.padding(16).backgroundColor(Theme.glass())
       .border({ width: 0.8, color: Theme.glassBorder() })
       .shadow({ radius: 32, color: 'rgba(0, 0, 0, 0.22)', offsetY: 12 })
-      .borderRadius(12).clip(true).width('85%').systemMaterial(Theme.material())
+      .borderRadius(24).clip(true).width('92%').systemMaterial(Theme.material())
       }.width('100%').height('100%')
     }
     }.width('100%').height('100%')

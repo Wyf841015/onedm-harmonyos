@@ -16,6 +16,7 @@ export class LightSensor {
   private static started: boolean = false;
   private static context: common.Context | null = null;
   private static lastMode: string = '';
+  private static switching: boolean = false;
 
   /** 暗到多少 lux 算黑 */
   private static readonly DARK_LUX: number = 25;
@@ -52,7 +53,7 @@ export class LightSensor {
 
   private static onLight(response: sensor.LightResponse): void {
     const s: SettingsStore = SettingsStore.getInstance();
-    if (!s.followLightSensor) {
+    if (!s.followLightSensor || LightSensor.switching) {
       return;
     }
     const lux: number = response.intensity;
@@ -65,15 +66,25 @@ export class LightSensor {
     if (mode === LightSensor.lastMode) {
       return;
     }
-    LightSensor.lastMode = mode;
-    s.themeMode = mode as ThemeMode;
+    const oldMode: string = s.themeMode;
+    const nextMode: string = mode;
+    LightSensor.switching = true;
+    s.themeMode = nextMode as ThemeMode;
     s.save().then(() => {
+      LightSensor.lastMode = mode;
       Theme.notifyThemeChanged();
       if (LightSensor.context) {
         Immersive.applyCurrent(LightSensor.context);
       }
-    }).catch((e: Error) => {
+    }, (e: Error) => {
+      if (s.themeMode === nextMode) {
+        s.themeMode = oldMode as ThemeMode;
+      }
       logWarn(`光感切换主题保存失败: ${e.message}`);
+    }).catch((e: Error) => {
+      logWarn(`光感切换主题刷新失败: ${e.message}`);
+    }).finally(() => {
+      LightSensor.switching = false;
     });
   }
 }

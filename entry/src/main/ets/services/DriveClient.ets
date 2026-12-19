@@ -30,6 +30,20 @@ export class DriveFile {
   }
 }
 
+/** Drive files.list 响应里单个文件的 JSON 形（size 是字符串数字） */
+interface DriveFileJson {
+  id?: string;
+  name?: string;
+  mimeType?: string;
+  size?: string;
+}
+
+/** Drive files.list 响应形（r751 分页：nextPageToken 为空即最后一页） */
+interface DriveListResponse {
+  files?: DriveFileJson[];
+  nextPageToken?: string;
+}
+
 const AUTH_URL = 'https://accounts.google.com/o/oauth2/v2/auth';
 const TOKEN_URL = 'https://oauth2.googleapis.com/token';
 const FILES_URL = 'https://www.googleapis.com/drive/v3/files';
@@ -38,6 +52,12 @@ const SCOPE = 'https://www.googleapis.com/auth/drive.readonly';
 
 export class DriveClient {
   private static instance: DriveClient | null = null;
+  /**
+   * r751（审查表 DriveClient:98 ✅）：授权代次。每次新授权/退出登录自增；
+   * 异步换令牌/刷新回来时若代次已变（期间换了账号或已退出），响应直接
+   * 丢弃，旧账号的令牌绝不写回设置。
+   */
+  private static authGeneration: number = 0;
 
   static getInstance(): DriveClient {
     if (!DriveClient.instance) {
@@ -76,8 +96,15 @@ export class DriveClient {
     return `${AUTH_URL}?${params}`;
   }
 
-  /** 用授权码换 access_token + refresh_token（保存到设置里） */
+  /**
+   * 用授权码换 access_token + refresh_token（保存到设置里）。
+   * r751（审查表 DriveClient:98 ✅）：refresh_token 无条件覆写——重新授权
+   * 没返回 refresh_token 时清掉旧的，切换账号后不会再刷出旧账号权限；
+   * 同时把 clientId 一并绑定保存，刷新时核对（见 refreshAccessToken）。
+   * 授权代次在发请求前自增并捕获，响应回来代次已变则丢弃。
+   */
   static async exchangeCode(clientId: string, code: string, codeVerifier: string): Promise<boolean> {
+    const generation: number = ++DriveClient.authGeneration;
     const body: string = [
       'grant_type=authorization_code',
       `code=${encodeURIComponent(code)}`,
@@ -87,6 +114,10 @@ export class DriveClient {
     ].join('&');
     try {
       const resp = await DriveClient.postForm(TOKEN_URL, body);
+      if (DriveClient.authGeneration !== generation) {
+        logWarn('Drive 授权响应已过期，丢弃');
+        return false;
+      }
       const accessToken: string = (resp.access_token ?? '') as string;
       const refreshToken: string = (resp.refresh_token ?? '') as string;
       if (accessToken.length === 0) {
@@ -95,72 +126,115 @@ export class DriveClient {
       }
       const settings: SettingsStore = SettingsStore.getInstance();
       settings.driveAccessToken = accessToken;
-      if (refreshToken.length > 0) {
-        settings.driveRefreshToken = refreshToken;
-      }
+      // 无条件覆写（含空串清旧）：令牌只属于本次授权主体
+      settings.driveRefreshToken = refreshToken;
+      settings.driveClientId = clientId.trim();
       await settings.save();
-      logInfo('Drive 授权成功');
-      return true;
+      if (DriveClient.authGeneration === generation) {
+        logInfo('Drive 授权成功');
+      }
+      return DriveClient.authGeneration === generation;
     } catch (e) {
       logWarn(`Drive 授权失败: ${(e as Error).message}`);
       return false;
     }
   }
 
-  /** 用 refresh_token 换新的 access_token */
+  /**
+   * 用 refresh_token 换新的 access_token。
+   * r751（审查表 DriveClient:98 ✅）：发请求前捕获代次/refresh_token；
+   * 响应回来逐项核对代次未变、保存的 refresh_token 未被换掉、保存的
+   * clientId 与本次一致，任一对不上说明授权主体已变，响应丢弃不写回。
+   * 旧版授权没绑 clientId（driveClientId 为空）时核对必然失败，须重新授权。
+   */
   static async refreshAccessToken(clientId: string): Promise<boolean> {
+    const generation: number = DriveClient.authGeneration;
     const settings: SettingsStore = SettingsStore.getInstance();
-    if (settings.driveRefreshToken.length === 0) {
+    const refreshToken: string = settings.driveRefreshToken;
+    if (refreshToken.length === 0) {
       return false;
     }
     const body: string = [
       'grant_type=refresh_token',
-      `refresh_token=${encodeURIComponent(settings.driveRefreshToken)}`,
+      `refresh_token=${encodeURIComponent(refreshToken)}`,
       `client_id=${encodeURIComponent(clientId)}`
     ].join('&');
     try {
       const resp = await DriveClient.postForm(TOKEN_URL, body);
+      if (DriveClient.authGeneration !== generation ||
+        settings.driveRefreshToken !== refreshToken ||
+        settings.driveClientId.trim() !== clientId.trim()) {
+        logWarn('Drive 刷新令牌响应已过期，丢弃');
+        return false;
+      }
       const accessToken: string = (resp.access_token ?? '') as string;
       if (accessToken.length === 0) {
         return false;
       }
       settings.driveAccessToken = accessToken;
       await settings.save();
-      return true;
+      return DriveClient.authGeneration === generation &&
+        settings.driveRefreshToken === refreshToken &&
+        settings.driveClientId.trim() === clientId.trim();
     } catch (e) {
       logWarn(`Drive 刷新令牌失败: ${(e as Error).message}`);
       return false;
     }
   }
 
-  /** 列出某文件夹里的文件（folderId 为空 = 根目录 "root"） */
+  /**
+   * 列出某文件夹里的全部文件（folderId 为空 = 根目录 "root"）。
+   * r751（审查表 DriveClient:141 ✅）：fields 带 nextPageToken 循环翻页
+   * （pageSize=1000）直至无下一页；nextPageToken 重复或超过 1000 页
+   * 直接抛错中止，绝不静默漏文件冒充完整列表。
+   */
   static async listFolder(accessToken: string, folderId: string): Promise<DriveFile[]> {
     const parent: string = folderId.length > 0 ? folderId : 'root';
     const q: string = `'${parent}' in parents and trashed = false`;
-    const url: string = `${FILES_URL}?q=${encodeURIComponent(q)}` +
-      '&fields=files(id,name,mimeType,size)&pageSize=100&orderBy=folder,name';
-    const request: http.HttpRequest = http.createHttp();
-    try {
-      const response: http.HttpResponse = await request.request(url, {
-        method: http.RequestMethod.GET,
-        header: { 'Authorization': `Bearer ${accessToken}` },
-        expectDataType: http.HttpDataType.STRING,
-        connectTimeout: 15000,
-        readTimeout: 30000
-      });
-      if (response.responseCode !== 200) {
-        throw new Error(`HTTP ${response.responseCode}`);
+    const baseUrl: string = `${FILES_URL}?q=${encodeURIComponent(q)}` +
+      '&fields=nextPageToken,files(id,name,mimeType,size)&pageSize=1000&orderBy=folder,name';
+    const all: DriveFile[] = [];
+    const seenPageTokens: Set<string> = new Set<string>();
+    const maxPages: number = 1000;
+    let pageToken: string = '';
+    for (let page: number = 0; page < maxPages; page++) {
+      const url: string = pageToken.length > 0 ?
+        `${baseUrl}&pageToken=${encodeURIComponent(pageToken)}` : baseUrl;
+      const request: http.HttpRequest = http.createHttp();
+      try {
+        const response: http.HttpResponse = await request.request(url, {
+          method: http.RequestMethod.GET,
+          header: { 'Authorization': `Bearer ${accessToken}` },
+          expectDataType: http.HttpDataType.STRING,
+          connectTimeout: 15000,
+          readTimeout: 30000
+        });
+        if (response.responseCode !== 200) {
+          throw new Error(`HTTP ${response.responseCode}`);
+        }
+        const obj = JSON.parse(response.result as string) as DriveListResponse;
+        const files: DriveFileJson[] = obj.files ?? [];
+        for (const f of files) {
+          all.push(new DriveFile(
+            (f.id ?? '') as string,
+            (f.name ?? '') as string,
+            (f.mimeType ?? '') as string,
+            f.size ? parseInt(f.size as string, 10) : -1));
+        }
+        const nextPageToken: string = (obj.nextPageToken ?? '') as string;
+        if (nextPageToken.length === 0) {
+          return all;
+        }
+        if (seenPageTokens.has(nextPageToken)) {
+          throw new Error('Drive 分页 nextPageToken 重复，已中止');
+        }
+        seenPageTokens.add(nextPageToken);
+        pageToken = nextPageToken;
+      } finally {
+        request.destroy();
       }
-      const obj = JSON.parse(response.result as string) as Record<string, Array<Record<string, string>>>;
-      const files = obj.files ?? [];
-      return files.map((f) => new DriveFile(
-        (f.id ?? '') as string,
-        (f.name ?? '') as string,
-        (f.mimeType ?? '') as string,
-        f.size ? parseInt(f.size as string, 10) : -1));
-    } finally {
-      request.destroy();
     }
+    throw new Error(`Drive 分页超过 ${maxPages} 页，已中止`);
   }
 
   /** 某文件的下载地址（Drive REST API alt=media） */
@@ -168,8 +242,9 @@ export class DriveClient {
     return `${FILES_URL}/${fileId}?alt=media`;
   }
 
-  /** 清除已保存的 Drive 授权 */
+  /** 清除已保存的 Drive 授权（代次自增，在途的换令牌/刷新响应回来会被丢弃） */
   static async clearAuth(): Promise<void> {
+    DriveClient.authGeneration++;
     const settings: SettingsStore = SettingsStore.getInstance();
     settings.driveAccessToken = '';
     settings.driveRefreshToken = '';

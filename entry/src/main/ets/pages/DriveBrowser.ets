@@ -7,7 +7,6 @@
  */
 import promptAction from '@ohos.promptAction';
 import { DriveClient, DriveFile } from '../services/DriveClient';
-import { NavStore } from '../services/NavStore';
 import { DownloadEngine } from '../services/DownloadEngine';
 import { SettingsStore } from '../services/SettingsStore';
 import { Theme } from '../services/Theme';
@@ -31,8 +30,15 @@ export struct DriveBrowser {
   @StorageProp('topInsetVp') topInsetVp: number = 48;
 
   private codeVerifier: string = '';
+  /** r751：授权链接生成序号——重复点击/改 Client ID 后旧生成结果作废，
+   * 保证页面上的链接与 codeVerifier 永远是同一对 */
+  private authUrlRequestSeq: number = 0;
+  /** r751：文件夹加载序号——连续刷新/进出目录/退出登录后旧请求作废 */
+  private folderRequestSeq: number = 0;
 
   aboutToAppear(): void {
+    // r751：回填上次授权保存的 Client ID（令牌刷新要用，输入框也要显示）
+    this.clientId = SettingsStore.getInstance().driveClientId;
     this.authorized = SettingsStore.getInstance().driveAccessToken.length > 0;
     if (this.authorized) {
       this.loadFolder('');
@@ -50,19 +56,19 @@ export struct DriveBrowser {
   private drivePathRow() {
     Row({ space: 8 }) {
       if (this.folderPath.length > 0) {
-        Button('上级').border({ width: 1, color: Theme.controlBorder() }).padding({ left: 18, right: 18 }).onClick(() => {
+        Button('上级').border({ width: 1, color: Theme.controlBorder() }).padding({ left: 12, right: 12 }).flexShrink(0).onClick(() => {
           this.goUp();
         }).systemMaterial(Theme.material()).backgroundColor(Theme.glass()).fontColor(Theme.text()).backgroundBlurStyle(BlurStyle.Thin)}
       Text(this.folderNames.length > 0 ? this.folderNames.join(' / ') : '根目录')
         .layoutWeight(1)
         .maxLines(1)
         .textOverflow({ overflow: TextOverflow.Ellipsis })
-      Button('刷新').border({ width: 1, color: Theme.controlBorder() }).padding({ left: 18, right: 18 }).onClick(() => {
+      Button('刷新').border({ width: 1, color: Theme.controlBorder() }).padding({ left: 12, right: 12 }).flexShrink(0).onClick(() => {
         this.loadFolder(this.currentFolderId);
       }).systemMaterial(Theme.material()).backgroundColor(Theme.glass()).fontColor(Theme.text()).backgroundBlurStyle(BlurStyle.Thin)
-    Button('退出登录').border({ width: 1, color: Theme.controlBorder() }).padding({ left: 18, right: 18 }).onClick(() => {
+    Button('退出登录').border({ width: 1, color: Theme.controlBorder() }).padding({ left: 12, right: 12 }).flexShrink(0).onClick(() => {
         this.logout();
-      }).systemMaterial(Theme.material()).backgroundColor(Theme.glass()).fontColor(Theme.text()).backgroundBlurStyle(BlurStyle.Thin)}.padding({ left: 16, right: 16, bottom: 8 })
+      }).systemMaterial(Theme.material()).backgroundColor(Theme.glass()).fontColor(Theme.text()).backgroundBlurStyle(BlurStyle.Thin)}.width('100%').padding({ left: 16, right: 16, bottom: 8 })
   }
 
   build(): void {
@@ -75,46 +81,67 @@ export struct DriveBrowser {
       }
 
       if (!this.authorized) {
-        // 授权区
-        Column() {
-          Text('先授权 Google Drive').fontSize(16).fontWeight(FontWeight.Bold)
+        // 授权区（子项统一 12vp 间距，输入框与按钮不再紧贴挤在一起）
+        Column({ space: 12 }) {
+          Text('先授权 Google Drive').width('100%').textAlign(TextAlign.Start).fontSize(16).fontWeight(FontWeight.Bold)
           Text('在 Google Cloud Console 建一个“桌面应用”类型的 OAuth 客户端，把 Client ID 填进来。')
             .fontSize(13)
-            .fontColor(Color.Gray)
-          TextInput({ placeholder: 'OAuth Client ID', text: this.clientId })
+            .width('100%').textAlign(TextAlign.Start).fontColor(Theme.muted())
+          TextInput({ placeholder: 'OAuth Client ID', text: this.clientId }).width('100%').height(44)
             .onChange((value: string) => {
               this.clientId = value;
             })
-          Button('生成授权链接').border({ width: 1, color: Theme.controlBorder() }).padding({ left: 18, right: 18 }).onClick(() => {
+          Button('生成授权链接').width('100%').height(44).borderRadius(22).border({ width: 1, color: Theme.controlBorder() }).padding({ left: 18, right: 18 }).onClick(() => {
             this.generateAuthUrl();
           }).systemMaterial(Theme.material()).backgroundColor(Theme.glass()).fontColor(Theme.text()).backgroundBlurStyle(BlurStyle.Thin)
         if (this.authUrl.length > 0) {
-            Text('在浏览器里打开下面的链接登录 Google，授权后地址栏里的 code 参数就是授权码，复制回来：')
+            Text('在系统浏览器里打开下面的链接登录 Google，授权后地址栏里的 code 参数就是授权码，复制回来：')
+              .width('100%').textAlign(TextAlign.Start)
               .fontSize(13)
-              .fontColor(Color.Gray)
+              .fontColor(Theme.muted())
             Text(this.authUrl)
+              .width('100%').textAlign(TextAlign.Start)
               .fontSize(12)
               .maxLines(3)
               .textOverflow({ overflow: TextOverflow.Ellipsis })
-            Button('在浏览器里打开授权链接').border({ width: 1, color: Theme.controlBorder() }).padding({ left: 18, right: 18 }).onClick(() => {
-              NavStore.push('BrowserLite', { url: this.authUrl });
+            Button('在系统浏览器里打开授权链接').width('100%').height(44).borderRadius(22).border({ width: 1, color: Theme.controlBorder() }).padding({ left: 18, right: 18 }).onClick(() => {
+              // r751：OAuth 必须走系统浏览器（嵌入式 Web 会被 Google 拒绝授权）
+              const ctx = getContext(this) as common.UIAbilityContext;
+              const authUrl: string = this.authUrl;
+              const showOpenFailed = (): void => {
+                promptAction.showToast({ message: '打开系统浏览器失败，请复制授权链接到系统浏览器手动打开' });
+              };
+              try {
+                ctx.startAbility({
+                  action: 'ohos.want.action.viewData',
+                  entities: ['entity.system.browsable'],
+                  uri: authUrl
+                }).catch(() => {
+                  showOpenFailed();
+                });
+              } catch (e) {
+                showOpenFailed();
+              }
             }).systemMaterial(Theme.material()).backgroundColor(Theme.glass()).fontColor(Theme.text()).backgroundBlurStyle(BlurStyle.Thin)
-        TextInput({ placeholder: '粘贴授权码（code）', text: this.authCode })
+        TextInput({ placeholder: '粘贴授权码（code）', text: this.authCode }).width('100%').height(44)
               .onChange((value: string) => {
                 this.authCode = value;
               })
-            Button('完成授权').border({ width: 1, color: Theme.controlBorder() }).padding({ left: 18, right: 18 }).onClick(() => {
+            Button('完成授权').width('100%').height(44).borderRadius(22).border({ width: 1, color: Theme.controlBorder() }).padding({ left: 18, right: 18 }).onClick(() => {
               this.finishAuth();
             }).systemMaterial(Theme.material()).backgroundColor(Theme.glass()).fontColor(Theme.text()).backgroundBlurStyle(BlurStyle.Thin)}
-        }.padding({ left: 16, right: 16, top: 12, bottom: 12 }).alignItems(HorizontalAlign.Start)
+        }.width('100%').padding({ left: 16, right: 16, top: 12, bottom: 12 }).alignItems(HorizontalAlign.Start)
       } else {
-        // 文件浏览区
-        this.drivePathRow()
+        // 文件浏览区：有列表时路径行在 List 首部（随滚动），根列只在
+        // 加载/空态渲染——原写法两种形态都渲染，列表态出现两行路径行
+        if (this.loading || this.files.length === 0) {
+          this.drivePathRow()
+        }
 
         if (this.loading) {
-          Text('加载中…').textAlign(TextAlign.Center).layoutWeight(1)
+          Text('加载中…').width('100%').textAlign(TextAlign.Center).layoutWeight(1)
         } else if (this.files.length === 0) {
-          Text('这个文件夹是空的').textAlign(TextAlign.Center).layoutWeight(1)
+          Text('这个文件夹是空的').width('100%').textAlign(TextAlign.Center).layoutWeight(1)
         } else {
           List({ space: 8, scroller: PageScrollers.driveBrowser }) {
             // r424：栏高占位 + 路径行作 List 首部条目（HomeTab r422
@@ -146,27 +173,52 @@ export struct DriveBrowser {
                     Button('下载').border({ width: 1, color: Theme.controlBorder() }).padding({ left: 18, right: 18 }).onClick(() => {
                       this.downloadFile(file);
                     }).systemMaterial(Theme.material()).backgroundColor(Theme.glass()).fontColor(Theme.text()).backgroundBlurStyle(BlurStyle.Thin)}
-                }.padding({ left: 16, right: 16, top: 12, bottom: 12 })
+                }.width('100%').padding({ left: 16, right: 16, top: 12, bottom: 12 })
               }
             })
           }.layoutWeight(1).padding({ left: 16, right: 16 })
         }
       }
-    }.padding({ bottom: Immersive.navBarHeightVp })
+    }.width('100%').height('100%').padding({ bottom: Immersive.navBarHeightVp })
   }
 
-  /** 生成授权链接（PKCE） */
+  /** 生成授权链接（PKCE）。r751：全程局部变量 + 序号守卫，成功后一次性
+   * 提交 codeVerifier 与 authUrl；期间重复点击或改 Client ID，旧结果丢弃 */
   private async generateAuthUrl(): Promise<void> {
+    const seq: number = ++this.authUrlRequestSeq;
     const clientId: string = this.clientId.trim();
     if (clientId.length === 0) {
       promptAction.showToast({ message: '请先填 OAuth Client ID' });
       return;
     }
     try {
-      this.codeVerifier = await DriveClient.generateCodeVerifier();
-      const challenge: string = await DriveClient.generateCodeChallenge(this.codeVerifier);
-      this.authUrl = DriveClient.buildAuthUrl(clientId, challenge);
+      const verifier: string = await DriveClient.generateCodeVerifier();
+      if (seq !== this.authUrlRequestSeq || this.clientId.trim() !== clientId) {
+        return;
+      }
+      if (verifier.length === 0) {
+        throw new Error('生成授权校验参数失败');
+      }
+      const challenge: string = await DriveClient.generateCodeChallenge(verifier);
+      if (seq !== this.authUrlRequestSeq || this.clientId.trim() !== clientId) {
+        return;
+      }
+      if (challenge.length === 0) {
+        throw new Error('生成授权挑战参数失败');
+      }
+      const url: string = DriveClient.buildAuthUrl(clientId, challenge);
+      if (url.length === 0) {
+        throw new Error('生成的授权链接为空');
+      }
+      if (seq !== this.authUrlRequestSeq || this.clientId.trim() !== clientId) {
+        return;
+      }
+      this.codeVerifier = verifier;
+      this.authUrl = url;
     } catch (e) {
+      if (seq !== this.authUrlRequestSeq || this.clientId.trim() !== clientId) {
+        return;
+      }
       logWarn(`生成授权链接失败: ${(e as Error).message}`);
       promptAction.showToast({ message: `生成授权链接失败: ${(e as Error).message}` });
     }
@@ -182,6 +234,9 @@ export struct DriveBrowser {
     }
     const ok: boolean = await DriveClient.exchangeCode(clientId, code, this.codeVerifier);
     if (ok) {
+      // r751：持久化 Client ID，令牌过期刷新时不用再填
+      SettingsStore.getInstance().driveClientId = clientId;
+      await SettingsStore.getInstance().save();
       this.authorized = true;
       this.authUrl = '';
       this.authCode = '';
@@ -192,43 +247,78 @@ export struct DriveBrowser {
     }
   }
 
-  /** 加载某文件夹 */
-  private async loadFolder(folderId: string): Promise<void> {
+  /** 加载某文件夹。r751：序号守卫 + 成功后统一提交路径/列表，失败回滚
+   * 到加载前的目录（不出现新路径配旧列表）；刷新用保存的 driveClientId；
+   * 外层 try/catch/finally 保证 loading 必复位 */
+  private async loadFolder(folderId: string, targetPath?: string[],
+    targetNames?: string[]): Promise<void> {
+    if (!this.authorized) {
+      return;
+    }
+    const seq: number = ++this.folderRequestSeq;
+    const nextPath: string[] = targetPath ? targetPath.slice() : this.folderPath.slice();
+    const nextNames: string[] = targetNames ? targetNames.slice() : this.folderNames.slice();
     this.loading = true;
-    this.currentFolderId = folderId;
-    const token: string = SettingsStore.getInstance().driveAccessToken;
     try {
-      this.files = await DriveClient.listFolder(token, folderId);
-    } catch (e) {
-      logWarn(`加载文件夹失败: ${(e as Error).message}`);
-      // 令牌可能过期，尝试刷新一次
-      const refreshed: boolean = await DriveClient.refreshAccessToken(this.clientId.trim());
-      if (refreshed) {
-        try {
-          this.files = await DriveClient.listFolder(
-            SettingsStore.getInstance().driveAccessToken, folderId);
-        } catch (e2) {
-          promptAction.showToast({ message: `加载失败: ${(e2 as Error).message}` });
+      const token: string = SettingsStore.getInstance().driveAccessToken;
+      let loaded: DriveFile[];
+      try {
+        loaded = await DriveClient.listFolder(token, folderId);
+      } catch (e) {
+        if (seq !== this.folderRequestSeq || !this.authorized) {
+          return;
         }
-      } else {
-        promptAction.showToast({ message: `加载失败: ${(e as Error).message}` });
+        logWarn(`加载文件夹失败: ${(e as Error).message}`);
+        // 令牌可能过期，用保存的 Client ID 刷新一次再重试
+        const savedClientId: string = SettingsStore.getInstance().driveClientId.trim();
+        if (savedClientId.length === 0) {
+          throw e as Error;
+        }
+        const refreshed: boolean = await DriveClient.refreshAccessToken(savedClientId);
+        if (seq !== this.folderRequestSeq || !this.authorized) {
+          return;
+        }
+        if (!refreshed) {
+          throw e as Error;
+        }
+        loaded = await DriveClient.listFolder(
+          SettingsStore.getInstance().driveAccessToken, folderId);
+      }
+      if (seq !== this.folderRequestSeq || !this.authorized) {
+        return;
+      }
+      this.currentFolderId = folderId;
+      this.folderPath = nextPath;
+      this.folderNames = nextNames;
+      this.files = loaded;
+    } catch (e) {
+      if (seq !== this.folderRequestSeq || !this.authorized) {
+        return;
+      }
+      // 失败不提交新路径，路径与列表仍是旧目录的
+      promptAction.showToast({ message: `加载失败: ${(e as Error).message}` });
+    } finally {
+      if (seq === this.folderRequestSeq) {
+        this.loading = false;
       }
     }
-    this.loading = false;
   }
 
   private enterFolder(file: DriveFile): void {
-    this.folderPath.push(file.id);
-    this.folderNames.push(file.name);
-    this.loadFolder(file.id);
+    const path: string[] = this.folderPath.slice();
+    const names: string[] = this.folderNames.slice();
+    path.push(file.id);
+    names.push(file.name);
+    this.loadFolder(file.id, path, names);
   }
 
   private goUp(): void {
-    this.folderPath.pop();
-    this.folderNames.pop();
-    const parent: string = this.folderPath.length > 0
-      ? this.folderPath[this.folderPath.length - 1] : '';
-    this.loadFolder(parent);
+    const path: string[] = this.folderPath.slice();
+    const names: string[] = this.folderNames.slice();
+    path.pop();
+    names.pop();
+    const parent: string = path.length > 0 ? path[path.length - 1] : '';
+    this.loadFolder(parent, path, names);
   }
 
   /** 下载一个 Drive 文件（带 Authorization 头，认 Drive 身份） */
@@ -255,6 +345,8 @@ export struct DriveBrowser {
   }
 
   private async logout(): Promise<void> {
+    // r751：先使在途加载失效，退出后旧请求不再回写列表
+    this.folderRequestSeq++;
     await DriveClient.clearAuth();
     this.authorized = false;
     this.files = [];

@@ -198,7 +198,7 @@ import http from '@ohos.net.http';
 import util from '@ohos.util';
 import fs from '@ohos.file.fs';
 import { BusinessError } from '@ohos.base';
-import { logInfo, logWarn } from '../utils/Logger';
+import { logInfo, logWarn, redactLogText, redactUrlForLog } from '../utils/Logger';
 import { resolveUrl } from '../utils/UrlUtils';
 import { WebViewFetcher } from './WebViewFetcher';
 import { SniffHost } from './SniffHost';
@@ -206,7 +206,7 @@ import { SniffBackgroundKeepAlive } from './SniffBackgroundKeepAlive';
 import { BackgroundRunner } from './BackgroundRunner';
 import { taskpool } from '@kit.ArkTS';
 import { sniffBodyToFile, SniffBodyResult } from './SniffBodyWorker';
-import { encodeCp1252Block } from './SniffBodyCodec';
+import { encodeCp1252Block, unescapeJsonString } from './SniffBodyCodec';
 import { BrowserGateHosts } from './BrowserGateHosts';
 
 /** 旁听需要的分片信息（HlsDownloader 从解析好的清单里给） */
@@ -245,18 +245,26 @@ interface BodyJob {
    * 旧代 requestId 在浏览器侧已失效，泵到时直接跳过、不发
    * getResponseBody（旧口径照发必回 No resource 并计 bodyFail） */
   gen: number;
+  /** 响应头 Content-Range 证明全覆盖时的全长（0 = 无此证明/非 206） */
+  expectedBytes: number;
+  /** 响应 Content-Type（传给 SniffBodyWorker 作 charsetHint） */
+  charsetHint: string;
 }
 
 /** r602：requestId 登记（分片序号 + 导航代次） */
 interface RequestReg {
   idx: number;
   gen: number;
+  expectedBytes: number;
+  charsetHint: string;
 }
 
 /** r602：清单 requestId 登记（清单地址 + 导航代次） */
 interface PlaylistReg {
   url: string;
   gen: number;
+  /** loadingFinished 已到、正文可取（取用由 drainPlaylistReqs 节流串行） */
+  finished: boolean;
 }
 
 /**
@@ -307,6 +315,10 @@ interface PlayerCandidate {
   /** 该 frame 已发出与任务分片路径匹配的请求/响应（最强信号） */
   hasTraffic: boolean;
   score: number;
+  /** duration 为 Infinity（直播流）——不作就绪/抓错判据 */
+  isInfinite: boolean;
+  /** 该元素正带着本会话的受控标记（__onedmCtrl === sessionTag） */
+  controlled: boolean;
 }
 
 /** r527 诊断：捕获到的播放器请求头一条（保留原始大小写与出现顺序） */
@@ -359,6 +371,8 @@ export interface SniffWaitSnapshot {
 /** 一次旁听会话的全部状态（同一时刻只允许一个会话：页面里只有一个播放器） */
 class SniffSession {
   taskId: string = '';
+  /** 本会话唯一标记：临时文件名与受控 video 标记都带它，防跨会话串扰 */
+  sessionTag: string = '';
   dir: string = '';
   pageReferer: string = '';
   total: number = 0;
@@ -371,8 +385,10 @@ class SniffSession {
    * 路径落在期望目录内却精确未命中（清单登记地址与播放器实际请求在查
    * 询串/变体目录/文件名任一层有别），该片永不被认下、整批永不结算。 */
   pathOnlyToIndex: Map<string, number> = new Map<string, number>();
-  siblingPathToIndex: Map<string, number> = new Map<string, number>();
-  fileNameToIndex: Map<string, number> = new Map<string, number>();
+  /** 精确键/去查询串键在清单内不唯一（多片同键）的冲突键集合——
+   * 命中冲突键禁止直接认片（不同主机同路径同查询串会互相覆盖） */
+  exactConflictKeys: Set<string> = new Set<string>();
+  pathOnlyConflictKeys: Set<string> = new Set<string>();
   /** r546：经容错索引认下过的分片（认片日志每片至多一行） */
   fallbackNoted: Set<number> = new Set<number>();
   /** r547：每片当前登记的完整地址（建会话时 = 存量清单地址；会话内
@@ -395,6 +411,12 @@ class SniffSession {
    * PLAYLIST_FETCH_GAP_MS（播放器可能反复拉同一清单，刷新幂等） */
   playlistFetchBusy: boolean = false;
   lastPlaylistFetchAt: number = 0;
+  /** 上次实际取过正文的清单地址（同地址节流判读用） */
+  lastPlaylistUrl: string = '';
+  /** 节流等待中的清单唤醒定时器（-1 = 无） */
+  playlistWakeTimer: number = -1;
+  /** 扫掠首个未覆盖下标的扫描起点提示（防每轮从 0 扫的 O(n²)） */
+  sweepScanHint: number = 0;
   /** r547：清单分片数不一致的日志已记条数（上限 3，防反复拉清单刷屏） */
   refreshMismatchLogs: number = 0;
   /** r547：扫掠当前目标序号（runSweep 每轮 seek 前更新；-1 = 尚无目标）
@@ -410,6 +432,8 @@ class SniffSession {
   durations: number[] = [];
   /** 已覆盖（续传已下 + 本会话抄到）的分片序号 */
   covered: Set<number> = new Set<number>();
+  /** covered 里仅由已下计数播种、未经本会话抄取证实的下标 */
+  seededIndices: Set<number> = new Set<number>();
   preCovered: number = 0;
   /** 本会话新抄到的片数 */
   captured: number = 0;
@@ -425,6 +449,12 @@ class SniffSession {
    * TaskPool 共享堆（2026-12-10 六次 OOM 崩溃的并发侧成因） */
   bodyJobs: BodyJob[] = [];
   bodyBusy: boolean = false;
+  /** 正文泵当前在途项的序号/代次（同片同代去重用，-1 = 无在途） */
+  bodyActiveIdx: number = -1;
+  bodyActiveGen: number = -1;
+  /** 已交付过临时路径的片（再次交付须复制副本，防消费方 unlink 误伤） */
+  handedOut: Set<number> = new Set<number>();
+  handoutSeq: number = 0;
   /** 已记过异常状态的分片（同一片只记一次，别刷屏） */
   anomalyLogged: Set<number> = new Set<number>();
   waiters: Map<number, SniffWaiter[]> = new Map<number, SniffWaiter[]>();
@@ -492,8 +522,11 @@ class SniffSession {
   candidateSelectedAt: number = 0;
   /** r528：选中当前候选那一刻的 matchedResponses（宽限内有无新匹配响应的对照） */
   candidateTrafficAtSelect: number = 0;
-  /** r528：被判抓错过的上下文 id（降权；出现 duration/流量后可被复评赦免） */
-  triedWrong: Set<number> = new Set<number>();
+  /** r528：被判抓错过的候选键「ctxId:videoIndex」（降权；出现
+   * duration/流量后可被复评赦免）——同帧多 video 逐元素判 */
+  triedWrong: Set<string> = new Set<string>();
+  /** 当前受控元素是否已打上本会话标记（控制/释放按标记定位） */
+  playerTagged: boolean = false;
   /** r528：候选已轮完——抓错切换停用，扫掠回到既有三振计数 */
   candidatesExhausted: boolean = false;
   /** r528：上次复评时刻（首片之前按周期复评候选） */
@@ -612,6 +645,12 @@ export class CdpPassiveSniffer {
    * connect）后记下其 CDP 目标 id（id 跨导航不变），后续预挂载凭 id
    * 直接认人，不再依赖 URL 标记/空白唯一性（见 preConnect 的 r539 段）。 */
   private static hostTargetId: string = '';
+  /** 启动代次：stopSession 删除代次即取消在途启动（后台探针期也有效） */
+  private static startGeneration: number = 0;
+  private static startInFlightGeneration: number = 0;
+  private static startGenerations: Map<string, number> = new Map<string, number>();
+  private static startRefCounts: Map<string, number> = new Map<string, number>();
+  private static sessionTagCounter: number = 0;
 
   /**
    * r539：取某任务最近一轮探针电池的结论（没有 = 电池还没跑完/没跑）。
@@ -703,6 +742,34 @@ export class CdpPassiveSniffer {
    * alreadyDone = 任务已落盘的分片数（续传跳过，不再扫它们）。
    * pageReferer = 任务的来源页 URL（r518 起同时是宿主的载入地址）。
    */
+  /** 启动代次是否已被取消（stopSession 删除代次 / 新一轮启动取代） */
+  private static startInvalid(taskId: string, generation: number): boolean {
+    return generation !== CdpPassiveSniffer.startGenerations.get(taskId);
+  }
+
+  /**
+   * 启动途中检查点：代次被取消/会话被取代/已拆除 → 收尾并回
+   * 「旁听等待：任务已取消启动」；会话已收尾 → 回终止原因；正常回 ''。
+   */
+  private static checkStartingSession(s: SniffSession, generation: number): string {
+    if (CdpPassiveSniffer.startInvalid(s.taskId, generation) ||
+      CdpPassiveSniffer.session !== s || s.tornDown) {
+      if (!s.ended) {
+        CdpPassiveSniffer.endSession(s, '任务结束，会话关闭', false);
+      }
+      CdpPassiveSniffer.closeWs();
+      if (CdpPassiveSniffer.session === s) {
+        CdpPassiveSniffer.teardownSession(s);
+      }
+      return '旁听等待：任务已取消启动';
+    }
+    if (s.ended) {
+      CdpPassiveSniffer.closeWs();
+      return `旁听终止：${s.endReason}`;
+    }
+    return '';
+  }
+
   /** r602：startSession 在途防重入——同任务并发调用共享同一次启动
    * （见 startSession 包装注）；不同任务的启动串行排队等前一次落定
    * 再判读（会话独占口径不变）。 */
@@ -724,35 +791,59 @@ export class CdpPassiveSniffer {
     alreadyDone: number, pageReferer: string,
     diagP0Headers?: Record<string, string>,
     missingIndices?: Set<number>): Promise<string> {
-    const inFlight: Promise<string> | null = CdpPassiveSniffer.startInFlight;
-    if (inFlight !== null) {
-      if (CdpPassiveSniffer.startInFlightTask === taskId) {
-        return await inFlight;
-      }
-      try {
-        await inFlight;
-      } catch (e) {
-        // 前一次启动异常不阻塞本次判读（内层本就以字符串回错误）
-      }
-      return await CdpPassiveSniffer.startSession(taskId, dir, infos,
-        alreadyDone, pageReferer, diagP0Headers, missingIndices);
+    let existingGeneration: number | undefined =
+      CdpPassiveSniffer.startGenerations.get(taskId);
+    if (existingGeneration === undefined) {
+      existingGeneration = ++CdpPassiveSniffer.startGeneration;
+      CdpPassiveSniffer.startGenerations.set(taskId, existingGeneration);
     }
-    const p: Promise<string> = CdpPassiveSniffer.startSessionInner(taskId, dir,
-      infos, alreadyDone, pageReferer, diagP0Headers, missingIndices);
-    CdpPassiveSniffer.startInFlight = p;
-    CdpPassiveSniffer.startInFlightTask = taskId;
+    const generation: number = existingGeneration;
+    CdpPassiveSniffer.startRefCounts.set(taskId,
+      (CdpPassiveSniffer.startRefCounts.get(taskId) ?? 0) + 1);
     try {
-      return await p;
+      while (true) {
+        if (CdpPassiveSniffer.startInvalid(taskId, generation)) {
+          return '旁听等待：任务已取消启动';
+        }
+        const inFlight: Promise<string> | null = CdpPassiveSniffer.startInFlight;
+        if (inFlight === null) {
+          break;
+        }
+        try {
+          await inFlight;
+        } catch (e) {
+          // 前一次启动异常不阻塞本次判读（内层本就以字符串回错误）
+        }
+      }
+      const p: Promise<string> = CdpPassiveSniffer.startSessionInner(taskId, dir,
+        generation, infos, alreadyDone, pageReferer, diagP0Headers, missingIndices);
+      CdpPassiveSniffer.startInFlight = p;
+      CdpPassiveSniffer.startInFlightTask = taskId;
+      CdpPassiveSniffer.startInFlightGeneration = generation;
+      try {
+        return await p;
+      } finally {
+        if (CdpPassiveSniffer.startInFlight === p) {
+          CdpPassiveSniffer.startInFlight = null;
+          CdpPassiveSniffer.startInFlightTask = '';
+          CdpPassiveSniffer.startInFlightGeneration = 0;
+        }
+      }
     } finally {
-      if (CdpPassiveSniffer.startInFlight === p) {
-        CdpPassiveSniffer.startInFlight = null;
-        CdpPassiveSniffer.startInFlightTask = '';
+      const refs: number = (CdpPassiveSniffer.startRefCounts.get(taskId) ?? 1) - 1;
+      if (refs <= 0) {
+        CdpPassiveSniffer.startRefCounts.delete(taskId);
+        if (!CdpPassiveSniffer.startInvalid(taskId, generation)) {
+          CdpPassiveSniffer.startGenerations.delete(taskId);
+        }
+      } else {
+        CdpPassiveSniffer.startRefCounts.set(taskId, refs);
       }
     }
   }
 
   private static async startSessionInner(taskId: string, dir: string,
-    infos: PassiveSegmentInfo[],
+    generation: number, infos: PassiveSegmentInfo[],
     alreadyDone: number, pageReferer: string,
     diagP0Headers?: Record<string, string>,
     missingIndices?: Set<number>): Promise<string> {
@@ -769,8 +860,9 @@ export class CdpPassiveSniffer {
     // 到的片不在播种段、不动），新建会话播种时同样跳过缺片。
     if (cur && cur.taskId === taskId && missingIndices !== undefined) {
       missingIndices.forEach((idx: number) => {
-        if (idx < cur.preCovered && cur.covered.has(idx)) {
+        if (cur.seededIndices.has(idx) && cur.covered.has(idx)) {
           cur.covered.delete(idx);
+          cur.seededIndices.delete(idx);
           logInfo(`旁听：缺片 ${idx} 摘除已下计数播种标记（计数含缺口后分片，播种不等于已抄到）`);
         }
       });
@@ -778,8 +870,14 @@ export class CdpPassiveSniffer {
     if (cur && cur.taskId === taskId) {
       if (!cur.ended) {
         // r527 诊断：会话已在跑时补交 P0 基线（创建那次没带到的情况下）
-        if (diagP0Headers && Object.keys(cur.diagP0Headers).length === 0) {
-          cur.diagP0Headers = diagP0Headers;
+        if (diagP0Headers) {
+          for (const key of Object.keys(diagP0Headers)) {
+            const existing: string | undefined = cur.diagP0Headers[key];
+            if ((existing === undefined || existing.length === 0) &&
+              diagP0Headers[key].length > 0) {
+              cur.diagP0Headers[key] = diagP0Headers[key];
+            }
+          }
         }
         return '';
       }
@@ -789,7 +887,7 @@ export class CdpPassiveSniffer {
       // r549：会话已收尾但声明缺片仍未覆盖——收尾时的「全部覆盖」是被
       // 计数播种误报的，不按「失败收尾不再重开」判死：落到下方作废旧
       // 会话、新建会话补抓。
-      const gapRemains: boolean = missingIndices !== undefined &&
+      const gapRemains: boolean = cur.fatalEnd && missingIndices !== undefined &&
         Array.from(missingIndices).some((idx: number) => !cur.covered.has(idx));
       if (!gapRemains) {
         // 已以失败收尾的会话本轮不再重开（原因不会自愈：方法不支持/覆盖不全）
@@ -805,7 +903,7 @@ export class CdpPassiveSniffer {
       return '旁听等待：另一任务的旁听会话进行中，本轮先走兜底级';
     }
     if (cur) {
-      CdpPassiveSniffer.stopSession(cur.taskId);
+      CdpPassiveSniffer.teardownSession(cur);
     }
     // r518：宿主是根层常驻 Web，浏览器页在不在与旁听无关（r517 时代的
     // 「浏览器页面不在，无从旁听」判死自此作废）。
@@ -816,12 +914,18 @@ export class CdpPassiveSniffer {
     // 才回旧口径的「旁听等待」让调用方降级/挂起，不判死。
     if (!WebViewFetcher.isAppForeground()) {
       const alive: boolean = await CdpPassiveSniffer.probeHostAlive();
+      if (CdpPassiveSniffer.startInvalid(taskId, generation)) {
+        return '旁听等待：任务已取消启动';
+      }
       if (alive) {
         logInfo('旁听：应用在后台，宿主目标探针在场，后台照常建会话（r556）');
       } else {
         logWarn('旁听：应用在后台且宿主目标不在场，尝试自动重挂（onActive 再激活后复探）');
         SniffHost.reactivate();
         const healed: boolean = await CdpPassiveSniffer.probeHostAlive();
+        if (CdpPassiveSniffer.startInvalid(taskId, generation)) {
+          return '旁听等待：任务已取消启动';
+        }
         if (!healed) {
           return '旁听等待：应用在后台，宿主 Web 已分离（探针不在场、自动重挂未成）';
         }
@@ -831,8 +935,12 @@ export class CdpPassiveSniffer {
     if (!SniffHost.hasController()) {
       return '旁听等待：宿主 Web 尚未挂载';
     }
+    if (CdpPassiveSniffer.startInvalid(taskId, generation)) {
+      return '旁听等待：任务已取消启动';
+    }
     const s: SniffSession = new SniffSession();
     s.taskId = taskId;
+    s.sessionTag = `${Date.now()}_${++CdpPassiveSniffer.sessionTagCounter}`;
     s.dir = dir;
     s.pageReferer = pageReferer;
     s.total = infos.length;
@@ -850,10 +958,7 @@ export class CdpPassiveSniffer {
     // r520 诊断：从首片 URI 拆出期望主机名与路径目录，作落选原因的对照值（只读）
     if (infos.length > 0) {
       const firstUri: string = infos[0].uri;
-      const hostMatch: RegExpExecArray | null = /^https?:\/\/([^\/]+)/.exec(firstUri);
-      if (hostMatch) {
-        s.diagExpectHost = hostMatch[1];
-      }
+      s.diagExpectHost = CdpPassiveSniffer.diagHostOf(firstUri);
       const pathStart: number = firstUri.indexOf('/', firstUri.indexOf('://') + 3);
       if (pathStart >= 0) {
         const pathPart: string = firstUri.substring(pathStart);
@@ -864,13 +969,16 @@ export class CdpPassiveSniffer {
       }
     }
     const pre: number = Math.max(0, Math.min(alreadyDone, s.total));
-    for (let i: number = 0; i < pre; i++) {
+    let seeded: number = 0;
+    for (let i: number = 0; i < s.total && seeded < pre; i++) {
       // r549：声明缺片不播种（理由见 startSession 头部摘除注释）——扫掠
-      // 须以它为真实目标，玩家供片才抄得到。
+      // 须以它为真实目标，玩家供片才抄得到。播种数按非缺片计数。
       if (missingIndices !== undefined && missingIndices.has(i)) {
         continue;
       }
       s.covered.add(i);
+      s.seededIndices.add(i);
+      seeded++;
     }
     s.preCovered = pre;
     s.startedAt = Date.now();
@@ -888,6 +996,10 @@ export class CdpPassiveSniffer {
     // 预挂载认不出目标（空白目标不唯一等）时退回旧序，但连接后补一次重载，
     // 把载页期已发出的首批请求逼出来在 enable 之后重发，盲区同样消灭。
     const preErr: string = await CdpPassiveSniffer.preConnect(s);
+    const chkPre: string = CdpPassiveSniffer.checkStartingSession(s, generation);
+    if (chkPre.length > 0) {
+      return chkPre;
+    }
     if (preErr.length === 0) {
       s.preMounted = true;
       let navOk: boolean;
@@ -899,9 +1011,9 @@ export class CdpPassiveSniffer {
         logInfo('旁听：enable 完成 → 开始载入来源页');
         navOk = await SniffHost.loadPage(pageReferer);
       }
-      if (s.ended) {
-        // 导航期间连接断开等已由 endSession 收尾（原因在会话结论行里）
-        return `旁听终止：${s.endReason}`;
+      const chkNav: string = CdpPassiveSniffer.checkStartingSession(s, generation);
+      if (chkNav.length > 0) {
+        return chkNav;
       }
       if (!navOk) {
         CdpPassiveSniffer.endSession(s, '宿主页面加载失败', true);
@@ -912,21 +1024,34 @@ export class CdpPassiveSniffer {
       // 先拍宿主导航前的 CDP 目标快照（id → url），载入后连同 URL 片段标记
       // 一起锁定宿主目标，绝不误连用户的浏览器页（两边可能同开一个 123av 页）。
       const beforeUrls: Map<string, string> = await CdpPassiveSniffer.snapshotTargetUrls();
+      const chkSnap: string = CdpPassiveSniffer.checkStartingSession(s, generation);
+      if (chkSnap.length > 0) {
+        return chkSnap;
+      }
       CdpPassiveSniffer.bumpNavGen(s);
       const loaded: boolean = await SniffHost.loadPage(pageReferer);
+      const chkLoad: string = CdpPassiveSniffer.checkStartingSession(s, generation);
+      if (chkLoad.length > 0) {
+        return chkLoad;
+      }
       if (!loaded) {
         CdpPassiveSniffer.endSession(s, '宿主页面加载失败', true);
         return '旁听终止：宿主页面加载失败';
       }
       const connErr: string = await CdpPassiveSniffer.connect(s, pageReferer, beforeUrls);
+      const chkConn: string = CdpPassiveSniffer.checkStartingSession(s, generation);
+      if (chkConn.length > 0) {
+        return chkConn;
+      }
       if (connErr.length > 0) {
         CdpPassiveSniffer.endSession(s, connErr, true);
         return `旁听终止：${connErr}`;
       }
       CdpPassiveSniffer.bumpNavGen(s);
       const reOk: boolean = await SniffHost.reloadPage(pageReferer);
-      if (s.ended) {
-        return `旁听终止：${s.endReason}`;
+      const chkRe: string = CdpPassiveSniffer.checkStartingSession(s, generation);
+      if (chkRe.length > 0) {
+        return chkRe;
       }
       if (reOk) {
         logInfo('旁听：连接后已重载来源页（旧序盲区补救，首批请求将在 enable 后重发）');
@@ -942,11 +1067,15 @@ export class CdpPassiveSniffer {
     // 任务），让应用切后台/锁屏后播放器不被系统暂停。fire-and-forget：
     // 申请失败只降级（前台可下、后台暂停），绝不拖住或拖垮会话本身；
     // 释放走 endSession 统一出口成对处理。
+    const chkFinal: string = CdpPassiveSniffer.checkStartingSession(s, generation);
+    if (chkFinal.length > 0) {
+      return chkFinal;
+    }
     SniffBackgroundKeepAlive.acquire();
     CdpPassiveSniffer.startHeartbeat(s);
     // 扫掠循环异步跑（播放器控制 + 跳播逼取），waitSegment 只管等文件。
     CdpPassiveSniffer.runSweep(s).catch((e: Error) => {
-      logWarn(`旁听：扫掠循环异常: ${e.message}`);
+      logWarn(`旁听：扫掠循环异常: ${redactLogText(e.message)}`);
       CdpPassiveSniffer.endSession(s, `扫掠循环异常：${e.message}`, true);
     });
     return '';
@@ -975,15 +1104,16 @@ export class CdpPassiveSniffer {
         const seededPath: string = CdpPassiveSniffer.tmpPathFor(s, index);
         let landed: boolean = false;
         try {
-          landed = fs.accessSync(seededPath);
+          landed = fs.statSync(seededPath).size > 0;
         } catch (e) {
           landed = false;
         }
         if (landed) {
-          resolve(seededPath);
+          resolve(CdpPassiveSniffer.handoutPath(s, index));
           return;
         }
         s.covered.delete(index);
+        s.seededIndices.delete(index);
         logInfo(`旁听：分片 ${index} 标记已覆盖但正文未落盘（计数播种误报），摘除标记转正常等片`);
       }
       if (s.ended) {
@@ -1043,7 +1173,7 @@ export class CdpPassiveSniffer {
     }
     const path: string = CdpPassiveSniffer.tmpPathFor(s, index);
     try {
-      return fs.statSync(path).size > 0 ? path : '';
+      return fs.statSync(path).size > 0 ? CdpPassiveSniffer.handoutPath(s, index) : '';
     } catch (e) {
       return '';
     }
@@ -1051,25 +1181,40 @@ export class CdpPassiveSniffer {
 
   /** 任务一轮结束（完成/暂停/取消/失败）时调：拆会话、清未消费的抄取文件。 */
   static stopSession(taskId: string): void {
+    CdpPassiveSniffer.startGenerations.delete(taskId);
     const s: SniffSession | null = CdpPassiveSniffer.session;
     if (!s || s.taskId !== taskId) {
       return;
     }
+    CdpPassiveSniffer.teardownSession(s);
+  }
+
+  /**
+   * 拆会话：置拆除标记、未收尾先收尾，清掉本会话抄到未被消费的临时
+   * 文件（只清 covered 里的——播种片的文件不在本会话名下不动）。
+   * keepFiles=true 时只摘会话指针、保留文件（启动取消等场景）。
+   */
+  private static teardownSession(s: SniffSession, keepFiles: boolean = false): void {
     s.tornDown = true;
     if (!s.ended) {
       CdpPassiveSniffer.endSession(s, '任务结束，会话关闭', false);
     }
-    // 没被消费的抄取文件清掉（下轮重抄）；已被调用方读走的早已 unlink，这里失败即不存在
-    for (let i: number = s.preCovered; i < s.total; i++) {
-      if (s.covered.has(i)) {
-        try {
-          fs.unlinkSync(CdpPassiveSniffer.tmpPathFor(s, i));
-        } catch (e) {
-          // 不存在/删不掉都不阻塞
-        }
+    if (keepFiles) {
+      if (CdpPassiveSniffer.session === s) {
+        CdpPassiveSniffer.session = null;
       }
+      return;
     }
-    CdpPassiveSniffer.session = null;
+    s.covered.forEach((i: number) => {
+      try {
+        fs.unlinkSync(CdpPassiveSniffer.tmpPathFor(s, i));
+      } catch (e) {
+        // 不存在/删不掉都不阻塞
+      }
+    });
+    if (CdpPassiveSniffer.session === s) {
+      CdpPassiveSniffer.session = null;
+    }
   }
 
   /**
@@ -1085,6 +1230,10 @@ export class CdpPassiveSniffer {
     const droppedJobs: number = s.bodyJobs.length;
     s.requestIndex.clear();
     s.playlistReqs.clear();
+    if (s.playlistWakeTimer >= 0) {
+      clearTimeout(s.playlistWakeTimer);
+      s.playlistWakeTimer = -1;
+    }
     s.bodyJobs.length = 0;
     if (droppedJobs > 0) {
       logInfo(`旁听：导航代次推进（第 ${s.navGen} 代），丢弃 ${droppedJobs} 个旧代待抄正文登记`);
@@ -1092,7 +1241,28 @@ export class CdpPassiveSniffer {
   }
 
   private static tmpPathFor(s: SniffSession, index: number): string {
-    return `${s.dir}/.hls_sniff_${s.taskId}_${index}.tmp`;
+    return `${s.dir}/.hls_sniff_${s.taskId}_${s.sessionTag}_${index}.tmp`;
+  }
+
+  /**
+   * 交付临时路径：首交原路径；同片再次交付复制副本再交——消费方读走
+   * 后会 unlink，重复交付同一路径会让后到者读到已删文件。
+   */
+  private static handoutPath(s: SniffSession, index: number): string {
+    const src: string = CdpPassiveSniffer.tmpPathFor(s, index);
+    if (!s.handedOut.has(index)) {
+      s.handedOut.add(index);
+      return src;
+    }
+    s.handoutSeq++;
+    const copy: string =
+      `${s.dir}/.hls_sniff_${s.taskId}_${s.sessionTag}_${index}_c${s.handoutSeq}.tmp`;
+    try {
+      fs.copyFileSync(src, copy);
+      return copy;
+    } catch (e) {
+      return src;
+    }
   }
 
   private static removeWaiter(s: SniffSession, index: number, waiter: SniffWaiter): void {
@@ -1127,7 +1297,7 @@ export class CdpPassiveSniffer {
       if (err) {
         w.reject(err);
       } else {
-        w.resolve(CdpPassiveSniffer.tmpPathFor(s, index));
+        w.resolve(CdpPassiveSniffer.handoutPath(s, index));
       }
     }
   }
@@ -1140,9 +1310,14 @@ export class CdpPassiveSniffer {
     s.ended = true;
     s.endReason = reason;
     s.fatalEnd = fatal;
+    s.playlistReqs.clear();
+    if (s.playlistWakeTimer >= 0) {
+      clearTimeout(s.playlistWakeTimer);
+      s.playlistWakeTimer = -1;
+    }
     const missing: number = s.total - s.covered.size;
     const line: string = `旁听完成 ${s.covered.size}/${s.total} 片（本会话新抄 ${s.captured} 片` +
-      `${missing > 0 ? `，缺 ${missing} 片` : ''}）：${reason}`;
+      `${missing > 0 ? `，缺 ${missing} 片` : ''}）：${redactLogText(reason)}`;
     if (missing > 0) {
       logWarn(line);
     } else {
@@ -1205,7 +1380,7 @@ export class CdpPassiveSniffer {
       // r520 诊断增补：readyState/networkState/buffered 区间/页面可见性一并带出
       // r528：读的是选中候选在其帧内的那个 video（序号由发现阶段定）
       const expr: string = '(function(){try{var vs=document.querySelectorAll(\'video\');' +
-        `var v=vs[${s.playerVideoIndex}]||vs[0];` +
+        `var v=vs[${s.playerVideoIndex}];` +
         'if(!v){return \'novid\';}var bs=[];try{var b=v.buffered;' +
         'for(var i=0;i<b.length;i++){bs.push(Math.round(b.start(i))+\'-\'+Math.round(b.end(i)));}}catch(e){}' +
         'return \'t=\'+Math.round(v.currentTime)+\' \'+' +
@@ -1284,6 +1459,23 @@ export class CdpPassiveSniffer {
     });
   }
 
+  /** 会话扫掠预算剩余毫秒（未起算时为全额，下限 0） */
+  private static remainingSessionMs(s: SniffSession): number {
+    if (s.startedAt <= 0) {
+      return CdpPassiveSniffer.SESSION_MAX_MS;
+    }
+    return Math.max(0, s.startedAt + CdpPassiveSniffer.SESSION_MAX_MS - Date.now());
+  }
+
+  /** 睡眠但不越过会话截止；会话已失效/预算耗尽时立即返回 */
+  private static async sleepWithinSession(s: SniffSession, ms: number): Promise<void> {
+    const remaining: number = CdpPassiveSniffer.remainingSessionMs(s);
+    if (!CdpPassiveSniffer.alive(s) || remaining <= 0) {
+      return;
+    }
+    await CdpPassiveSniffer.sleepMs(Math.min(ms, remaining));
+  }
+
   // ---------------- CDP 连接（与 CdpFetcher 同口径的独立第二连接） ----------------
 
   /** 宿主导航前拍一张 CDP 目标快照（id → url），供载入后认目标。失败返回空表。 */
@@ -1307,14 +1499,23 @@ export class CdpPassiveSniffer {
     beforeUrls: Map<string, string>): Promise<string> {
     try {
       const targets: CdpTargetInfo[] = await CdpPassiveSniffer.listTargets();
+      if (!CdpPassiveSniffer.alive(s)) {
+        return 'CDP 连接已取消或会话已失效';
+      }
       logInfo(`旁听：CDP 目标列表 ${targets.length} 个页面`);
       const target: CdpTargetInfo | null = CdpPassiveSniffer.pickHostTarget(targets, referer, beforeUrls);
+      if (!CdpPassiveSniffer.alive(s)) {
+        return 'CDP 连接已取消或会话已失效';
+      }
       if (!target) {
         return 'CDP 没有可用的页面目标';
       }
       // r539：锁定成功即回填宿主目标 id 缓存，供后续会话预挂载凭 id 认人
       if (target.id.length > 0) {
         CdpPassiveSniffer.hostTargetId = target.id;
+      }
+      if (!CdpPassiveSniffer.alive(s)) {
+        return 'CDP 连接已取消或会话已失效';
       }
       return await CdpPassiveSniffer.openWsAndEnable(s, target);
     } catch (e) {
@@ -1345,6 +1546,13 @@ export class CdpPassiveSniffer {
   private static async preConnect(s: SniffSession): Promise<string> {
     try {
       let targets: CdpTargetInfo[] = await CdpPassiveSniffer.listTargets();
+      if (!CdpPassiveSniffer.alive(s)) {
+        return '预挂载已取消或会话已失效';
+      }
+      if (CdpPassiveSniffer.hasAmbiguousHostMark(targets)) {
+        logWarn('旁听：预挂载发现多个宿主标记目标，拒绝连接');
+        return '预挂载发现多个宿主标记目标，身份歧义，拒绝连接';
+      }
       let target: CdpTargetInfo | null = CdpPassiveSniffer.pickPreNavTarget(targets);
       if (!target) {
         target = CdpPassiveSniffer.pickByCachedId(targets);
@@ -1352,9 +1560,22 @@ export class CdpPassiveSniffer {
       if (!target) {
         // 身份握手：拨宿主到带标记空白页，轮询等标记出现在目标列表里
         await SniffHost.pokeIdentityMark();
+        if (!CdpPassiveSniffer.alive(s)) {
+          return '预挂载已取消或会话已失效';
+        }
         for (let round: number = 0; round < 8 && !target; round++) {
           await CdpPassiveSniffer.sleepMs(250);
+          if (!CdpPassiveSniffer.alive(s)) {
+            return '预挂载已取消或会话已失效';
+          }
           targets = await CdpPassiveSniffer.listTargets();
+          if (!CdpPassiveSniffer.alive(s)) {
+            return '预挂载已取消或会话已失效';
+          }
+          if (CdpPassiveSniffer.hasAmbiguousHostMark(targets)) {
+            logWarn('旁听：预挂载轮询发现多个宿主标记目标，拒绝连接');
+            return '预挂载发现多个宿主标记目标，身份歧义，拒绝连接';
+          }
           target = CdpPassiveSniffer.pickPreNavTarget(targets);
           if (!target) {
             target = CdpPassiveSniffer.pickByCachedId(targets);
@@ -1365,12 +1586,18 @@ export class CdpPassiveSniffer {
         }
       }
       if (!target) {
-        return '未认出宿主目标（无标记目标且空白目标不唯一）';
+        return '未认出宿主目标（无宿主标记且缓存 id 未通过校验）';
       }
       if (target.id.length > 0) {
         CdpPassiveSniffer.hostTargetId = target.id;
       }
+      if (!CdpPassiveSniffer.alive(s)) {
+        return '预挂载已取消或会话已失效';
+      }
       const err: string = await CdpPassiveSniffer.openWsAndEnable(s, target);
+      if (!CdpPassiveSniffer.alive(s)) {
+        return '预挂载已取消或会话已失效';
+      }
       if (err.length > 0) {
         // 半途失败可能已开了一条 WS：先关掉，别让旧序重连后两条连接互踩
         //（旧连接的 onWsDead 迟到触发会误杀新会话）
@@ -1382,6 +1609,20 @@ export class CdpPassiveSniffer {
     } catch (e) {
       return `预挂载失败: ${(e as Error).message}`;
     }
+  }
+
+  /** 目标列表里带宿主标记的目标是否多于一个（身份歧义，拒绝凭标记认人） */
+  private static hasAmbiguousHostMark(targets: CdpTargetInfo[]): boolean {
+    let count: number = 0;
+    for (const t of targets) {
+      if (t.url.indexOf(SniffHost.URL_MARK) >= 0) {
+        count++;
+        if (count > 1) {
+          return true;
+        }
+      }
+    }
+    return false;
   }
 
   /**
@@ -1420,40 +1661,63 @@ export class CdpPassiveSniffer {
   }
 
   private static pickPreNavTarget(targets: CdpTargetInfo[]): CdpTargetInfo | null {
+    let found: CdpTargetInfo | null = null;
     for (let i: number = 0; i < targets.length; i++) {
       if (targets[i].url.indexOf(SniffHost.URL_MARK) >= 0) {
-        logInfo('旁听：预挂载认出宿主目标（规则：URL 片段标记）');
-        return targets[i];
+        if (found !== null) {
+          logWarn('旁听：预挂载发现多个宿主标记目标，拒绝连接');
+          return null;
+        }
+        found = targets[i];
       }
     }
-    let blank: CdpTargetInfo | null = null;
-    let blankCount: number = 0;
-    for (let i: number = 0; i < targets.length; i++) {
-      if (targets[i].url === 'about:blank') {
-        blank = targets[i];
-        blankCount++;
-      }
+    if (found !== null) {
+      logInfo('旁听：预挂载认出宿主目标（规则：URL 片段标记）');
     }
-    if (blankCount === 1) {
-      logInfo('旁听：预挂载认出宿主目标（规则：唯一空白目标）');
-      return blank;
+    return found;
+  }
+
+  /** 关掉一条未交付/已放弃的 WS（close 返回 Promise，异常静默） */
+  private static disposeOpeningWs(ws: webSocket.WebSocket): void {
+    try {
+      ws.close().catch(() => {
+        // 关不掉也无妨
+      });
+    } catch (e) {
+      // 关不掉也无妨
     }
-    return null;
   }
 
   /** 打开到指定目标的 WS 并 enable Network/Runtime。返回 '' 或失败原因。 */
   private static async openWsAndEnable(s: SniffSession, target: CdpTargetInfo): Promise<string> {
+    if (!CdpPassiveSniffer.alive(s)) {
+      return 'CDP 连接已取消或会话已失效';
+    }
+    let ws: webSocket.WebSocket | null = null;
+    let openTimer: number = -1;
+    let abandoned: boolean = false;
+    let handedOff: boolean = false;
     try {
-      // r602：开新连接前先关旧连接——同一时刻只许一条 CDP WS 在场
-      // （旧口径多条并存时每条响应事件被重复处理、Network.enable
-      // 重复发）。旧连接的迟到 close/error/message 由下方身份守卫
-      // 挡下，不误杀新会话。
+      // r602：开新连接前先关旧连接——同一时刻只许一条 CDP WS 在场。
+      // 旧连接的迟到 close/error/message 由下方身份守卫挡下。
       if (CdpPassiveSniffer.ws !== null) {
         CdpPassiveSniffer.closeWs();
       }
-      const ws: webSocket.WebSocket = webSocket.createWebSocket();
-      ws.on('message', (err: BusinessError, data: string | ArrayBuffer) => {
-        if (CdpPassiveSniffer.ws !== ws) {
+      const sock: webSocket.WebSocket = webSocket.createWebSocket();
+      ws = sock;
+      let openingResolve: ((v: number) => void) | null = null;
+      let openingResult: number | null = null;
+      const finishOpening = (result: number): void => {
+        if (openingResult !== null) {
+          return;
+        }
+        openingResult = result;
+        if (openingResolve !== null) {
+          openingResolve(result);
+        }
+      };
+      sock.on('message', (err: BusinessError, data: string | ArrayBuffer) => {
+        if (CdpPassiveSniffer.ws !== sock) {
           return;
         }
         let text: string = '';
@@ -1471,42 +1735,84 @@ export class CdpPassiveSniffer {
           CdpPassiveSniffer.onWsMessage(text);
         }
       });
-      ws.on('close', () => {
-        if (CdpPassiveSniffer.ws === ws) {
+      sock.on('close', () => {
+        if (CdpPassiveSniffer.ws === sock) {
           CdpPassiveSniffer.onWsDead(new Error('旁听：CDP 连接已断开'));
+        } else {
+          finishOpening(-1);
         }
       });
-      ws.on('error', () => {
-        if (CdpPassiveSniffer.ws === ws) {
+      sock.on('error', () => {
+        if (CdpPassiveSniffer.ws === sock) {
           CdpPassiveSniffer.onWsDead(new Error('旁听：CDP 连接出错'));
+        } else {
+          finishOpening(-1);
         }
       });
-      const openPromise: Promise<boolean> = new Promise<boolean>((resolve: (v: boolean) => void) => {
-        ws.on('open', () => {
-          resolve(true);
+      let connected: boolean = false;
+      let opened: boolean = false;
+      const opening: Promise<number> = new Promise<number>(
+        (resolve: (v: number) => void, reject: (err: Error) => void) => {
+          openingResolve = resolve;
+          const earlyResult: number | null = openingResult;
+          if (earlyResult !== null) {
+            resolve(earlyResult);
+            return;
+          }
+          sock.on('open', () => {
+            if (abandoned) {
+              CdpPassiveSniffer.disposeOpeningWs(sock);
+              return;
+            }
+            opened = true;
+            if (connected) {
+              finishOpening(1);
+            }
+          });
+          openTimer = setTimeout(() => {
+            abandoned = true;
+            finishOpening(0);
+          }, 10000);
+          sock.connect(target.wsUrl).then((ok: boolean) => {
+            if (abandoned) {
+              if (ok) {
+                CdpPassiveSniffer.disposeOpeningWs(sock);
+              }
+              return;
+            }
+            if (!ok) {
+              finishOpening(-1);
+              return;
+            }
+            connected = true;
+            if (opened) {
+              finishOpening(1);
+            }
+          }).catch((e: Error) => {
+            reject(e);
+          });
         });
-        setTimeout(() => {
-          resolve(false);
-        }, 10000);
-      });
-      const connected: boolean = await ws.connect(target.wsUrl);
-      if (!connected) {
+      const result: number = await opening;
+      if (result < 0) {
         return 'CDP WebSocket 连接失败';
       }
-      const isOpen: boolean = await openPromise;
-      if (!isOpen) {
+      if (result === 0) {
         return 'CDP WebSocket 未在 10 秒内打开';
       }
-      CdpPassiveSniffer.ws = ws;
+      if (s.tornDown || s.ended || CdpPassiveSniffer.session !== s ||
+        CdpPassiveSniffer.ws !== null) {
+        return 'CDP WebSocket 连接已失效';
+      }
+      CdpPassiveSniffer.ws = sock;
       CdpPassiveSniffer.wsConnected = true;
-      logInfo(`旁听：CDP 已连接（目标页 ${target.url.substring(0, 100)}）`);
+      logInfo(`旁听：CDP 已连接（目标页 ${redactUrlForLog(target.url)}）`);
       // Network.enable 的结果必须判读：这是本实验的第一道门
       try {
         await CdpPassiveSniffer.sendCommand('Network.enable', '');
         logInfo('旁听：Network.enable 成功');
       } catch (e) {
         const msg: string = (e as Error).message;
-        logWarn(`旁听：Network.enable 失败：${msg}`);
+        logWarn(`旁听：Network.enable 失败：${redactLogText(msg)}`);
         return `Network.enable 失败：${msg}`;
       }
       // Runtime 域（播放器控制用）：失败只降级为无控制权，不判死会话
@@ -1515,11 +1821,29 @@ export class CdpPassiveSniffer {
         s.runtimeOk = true;
         logInfo('旁听：Runtime.enable 成功（可探播放器上下文）');
       } catch (e) {
-        logWarn(`旁听：Runtime.enable 失败（仅被动监听）：${(e as Error).message}`);
+        logWarn(`旁听：Runtime.enable 失败（仅被动监听）：${redactLogText((e as Error).message)}`);
       }
+      if (CdpPassiveSniffer.ws !== sock || !CdpPassiveSniffer.wsConnected ||
+        s.tornDown || s.ended || CdpPassiveSniffer.session !== s) {
+        return 'CDP WebSocket 启用期间连接已失效';
+      }
+      handedOff = true;
       return '';
     } catch (e) {
       return `CDP 连接失败: ${(e as Error).message}`;
+    } finally {
+      if (openTimer !== -1) {
+        clearTimeout(openTimer);
+        openTimer = -1;
+      }
+      if (ws !== null && (!handedOff || CdpPassiveSniffer.ws !== ws)) {
+        abandoned = true;
+        if (CdpPassiveSniffer.ws === ws) {
+          CdpPassiveSniffer.ws = null;
+          CdpPassiveSniffer.wsConnected = false;
+        }
+        CdpPassiveSniffer.disposeOpeningWs(ws);
+      }
     }
   }
 
@@ -1534,7 +1858,7 @@ export class CdpPassiveSniffer {
     });
     const s: SniffSession | null = CdpPassiveSniffer.session;
     if (wasConnected && s && !s.ended) {
-      logWarn(`旁听：${err.message}`);
+      logWarn(`旁听：${redactLogText(err.message)}`);
       CdpPassiveSniffer.endSession(s, err.message, true);
     }
   }
@@ -1559,27 +1883,33 @@ export class CdpPassiveSniffer {
    */
   static async probeHostAlive(): Promise<boolean> {
     let alive: boolean = false;
-    let endpointOk: boolean = false;
+    let endpointTimeout: boolean = false;
     try {
       const targets: CdpTargetInfo[] = await CdpPassiveSniffer.listTargets();
-      endpointOk = true;
+      let markCount: number = 0;
+      let cachedAlive: boolean = false;
       for (const t of targets) {
         if (t.url.indexOf(SniffHost.URL_MARK) >= 0) {
-          alive = true;
-          break;
+          markCount++;
         }
         if (CdpPassiveSniffer.hostTargetId.length > 0 && t.id === CdpPassiveSniffer.hostTargetId) {
-          alive = true;
-          break;
+          cachedAlive = true;
         }
       }
+      if (markCount > 1) {
+        logWarn('旁听：发现多个宿主标记目标，不凭标记判活');
+      }
+      alive = cachedAlive || markCount === 1;
     } catch (e) {
+      const message: string = (e as Error).message;
+      endpointTimeout = message.indexOf('2300028') >= 0 ||
+        message.toLowerCase().indexOf('timeout') >= 0;
       alive = false;
     }
-    // r591：端点不应答（超时类失败）且处于后台、长时任务在持 → 暂判在场兜底。
-    // 只在"端点根本没应答"时兜底：端点正常应答但列表里确实没有宿主标记，
-    // 说明宿主 Web 真分离了，那是一次诚实的不在场，不放行。
-    if (!alive && !endpointOk && !WebViewFetcher.isAppForeground() && BackgroundRunner.isRunning()) {
+    // r591：端点超时（2300028/timeout）且处于后台、长时任务在持 →
+    // 暂判在场兜底。端点正常应答但无宿主标记是诚实的不在场，不放行；
+    // 非超时类失败同样不兜底。
+    if (!alive && endpointTimeout && !WebViewFetcher.isAppForeground() && BackgroundRunner.isRunning()) {
       logWarn('旁听：后台 CDP 端点超时但长时任务在持，暂判宿主在场兜底放行补片（r591）');
       alive = true;
     }
@@ -1606,7 +1936,7 @@ export class CdpPassiveSniffer {
       return CdpPassiveSniffer.parseTargets(response.result as string);
     } catch (e) {
       const be: BusinessError = e as BusinessError;
-      logWarn(`旁听诊断：listTargets 失败（用时 ${Date.now() - startedAt}ms，错误码 ${be.code}，${be.message}）`);
+      logWarn(`旁听诊断：listTargets 失败（用时 ${Date.now() - startedAt}ms，错误码 ${be.code}，${redactLogText(be.message)}）`);
       throw new Error(be.message);
     } finally {
       request.destroy();
@@ -1614,23 +1944,95 @@ export class CdpPassiveSniffer {
   }
 
   private static parseTargets(json: string): CdpTargetInfo[] {
-    const targets: CdpTargetInfo[] = [];
-    const objRe: RegExp = /\{[^{}]*\}/g;
-    let m: RegExpExecArray | null;
-    while ((m = objRe.exec(json)) !== null) {
-      const obj: string = m[0];
-      if (CdpPassiveSniffer.extractString(obj, 'type') !== 'page') {
-        continue;
+    try {
+      const parsed: Object = JSON.parse(json) as Object;
+      if (!Array.isArray(parsed)) {
+        throw new Error('CDP 目标列表不是数组');
       }
-      const url: string = CdpPassiveSniffer.extractString(obj, 'url');
-      const wsUrl: string = CdpPassiveSniffer.extractString(obj, 'webSocketDebuggerUrl');
-      const id: string = CdpPassiveSniffer.extractString(obj, 'id');
-      const title: string = CdpPassiveSniffer.extractString(obj, 'title');
-      if (url.length > 0 && wsUrl.length > 0) {
-        targets.push({ id, url, wsUrl, title });
+      const targets: CdpTargetInfo[] = [];
+      for (const item of parsed as Object[]) {
+        if (item === null || typeof item !== 'object' || Array.isArray(item)) {
+          continue;
+        }
+        const obj: Record<string, Object> = item as Record<string, Object>;
+        const type: Object | undefined = obj['type'];
+        const url: Object | undefined = obj['url'];
+        const wsUrl: Object | undefined = obj['webSocketDebuggerUrl'];
+        const id: Object | undefined = obj['id'];
+        const title: Object | undefined = obj['title'];
+        if (typeof type !== 'string' || type !== 'page' ||
+          typeof url !== 'string' || url.length === 0 ||
+          typeof wsUrl !== 'string' || wsUrl.length === 0) {
+          continue;
+        }
+        targets.push({
+          id: typeof id === 'string' ? id : '',
+          url: url,
+          wsUrl: wsUrl,
+          title: typeof title === 'string' ? title : ''
+        });
+      }
+      return targets;
+    } catch (e) {
+      throw new Error(`CDP 目标列表解析失败: ${(e as Error).message}`);
+    }
+  }
+
+  /** URL 的「主机|端口」键（主机小写去尾点、去 userinfo；解析不出回 ''） */
+  private static hostPortKeyOf(url: string): string {
+    const m: RegExpExecArray | null = /^https?:\/\/([^/?#\s]+)/i.exec(url.trim());
+    if (!m) {
+      return '';
+    }
+    let authority: string = m[1];
+    const at: number = authority.lastIndexOf('@');
+    if (at >= 0) {
+      authority = authority.substring(at + 1);
+    }
+    let host: string = '';
+    let port: string = '';
+    if (authority.startsWith('[')) {
+      const close: number = authority.indexOf(']');
+      if (close < 0) {
+        return '';
+      }
+      host = authority.substring(0, close + 1);
+      const rest: string = authority.substring(close + 1);
+      if (rest.startsWith(':')) {
+        port = rest.substring(1);
+      } else if (rest.length > 0) {
+        return '';
+      }
+    } else {
+      const colon: number = authority.lastIndexOf(':');
+      if (colon >= 0) {
+        host = authority.substring(0, colon);
+        port = authority.substring(colon + 1);
+      } else {
+        host = authority;
       }
     }
-    return targets;
+    host = host.toLowerCase();
+    while (host.endsWith('.')) {
+      host = host.substring(0, host.length - 1);
+    }
+    if (host.length === 0 || (port.length > 0 && !/^[0-9]{1,5}$/.test(port))) {
+      return '';
+    }
+    return `${host}|${port}`;
+  }
+
+  /** 两键是否同主机（端口任一为空或相等即同源口径） */
+  private static sameHostPort(a: string, b: string): boolean {
+    if (a.length === 0 || b.length === 0) {
+      return false;
+    }
+    const pa: string[] = a.split('|');
+    const pb: string[] = b.split('|');
+    if (pa[0] !== pb[0]) {
+      return false;
+    }
+    return pa[1].length === 0 || pb[1].length === 0 || pa[1] === pb[1];
   }
 
   /**
@@ -1645,36 +2047,48 @@ export class CdpPassiveSniffer {
     if (targets.length === 0) {
       return null;
     }
+    let marked: CdpTargetInfo | null = null;
     for (let i: number = 0; i < targets.length; i++) {
       if (targets[i].url.indexOf(SniffHost.URL_MARK) >= 0) {
-        logInfo('旁听：宿主目标已锁定（规则：URL 片段标记）');
-        return targets[i];
+        if (marked !== null) {
+          logWarn('旁听：发现多个宿主标记目标，拒绝连接');
+          return null;
+        }
+        marked = targets[i];
       }
     }
-    let host: string = referer.replace(/^https?:\/\//, '');
-    const slash: number = host.indexOf('/');
-    if (slash >= 0) {
-      host = host.substring(0, slash);
+    if (marked !== null) {
+      logInfo('旁听：宿主目标已锁定（规则：URL 片段标记）');
+      return marked;
     }
-    if (host.length > 0) {
-      for (let i: number = 0; i < targets.length; i++) {
-        if (targets[i].url.indexOf(host) < 0) {
-          continue;
-        }
-        const before: string | undefined = beforeUrls.get(targets[i].id);
-        if (before === undefined || before.indexOf(host) < 0) {
-          logInfo('旁听：宿主目标已锁定（规则：导航前快照对比）');
-          return targets[i];
-        }
+    const refererKey: string = CdpPassiveSniffer.hostPortKeyOf(referer);
+    if (refererKey.length === 0) {
+      logWarn('旁听：宿主目标未锁定（来源页地址解析不出主机，拒绝连接任意页面）');
+      return null;
+    }
+    const candidates: CdpTargetInfo[] = [];
+    const fresh: CdpTargetInfo[] = [];
+    for (const t of targets) {
+      if (!CdpPassiveSniffer.sameHostPort(CdpPassiveSniffer.hostPortKeyOf(t.url), refererKey)) {
+        continue;
       }
-      for (let i: number = 0; i < targets.length; i++) {
-        if (targets[i].url.indexOf(host) >= 0) {
-          logWarn('旁听：宿主目标锁定降级（规则：同 host 首个匹配，可能误连浏览器页）');
-          return targets[i];
-        }
+      candidates.push(t);
+      const before: string | undefined = beforeUrls.get(t.id);
+      if (before === undefined ||
+        !CdpPassiveSniffer.sameHostPort(CdpPassiveSniffer.hostPortKeyOf(before), refererKey)) {
+        fresh.push(t);
       }
     }
-    return targets[0];
+    if (fresh.length === 1) {
+      logInfo('旁听：宿主目标已锁定（规则：导航前快照对比，唯一新到目标）');
+      return fresh[0];
+    }
+    if (candidates.length === 1) {
+      logWarn('旁听：宿主目标锁定降级（规则：同 host 唯一候选）');
+      return candidates[0];
+    }
+    logWarn(`旁听：宿主目标未锁定（同 host 候选 ${candidates.length} 个、新到 ${fresh.length} 个，无法唯一确定，拒绝连接任意页面）`);
+    return null;
   }
 
   private static sendCommand(method: string, paramsJson: string): Promise<string> {
@@ -1724,48 +2138,87 @@ export class CdpPassiveSniffer {
   private static onWsMessage(data: string): void {
     if (CdpPassiveSniffer.msgLogCount < 3) {
       CdpPassiveSniffer.msgLogCount++;
-      logInfo(`旁听：CDP 收到消息 #${CdpPassiveSniffer.msgLogCount}: ${data.substring(0, 150)}`);
+      logInfo(`旁听：CDP 收到消息 #${CdpPassiveSniffer.msgLogCount}: ` +
+        `${CdpPassiveSniffer.extractString(data, 'method')}（${data.length} 字符）`);
     }
-    if (data.indexOf('"method":"Network.requestWillBeSent"') >= 0) {
-      // r527 诊断：只为捕获播放器分片请求的完整请求头，捕获后即空转返回
-      CdpPassiveSniffer.onRequestWillBeSent(data);
+    const head: string = data.substring(0, 512);
+    const methodMatch: RegExpExecArray | null =
+      /^\s*\{\s*"method"\s*:\s*"([^"\\\x00-\x1f]+)"\s*[,}]/.exec(head);
+    if (methodMatch) {
+      const method: string = methodMatch[1];
+      if (method === 'Network.requestWillBeSent') {
+        CdpPassiveSniffer.onRequestWillBeSent(data);
+      } else if (method === 'Network.responseReceived') {
+        CdpPassiveSniffer.onResponseReceived(data);
+      } else if (method === 'Network.loadingFinished') {
+        CdpPassiveSniffer.onLoadingFinished(data);
+      } else if (method === 'Network.loadingFailed') {
+        CdpPassiveSniffer.onLoadingFailed(data);
+      } else if (method === 'Runtime.executionContextCreated') {
+        CdpPassiveSniffer.onContextCreated(data);
+      } else if (method === 'Runtime.executionContextDestroyed') {
+        CdpPassiveSniffer.onContextDestroyed(data);
+      }
       return;
     }
-    if (data.indexOf('"method":"Network.responseReceived"') >= 0) {
-      CdpPassiveSniffer.onResponseReceived(data);
-      return;
-    }
-    if (data.indexOf('"method":"Network.loadingFinished"') >= 0) {
-      CdpPassiveSniffer.onLoadingFinished(data);
-      return;
-    }
-    if (data.indexOf('"method":"Network.loadingFailed"') >= 0) {
-      CdpPassiveSniffer.onLoadingFailed(data);
-      return;
-    }
-    if (data.indexOf('"method":"Runtime.executionContextCreated"') >= 0) {
-      CdpPassiveSniffer.onContextCreated(data);
-      return;
-    }
-    if (data.indexOf('"method":"Runtime.executionContextDestroyed"') >= 0) {
-      CdpPassiveSniffer.onContextDestroyed(data);
-      return;
-    }
-    if (data.indexOf('"id":') >= 0) {
-      const id: number = CdpPassiveSniffer.extractNumber(data, 'id');
-      const cmd: PendingCmd | undefined = CdpPassiveSniffer.pendingCommands.get(id);
-      if (!cmd) {
+    const idMatch: RegExpExecArray | null =
+      /^\s*\{\s*"id"\s*:\s*(0|[1-9][0-9]*)\s*,\s*"(result|error)"\s*:\s*\{/.exec(head);
+    let id: number = -1;
+    let kind: string = '';
+    let errorMessage: string = '';
+    if (idMatch) {
+      id = Number(idMatch[1]);
+      kind = idMatch[2];
+    } else {
+      try {
+        const parsed: Object = JSON.parse(data) as Object;
+        if (parsed === null || typeof parsed !== 'object' || Array.isArray(parsed)) {
+          return;
+        }
+        const obj: Record<string, Object> = parsed as Record<string, Object>;
+        const rawId: Object | undefined = obj['id'];
+        if (typeof rawId !== 'number') {
+          return;
+        }
+        id = rawId;
+        const rawError: Object | undefined = obj['error'];
+        if (rawError !== undefined && rawError !== null &&
+          typeof rawError === 'object' && !Array.isArray(rawError)) {
+          kind = 'error';
+          const rawMessage: Object | undefined =
+            (rawError as Record<string, Object>)['message'];
+          if (typeof rawMessage === 'string') {
+            errorMessage = rawMessage;
+          }
+        } else if (obj['result'] !== undefined) {
+          kind = 'result';
+        } else {
+          return;
+        }
+      } catch (e) {
         return;
       }
-      CdpPassiveSniffer.pendingCommands.delete(id);
-      clearTimeout(cmd.timer);
-      if (data.indexOf('"error"') >= 0) {
-        cmd.reject(new Error(`CDP 命令出错: ${CdpPassiveSniffer.extractString(data, 'message')}`));
-        return;
-      }
-      CdpPassiveSniffer.noteCdpSuccess();
-      cmd.resolve(data);
     }
+    if (!Number.isSafeInteger(id)) {
+      return;
+    }
+    const cmd: PendingCmd | undefined = CdpPassiveSniffer.pendingCommands.get(id);
+    if (!cmd) {
+      return;
+    }
+    CdpPassiveSniffer.pendingCommands.delete(id);
+    clearTimeout(cmd.timer);
+    if (kind === 'error') {
+      if (errorMessage.length === 0 && idMatch !== null) {
+        const tail: string = head.substring(idMatch[0].length, idMatch[0].length + 384)
+          .replace(/"message"\s*:\s*"/, '"message":"');
+        errorMessage = CdpPassiveSniffer.extractString(tail, 'message');
+      }
+      cmd.reject(new Error(`CDP 命令出错: ${errorMessage}`));
+      return;
+    }
+    CdpPassiveSniffer.noteCdpSuccess();
+    cmd.resolve(data);
   }
 
   /** 播放器（或页面任何代码）发出的分片响应到了：只登记，不干预。 */
@@ -1804,53 +2257,44 @@ export class CdpPassiveSniffer {
     // 正文在 onLoadingFinished 取到后刷表；清单响应一律不再走下面的
     // 认片/落选路径。清单在宿主页载入阶段就到，刷新通常赶在起播与
     // 首轮扫掠之前落表——问题片的第一次请求就能精确命中当场抄下。
-    if (status >= 200 && status < 300 &&
+    if (status >= 200 && status < 300 && status !== 206 &&
       CdpPassiveSniffer.isRefreshablePlaylist(s, url, mime)) {
-      if (!s.playlistFetchBusy &&
-        Date.now() - s.lastPlaylistFetchAt >= CdpPassiveSniffer.PLAYLIST_FETCH_GAP_MS) {
-        s.playlistReqs.set(requestId, { url: url, gen: s.navGen });
+      let alreadyQueued: boolean = false;
+      s.playlistReqs.forEach((reg: PlaylistReg) => {
+        if (reg.url === url && reg.gen === s.navGen) {
+          alreadyQueued = true;
+        }
+      });
+      if (!alreadyQueued && s.playlistReqs.size < 4) {
+        s.playlistReqs.set(requestId, { url: url, gen: s.navGen, finished: false });
       }
       return;
     }
-    let idx: number | undefined = s.urlToIndex.get(CdpPassiveSniffer.pathKeyOf(url));
+    const exactKey: string = CdpPassiveSniffer.pathKeyOf(url);
+    let idx: number | undefined = s.urlToIndex.get(exactKey);
     // r553：本响应是否经序号级认下（认下后把现行地址登记进补片地址
     // 表，见下方 requestIndex 登记处）
     let indexClaimed: boolean = false;
     if (idx === undefined) {
-      // r546：精确键未命中 → 容错认片（三级，全部只认清单内唯一键）：
-      // 去查询串全路径 → 兄弟键（变体目录不同）→ 文件名。背景见会话
-      // 字段处定案：清单登记地址与播放器实际请求只要在任一层有别，
-      // 精确匹配就永远认不下那一片；容错认下后走与精确命中完全相同
-      // 的后续流程（状态/已覆盖校验、抄体落盘），并留一行认片日志。
       const pOnly: string = CdpPassiveSniffer.pathOnlyOf(url);
+      if (s.exactConflictKeys.has(exactKey) || s.pathOnlyConflictKeys.has(pOnly)) {
+        // 精确键/去查询串键在清单内不唯一：不同主机同路径同查询串的
+        // 分片互相覆盖风险，冲突键禁止直接认片（静默落选）
+        return;
+      }
+      // 容错认片（两级，只认清单内唯一键）：去查询串全路径 → 序号指纹。
+      // 兄弟键/文件名级已删除（跨变体误认风险大于收益）。
       let via: string = '';
       idx = s.pathOnlyToIndex.get(pOnly);
       if (idx !== undefined) {
-        via = '去查询串路径';
+        via = '去查询串全路径';
       } else {
-        idx = s.siblingPathToIndex.get(CdpPassiveSniffer.siblingKeyOf(pOnly));
+        const fnSlash: number = pOnly.lastIndexOf('/');
+        const fn: string = fnSlash >= 0 ? pOnly.substring(fnSlash + 1) : pOnly;
+        idx = CdpPassiveSniffer.matchByIndexClaim(s, url, fn);
         if (idx !== undefined) {
-          via = '兄弟键（变体目录不同）';
-        } else {
-          const fnSlash: number = pOnly.lastIndexOf('/');
-          const fn: string = fnSlash >= 0 ? pOnly.substring(fnSlash + 1) : pOnly;
-          idx = s.fileNameToIndex.get(fn);
-          if (idx !== undefined) {
-            via = '文件名';
-          } else {
-            // r553：序号级（第四级）——文件名整体对不上（同源姊妹主机
-            // 漂移后文件名变体、或随机伪装扩展名不同）时，按文件名里
-            // 编码的分片序号指纹认片：目录全等 + 序号模板全等 + 全
-            // 场唯一命中才认（防误认约束见 buildIndexClaimSigs 注）。
-            // 2026-12-10 实证：jd60 两家主机同目录、同 base64 文件名
-            // 干（解码含序号），仅伪装扩展名不同（.txt/.woff2/.vtt
-            // 随机轮换），前三级全灭、第 1690 片 200 响应被落选。
-            idx = CdpPassiveSniffer.matchByIndexClaim(s, url, fn);
-            if (idx !== undefined) {
-              via = '序号指纹（目录+序号模板）';
-              indexClaimed = true;
-            }
-          }
+          via = '序号指纹（目录+序号模板）';
+          indexClaimed = true;
         }
       }
       if (idx === undefined) {
@@ -1896,6 +2340,12 @@ export class CdpPassiveSniffer {
       CdpPassiveSniffer.diagLogRejectMatched(s, idx, '已抄过（重复响应）');
       return;
     }
+    const expectedBytes: number = CdpPassiveSniffer.fullRangeExpectedBytes(data, status);
+    if (expectedBytes < 0) {
+      CdpPassiveSniffer.diagLogRejectMatched(s, idx,
+        `部分内容响应不作完整分片（status=${status}，Content-Range 未证明全覆盖）`);
+      return;
+    }
     if (indexClaimed) {
       // r553：序号认下 = 这条现行地址（可能已跨主机漂移）就是该片的
       // 当前真地址——登记进 r547 的补片现行地址表，后续该片若仍需
@@ -1914,7 +2364,8 @@ export class CdpPassiveSniffer {
         logInfo(`旁听：序号认片：第 ${idx} 片现行地址已登记（补片可用，与清单登记地址不同源）`);
       }
     }
-    s.requestIndex.set(requestId, { idx: idx, gen: s.navGen });
+    s.requestIndex.set(requestId, { idx: idx, gen: s.navGen, expectedBytes: expectedBytes,
+      charsetHint: CdpPassiveSniffer.responseContentType(data) });
     s.matchedResponses++;
     if (s.matchedResponses === 1) {
       const type: string = CdpPassiveSniffer.extractString(data, 'type');
@@ -1936,31 +2387,12 @@ export class CdpPassiveSniffer {
     // getResponseBody 通道，但正文只在内存里解析、不落盘）
     const playlistReg: PlaylistReg | undefined = s.playlistReqs.get(requestId);
     if (playlistReg !== undefined) {
-      s.playlistReqs.delete(requestId);
-      // r602：旧代清单登记（重载前发出）正文已失效，静默跳过
       if (playlistReg.gen !== s.navGen || s.tornDown || s.ended) {
+        s.playlistReqs.delete(requestId);
         return;
       }
-      const playlistUrl: string = playlistReg.url;
-      s.playlistFetchBusy = true;
-      s.lastPlaylistFetchAt = Date.now();
-      CdpPassiveSniffer.sendCommand('Network.getResponseBody',
-        `{"requestId":${JSON.stringify(requestId)}}`)
-        .then((msg: string) => {
-          s.playlistFetchBusy = false;
-          if (CdpPassiveSniffer.session !== s || s.tornDown || s.ended) {
-            return;
-          }
-          CdpPassiveSniffer.onPlaylistBody(s, playlistUrl, msg);
-        })
-        .catch((e: Error) => {
-          s.playlistFetchBusy = false;
-          // r602：No resource = 正文已被浏览器回收（多为重载后旧
-          // requestId），不是刷新通道故障，静默跳过不刷警告
-          if (e.message.indexOf('No resource with given identifier') < 0) {
-            logWarn(`旁听：清单刷新取正文失败: ${e.message}`);
-          }
-        });
+      playlistReg.finished = true;
+      CdpPassiveSniffer.drainPlaylistReqs(s);
       return;
     }
     const reg: RequestReg | undefined = s.requestIndex.get(requestId);
@@ -1977,13 +2409,86 @@ export class CdpPassiveSniffer {
     if (s.covered.has(idx) || s.tornDown) {
       return;
     }
+    if (s.bodyBusy && s.bodyActiveIdx === idx && s.bodyActiveGen === s.navGen) {
+      return;
+    }
+    for (const queued of s.bodyJobs) {
+      if (queued.idx === idx && queued.gen === reg.gen) {
+        return;
+      }
+    }
     // r548：不再当场取正文+投递 worker——入背压队列，由 pumpBodyJobs
     // 串行处理（同一时刻管线里只一份正文，见 SniffSession.bodyJobs）。
     // 正文改在泵到该片时才取回：扫掠交付速率约 1–3 秒/片、单片管线
     // 处理远快于此，队列常态近空，正文被浏览器回收的窗口与 r537 前的
     // 主线程串行实现同量级；真被回收时走既有 onBodyFail 口径回落。
-    s.bodyJobs.push({ idx: idx, requestId: requestId, gen: reg.gen });
+    s.bodyJobs.push({ idx: idx, requestId: requestId, gen: reg.gen,
+      expectedBytes: reg.expectedBytes, charsetHint: reg.charsetHint });
     CdpPassiveSniffer.pumpBodyJobs(s);
+  }
+
+  /**
+   * 清单正文取用泵：串行 + 同地址最小间隔节流。登记在 onResponseReceived
+   * （去重+上限）、完成标记在 onLoadingFinished，这里只挑一份已完成
+   * 且未被节流的取正文；刷新成功才记取用时刻/地址。
+   */
+  private static drainPlaylistReqs(s: SniffSession): void {
+    if (CdpPassiveSniffer.session !== s || s.tornDown || s.ended || s.playlistFetchBusy) {
+      return;
+    }
+    let nextId: string = '';
+    let nextUrl: string = '';
+    let nextGen: number = -1;
+    let throttledWaitMs: number = 0;
+    const staleIds: string[] = [];
+    const waitMs: number = CdpPassiveSniffer.PLAYLIST_FETCH_GAP_MS -
+      (Date.now() - s.lastPlaylistFetchAt);
+    s.playlistReqs.forEach((reg: PlaylistReg, id: string) => {
+      if (reg.gen !== s.navGen) {
+        staleIds.push(id);
+      } else if (reg.finished && reg.url === s.lastPlaylistUrl && waitMs > 0) {
+        throttledWaitMs = waitMs;
+      } else if (nextId.length === 0 && reg.finished) {
+        nextId = id;
+        nextUrl = reg.url;
+        nextGen = reg.gen;
+      }
+    });
+    for (const id of staleIds) {
+      s.playlistReqs.delete(id);
+    }
+    if (throttledWaitMs > 0 && s.playlistWakeTimer < 0) {
+      s.playlistWakeTimer = setTimeout(() => {
+        s.playlistWakeTimer = -1;
+        CdpPassiveSniffer.drainPlaylistReqs(s);
+      }, throttledWaitMs + 50);
+    }
+    if (nextId.length === 0) {
+      return;
+    }
+    s.playlistReqs.delete(nextId);
+    s.playlistFetchBusy = true;
+    CdpPassiveSniffer.sendCommand('Network.getResponseBody',
+      `{"requestId":${JSON.stringify(nextId)}}`)
+      .then((msg: string) => {
+        s.playlistFetchBusy = false;
+        if (CdpPassiveSniffer.session === s && !s.tornDown && !s.ended &&
+          s.navGen === nextGen &&
+          CdpPassiveSniffer.onPlaylistBody(s, nextUrl, msg)) {
+          s.lastPlaylistFetchAt = Date.now();
+          s.lastPlaylistUrl = nextUrl;
+        }
+        CdpPassiveSniffer.drainPlaylistReqs(s);
+      })
+      .catch((e: Error) => {
+        s.playlistFetchBusy = false;
+        if (CdpPassiveSniffer.session === s && !s.tornDown && !s.ended &&
+          s.navGen === nextGen &&
+          e.message.indexOf('No resource with given identifier') < 0) {
+          logWarn(`旁听：清单刷新取正文失败: ${redactLogText(e.message)}`);
+        }
+        CdpPassiveSniffer.drainPlaylistReqs(s);
+      });
   }
 
   /**
@@ -2006,11 +2511,13 @@ export class CdpPassiveSniffer {
     }
     // r602：旧代排队项（登记后发生过重载/导航）静默丢弃、继续泵
     // 下一项，不发注定 No resource 的 getResponseBody、不计失败
-    if (job.gen !== s.navGen) {
+    if (job.gen !== s.navGen || s.covered.has(job.idx)) {
       CdpPassiveSniffer.pumpBodyJobs(s);
       return;
     }
     const idx: number = job.idx;
+    s.bodyActiveIdx = idx;
+    s.bodyActiveGen = job.gen;
     // r606：降级期跳过正文抄取——宿主繁忙时逐片等满超时只堵串行泵、
     // 让排队正文级联过期；跳过不计失败（onBodyFail 认标记），缺片由
     // 扫掠 re-seek 或挂起补片 fetch 收口
@@ -2024,8 +2531,10 @@ export class CdpPassiveSniffer {
     CdpPassiveSniffer.sendCommand('Network.getResponseBody',
       `{"requestId":${JSON.stringify(job.requestId)}}`)
       .then((msg: string) => {
-        if (CdpPassiveSniffer.session !== s || s.tornDown) {
+        if (CdpPassiveSniffer.session !== s || s.tornDown || s.ended ||
+          job.gen !== s.navGen) {
           s.bodyBusy = false;
+          CdpPassiveSniffer.pumpBodyJobs(s);
           return;
         }
         // r537：提取 body + 解码 + 写盘整段卸 TaskPool（见 SniffBodyWorker，
@@ -2034,24 +2543,34 @@ export class CdpPassiveSniffer {
         // 压着 UI 线程、全应用跟着卡。记账仍在本回调兑现后做：落盘完成
         // 才记已抄，时序/失败口径不变。
         const tmpPath: string = CdpPassiveSniffer.tmpPathFor(s, idx);
-        taskpool.execute(new taskpool.Task(sniffBodyToFile, msg, tmpPath))
+        taskpool.execute(new taskpool.Task(sniffBodyToFile, msg, tmpPath, job.charsetHint))
           .then((res: object) => {
             const r: SniffBodyResult = res as SniffBodyResult;
             // 会话已收尾/拆除：这片迟到的落盘无人消费——waiter 已被
             // endSession 拒掉、stopSession 只清已记账的片，这里自删不记账，
             // 免留孤儿文件（与原同步实现的差别仅此：原实现写盘期间不可能
             // 发生收尾，现在多一道迟到守卫，语义等价）。
-            if (CdpPassiveSniffer.session !== s || s.tornDown || s.ended) {
+            if (CdpPassiveSniffer.session !== s || s.tornDown || s.ended ||
+              job.gen !== s.navGen) {
               try {
                 fs.unlinkSync(tmpPath);
               } catch (e) {
                 // 不存在/删不掉都不阻塞
               }
               s.bodyBusy = false;
+              CdpPassiveSniffer.pumpBodyJobs(s);
               return;
             }
             s.bodyBusy = false;
-            if (!r.ok) {
+            if (r.ok && job.expectedBytes > 0 && r.bytes !== job.expectedBytes) {
+              try {
+                fs.unlinkSync(tmpPath);
+              } catch (e) {
+                // 不存在/删不掉都不阻塞
+              }
+              CdpPassiveSniffer.onBodyFail(s, idx,
+                `正文长度不符（落盘 ${r.bytes} ≠ Content-Range 全长 ${job.expectedBytes}）`);
+            } else if (!r.ok) {
               CdpPassiveSniffer.onBodyFail(s, idx, r.err);
             } else {
               CdpPassiveSniffer.onBodyLanded(s, idx, r.bytes, copyStart);
@@ -2060,19 +2579,27 @@ export class CdpPassiveSniffer {
           })
           .catch((e: Error) => {
             s.bodyBusy = false;
-            CdpPassiveSniffer.onBodyFail(s, idx, e.message);
+            if (job.gen === s.navGen) {
+              CdpPassiveSniffer.onBodyFail(s, idx, e.message);
+            }
             CdpPassiveSniffer.pumpBodyJobs(s);
           });
       })
       .catch((e: Error) => {
         s.bodyBusy = false;
-        CdpPassiveSniffer.onBodyFail(s, idx, e.message);
+        if (job.gen === s.navGen) {
+          CdpPassiveSniffer.onBodyFail(s, idx, e.message);
+        }
         CdpPassiveSniffer.pumpBodyJobs(s);
       });
   }
 
   /** r537：分片正文已由 worker 落盘——主线程记账（与卸载前的同步实现逐项一致）。 */
   private static onBodyLanded(s: SniffSession, idx: number, bytes: number, copyStart: number): void {
+    if (s.covered.has(idx) && !s.seededIndices.has(idx)) {
+      return;
+    }
+    s.seededIndices.delete(idx);
     s.covered.add(idx);
     s.captured++;
     s.bodyOk++;
@@ -2113,7 +2640,7 @@ export class CdpPassiveSniffer {
     if (s.firstBodyError.length === 0) {
       s.firstBodyError = msg;
     }
-    logWarn(`旁听：getResponseBody 失败（第 ${idx} 片）: ${msg}`);
+    logWarn(`旁听：getResponseBody 失败（第 ${idx} 片）: ${redactLogText(msg)}`);
     // 一次失败可能是正文被浏览器提前回收；零成功 + 连续两次失败 = 方法
     // 在这条 CDP 上不可用（报错/无此方法），实验到此收尾、别陪它耗扫掠预算。
     if (s.bodyOk === 0 && s.bodyFail >= 2) {
@@ -2141,19 +2668,27 @@ export class CdpPassiveSniffer {
       return;
     }
     s.requestIndex.delete(requestId);
+    if (reg.gen !== s.navGen) {
+      return;
+    }
     const idx: number = reg.idx;
     if (!s.anomalyLogged.has(idx)) {
       s.anomalyLogged.add(idx);
       const errText: string = CdpPassiveSniffer.extractString(data, 'errorText');
-      logWarn(`旁听：播放器分片请求失败（第 ${idx} 片）: ${errText.length > 0 ? errText : '网络错误'}`);
+      logWarn(`旁听：播放器分片请求失败（第 ${idx} 片）: ${errText.length > 0 ? redactLogText(errText) : '网络错误'}`);
     }
   }
 
   // ---------------- r520 诊断（只记日志，不改任何匹配/抄取行为） ----------------
 
   private static diagHostOf(url: string): string {
-    const m: RegExpExecArray | null = /^https?:\/\/([^\/]+)/.exec(url);
-    return m ? m[1] : '';
+    const m: RegExpExecArray | null = /^https?:\/\/([^/?#]+)/i.exec(url);
+    if (!m) {
+      return '';
+    }
+    const authority: string = m[1];
+    const at: number = authority.lastIndexOf('@');
+    return at >= 0 ? authority.substring(at + 1) : authority;
   }
 
   /**
@@ -2166,22 +2701,19 @@ export class CdpPassiveSniffer {
   private static rebuildIndexes(s: SniffSession): void {
     s.urlToIndex.clear();
     s.pathOnlyToIndex.clear();
-    s.siblingPathToIndex.clear();
-    s.fileNameToIndex.clear();
+    s.exactConflictKeys.clear();
+    s.pathOnlyConflictKeys.clear();
     s.diagSiblingIndex.clear();
     s.diagUriByIndex.clear();
+    const exactCount: Map<string, number> = new Map<string, number>();
     const pathOnlyCount: Map<string, number> = new Map<string, number>();
-    const siblingCount: Map<string, number> = new Map<string, number>();
-    const fileNameCount: Map<string, number> = new Map<string, number>();
     const countKey = (m: Map<string, number>, k: string): void => {
       if (k.length > 0) {
         m.set(k, (m.get(k) ?? 0) + 1);
       }
     };
     s.segUriByIndex.forEach((uri: string, index: number) => {
-      // r525：按路径（pathname+search）建索引——主机名会被 CDN 轮换
-      //（r524 真机 hunter-blog 清单 vs softtruepath 取片），路径才是片的身份
-      s.urlToIndex.set(CdpPassiveSniffer.pathKeyOf(uri), index);
+      countKey(exactCount, CdpPassiveSniffer.pathKeyOf(uri));
       // r527 诊断：序号 → 完整 URI（r529 起只留作判读对照）
       s.diagUriByIndex.set(index, uri);
       // r529 诊断：兄弟变体键（祖父目录/文件名）→ 序号，仅画像捕获用
@@ -2196,31 +2728,29 @@ export class CdpPassiveSniffer {
           s.diagSiblingIndex.set(sibKey, index);
         }
       }
-      // r546：容错索引的三种键（全部基于去查询串的 pathname）
-      const pOnly: string = CdpPassiveSniffer.pathOnlyOf(uri);
-      countKey(pathOnlyCount, pOnly);
-      countKey(siblingCount, CdpPassiveSniffer.siblingKeyOf(pOnly));
-      const fnSlash: number = pOnly.lastIndexOf('/');
-      countKey(fileNameCount, fnSlash >= 0 ? pOnly.substring(fnSlash + 1) : pOnly);
+      countKey(pathOnlyCount, CdpPassiveSniffer.pathOnlyOf(uri));
+    });
+    exactCount.forEach((count: number, key: string) => {
+      if (count > 1) {
+        s.exactConflictKeys.add(key);
+      }
+    });
+    pathOnlyCount.forEach((count: number, key: string) => {
+      if (count > 1) {
+        s.pathOnlyConflictKeys.add(key);
+      }
     });
     s.segUriByIndex.forEach((uri: string, index: number) => {
+      const exactKey: string = CdpPassiveSniffer.pathKeyOf(uri);
+      if (exactCount.get(exactKey) === 1) {
+        s.urlToIndex.set(exactKey, index);
+      }
       const pOnly: string = CdpPassiveSniffer.pathOnlyOf(uri);
       if (pathOnlyCount.get(pOnly) === 1) {
         s.pathOnlyToIndex.set(pOnly, index);
       }
-      const sibKey: string = CdpPassiveSniffer.siblingKeyOf(pOnly);
-      if (siblingCount.get(sibKey) === 1) {
-        s.siblingPathToIndex.set(sibKey, index);
-      }
-      const fnSlash: number = pOnly.lastIndexOf('/');
-      const fn: string = fnSlash >= 0 ? pOnly.substring(fnSlash + 1) : pOnly;
-      if (fileNameCount.get(fn) === 1) {
-        s.fileNameToIndex.set(fn, index);
-      }
     });
-    // r553：序号认片签名表（防误认约束见 buildIndexClaimSigs 注）——
-    // 逐片从已存地址解析，解析不出序号指纹的片不登记（该片仍走其
-    // 余各级，序号级对它天然落选）
+    // r553：序号认片签名表（防误认约束见 buildIndexClaimSigs 注）
     s.indexClaimByIndex.clear();
     s.segUriByIndex.forEach((uri: string, index: number) => {
       const sigs: IndexClaimSig[] = CdpPassiveSniffer.buildIndexClaimSigs(index, uri);
@@ -2272,17 +2802,26 @@ export class CdpPassiveSniffer {
    * 的登记地址不动。改动后整表重建认片索引，并把新地址存进静态表现
    * 行地址表供会话外（看门狗/补片链）取用；逐片一行日志，只记变更片。
    */
-  private static applyPlaylistRefresh(s: SniffSession, playlistUrl: string, text: string): void {
+  private static applyPlaylistRefresh(s: SniffSession, playlistUrl: string, text: string): boolean {
     if (text.indexOf('#EXTM3U') < 0) {
-      return;
+      return false;
     }
     if (text.indexOf('#EXT-X-STREAM-INF') >= 0) {
-      return;
+      return false;
     }
     const fresh: string[] = [];
+    const freshDurations: number[] = [];
+    let mediaSequence: number = 0;
+    let hasMediaSequence: boolean = false;
     for (const rawLine of text.split('\n')) {
       const line: string = rawLine.trim();
-      if (line.length > 0 && !line.startsWith('#')) {
+      if (line.startsWith('#EXT-X-MEDIA-SEQUENCE:')) {
+        hasMediaSequence = true;
+        mediaSequence = parseInt(line.substring('#EXT-X-MEDIA-SEQUENCE:'.length).trim(), 10);
+      } else if (line.startsWith('#EXTINF:')) {
+        const durText: string = line.substring('#EXTINF:'.length).split(',')[0];
+        freshDurations.push(parseFloat(durText));
+      } else if (line.length > 0 && !line.startsWith('#')) {
         fresh.push(resolveUrl(playlistUrl, line));
       }
     }
@@ -2291,7 +2830,74 @@ export class CdpPassiveSniffer {
         s.refreshMismatchLogs++;
         logWarn(`旁听：清单刷新：会话清单分片数 ${fresh.length} 与存量 ${s.total} 不一致，整表不刷新（防串片）`);
       }
-      return;
+      return false;
+    }
+    // 媒体序列非 0：fresh[0] 不是第 0 片，逐序号对位必然串片
+    if (hasMediaSequence && mediaSequence !== 0) {
+      if (s.refreshMismatchLogs < 3) {
+        s.refreshMismatchLogs++;
+        logWarn(`旁听：清单刷新：媒体序列 ${mediaSequence} 非 0，整表不刷新（防串片）`);
+      }
+      return false;
+    }
+    // 分片时间轴校验：EXTINF 与存量时长逐片比对（容差取大者，
+    // 只拦明显异表，不误杀浮点/取整差异）
+    if (freshDurations.length === fresh.length) {
+      let timelineMismatch: number = -1;
+      for (let i: number = 0; i < fresh.length; i++) {
+        const known: number = s.durations[i];
+        const got: number = freshDurations[i];
+        if (known > 0 && !isNaN(got) && got > 0 &&
+          Math.abs(got - known) > Math.max(1.5, known * 0.25)) {
+          timelineMismatch = i;
+          break;
+        }
+      }
+      if (timelineMismatch >= 0) {
+        if (s.refreshMismatchLogs < 3) {
+          s.refreshMismatchLogs++;
+          logWarn(`旁听：清单刷新：第 ${timelineMismatch} 片时长与存量时间轴不一致，整表不刷新（防串片）`);
+        }
+        return false;
+      }
+    }
+    // 身份锚点校验：同序号路径（去查询串）须严格过半且首/末三分之一
+    // 各有锚点；已覆盖片路径身份不一致直接拒绝
+    let anchorCount: number = 0;
+    let coveredMismatch: number = -1;
+    const third: number = Math.floor(s.total / 3);
+    let firstThirdAnchor: boolean = false;
+    let lastThirdAnchor: boolean = false;
+    for (let i: number = 0; i < s.total; i++) {
+      const cur: string | undefined = s.segUriByIndex.get(i);
+      const curPath: string = cur !== undefined ? CdpPassiveSniffer.pathOnlyOf(cur) : '';
+      const freshPath: string = CdpPassiveSniffer.pathOnlyOf(fresh[i]);
+      if (curPath.length > 0 && curPath === freshPath) {
+        anchorCount++;
+        if (i < third) {
+          firstThirdAnchor = true;
+        }
+        if (i >= s.total - third) {
+          lastThirdAnchor = true;
+        }
+      } else if (s.covered.has(i)) {
+        coveredMismatch = i;
+        break;
+      }
+    }
+    if (coveredMismatch >= 0 || anchorCount * 2 <= s.total ||
+      (s.total >= 3 && (!firstThirdAnchor || !lastThirdAnchor))) {
+      if (s.refreshMismatchLogs < 3) {
+        s.refreshMismatchLogs++;
+        if (coveredMismatch >= 0) {
+          logWarn(`旁听：清单刷新：已覆盖片 ${coveredMismatch} 路径身份不一致，整表不刷新（防串片）`);
+        } else if (anchorCount * 2 <= s.total) {
+          logWarn(`旁听：清单刷新：同序号路径锚点 ${anchorCount}/${s.total} 未严格过半，整表不刷新（防串片）`);
+        } else {
+          logWarn(`旁听：清单刷新：同序号路径锚点 ${anchorCount}/${s.total} 已过半但分布不足，首三分之一与末三分之一须各有至少一个锚点，整表不刷新（防串片）`);
+        }
+      }
+      return false;
     }
     const changed: number[] = [];
     for (let i: number = 0; i < fresh.length; i++) {
@@ -2304,7 +2910,7 @@ export class CdpPassiveSniffer {
       }
     }
     if (changed.length === 0) {
-      return;
+      return true;
     }
     for (const i of changed) {
       s.segUriByIndex.set(i, fresh[i]);
@@ -2319,6 +2925,7 @@ export class CdpPassiveSniffer {
       perTask.set(i, fresh[i]);
       logInfo(`旁听：清单刷新：第 ${i} 片地址已更新（存量→会话现行）`);
     }
+    return true;
   }
 
   /**
@@ -2326,21 +2933,22 @@ export class CdpPassiveSniffer {
    * base64 正文先解码成文本，明文正文走 JSON 反转义（与抄片正文同一
    * 事实来源口径），再交 applyPlaylistRefresh。
    */
-  private static onPlaylistBody(s: SniffSession, playlistUrl: string, msg: string): void {
+  private static onPlaylistBody(s: SniffSession, playlistUrl: string, msg: string): boolean {
     const rawBody: string = CdpPassiveSniffer.extractString(msg, 'body');
     if (rawBody.length === 0) {
-      return;
+      return false;
     }
     let text: string = '';
     if (CdpPassiveSniffer.extractBool(msg, 'base64Encoded')) {
       const buf: ArrayBuffer = CdpPassiveSniffer.decodeBody(rawBody, true);
       text = new util.TextDecoder().decodeToString(new Uint8Array(buf));
     } else {
-      text = CdpPassiveSniffer.unescapeJsonString(rawBody);
+      text = unescapeJsonString(rawBody);
     }
     if (text.length > 0) {
-      CdpPassiveSniffer.applyPlaylistRefresh(s, playlistUrl, text);
+      return CdpPassiveSniffer.applyPlaylistRefresh(s, playlistUrl, text);
     }
+    return false;
   }
 
   /**
@@ -2359,11 +2967,14 @@ export class CdpPassiveSniffer {
     if (target < 0 || s.covered.has(target)) {
       return;
     }
-    if (mime.toLowerCase().indexOf('mpegurl') >= 0) {
+    const mimeBase: string = mime.toLowerCase().split(';')[0].trim();
+    if (mimeBase.startsWith('image/') || mimeBase.startsWith('text/') ||
+      mimeBase === 'application/json' || mimeBase.endsWith('+json') ||
+      mimeBase === 'application/ttml+xml' || mimeBase === 'application/x-subrip') {
       return;
     }
-    const pOnly: string = CdpPassiveSniffer.pathOnlyOf(url);
-    if (pOnly.toLowerCase().endsWith('.m3u8')) {
+    const pOnlyLower: string = CdpPassiveSniffer.pathOnlyOf(url).toLowerCase();
+    if (/\.(m3u8|m3u|mpd|vtt|webvtt|srt|ass|ssa|sub|ttml|dfxp|smi|sbv|lrc|jpg|jpeg|png|gif|webp|avif|bmp|svg|ico|json)$/.test(pOnlyLower)) {
       return;
     }
     const path: string = CdpPassiveSniffer.diagPathOf(url);
@@ -2374,16 +2985,35 @@ export class CdpPassiveSniffer {
     if (cur !== undefined && cur === url) {
       return;
     }
+    const mediaMime: boolean = mimeBase.startsWith('video/') ||
+      mimeBase.startsWith('audio/') ||
+      mimeBase === 'application/octet-stream' ||
+      mimeBase === 'application/x-mpegurl' ||
+      mimeBase === 'application/vnd.apple.mpegurl' ||
+      mimeBase === 'application/mpegurl' ||
+      mimeBase === 'application/mp4';
+    if (!mediaMime) {
+      if (cur === undefined) {
+        return;
+      }
+      const ext: RegExpExecArray | null =
+        /\.(ts|m2ts|mts|m4s|mp4|m4v|m4a|aac|mp3|webm|cmfv|cmfa|fmp4|mpeg|mpg)$/.exec(pOnlyLower);
+      if (!ext || !CdpPassiveSniffer.pathOnlyOf(cur).toLowerCase().endsWith(ext[0])) {
+        return;
+      }
+    }
     let perTask: Map<number, string> | undefined = CdpPassiveSniffer.candidateAddresses.get(s.taskId);
     if (!perTask) {
       perTask = new Map<number, string>();
       CdpPassiveSniffer.candidateAddresses.set(s.taskId, perTask);
     }
+    if (perTask.has(target)) {
+      return;
+    }
     perTask.set(target, url);
     if (!s.candidateNoted.has(target)) {
       s.candidateNoted.add(target);
-      const u: string = url.length > 120 ? `${url.substring(0, 120)}…` : url;
-      logInfo(`旁听：落选 200 响应记为第 ${target} 片候选现行地址（按扫掠当前目标归属）: ${u}`);
+      logInfo(`旁听：落选 200 响应记为第 ${target} 片候选现行地址（按扫掠当前目标归属）: ${redactUrlForLog(url)}`);
     }
   }
 
@@ -2402,22 +3032,6 @@ export class CdpPassiveSniffer {
     const key: string = CdpPassiveSniffer.pathKeyOf(url);
     const q: number = key.indexOf('?');
     return q >= 0 ? key.substring(0, q) : key;
-  }
-
-  /**
-   * r546：兄弟键 = 祖父目录 + '/' + 文件名（入参须为去查询串的 pathname）。
-   * 与 r529 诊断兄弟表的差别：那张表键含查询串且先到先得、只供画像；
-   * 这张表去查询串且只登记唯一键、供抄取认片。
-   */
-  private static siblingKeyOf(pathOnly: string): string {
-    const slash: number = pathOnly.lastIndexOf('/');
-    if (slash <= 0) {
-      return '';
-    }
-    const dir: string = pathOnly.substring(0, slash);
-    const parentSlash: number = dir.lastIndexOf('/');
-    const grand: string = parentSlash >= 0 ? dir.substring(0, parentSlash) : '';
-    return `${grand}/${pathOnly.substring(slash + 1)}`;
   }
 
   /** r553：目录部分（路径去掉文件名、不含主机；末尾带 '/'） */
@@ -2634,15 +3248,13 @@ export class CdpPassiveSniffer {
     const t: string = type.length > 0 ? type : '?';
     const prev: number | undefined = s.diagTypeCounts.get(t);
     s.diagTypeCounts.set(t, (prev === undefined ? 0 : prev) + 1);
-    const shortUrl: string = url.length > 60 ? `${url.substring(0, 60)}…` : url;
-    s.diagRecent.push(`${t}/${status} ${shortUrl}`);
+    s.diagRecent.push(`${t}/${status} ${redactUrlForLog(url)}`);
     if (s.diagRecent.length > 5) {
       s.diagRecent.shift();
     }
     if (s.diagSamples < CdpPassiveSniffer.DIAG_SAMPLE_MAX) {
       s.diagSamples++;
-      const u: string = url.length > 120 ? `${url.substring(0, 120)}…` : url;
-      logInfo(`旁听：响应样本 #${s.diagSamples} type=${t} status=${status} mime=${mime.length > 0 ? mime : '?'} url=${u}`);
+      logInfo(`旁听：响应样本 #${s.diagSamples} type=${t} status=${status} mime=${mime.length > 0 ? mime : '?'} url=${redactUrlForLog(url)}`);
     }
   }
 
@@ -2667,9 +3279,8 @@ export class CdpPassiveSniffer {
       return;
     }
     s.diagRejects++;
-    const reason: string = `路径对不上任何待抄分片（实际路径 ${path}，期望目录 ${s.diagExpectPathDir}）`;
-    const u: string = url.length > 120 ? `${url.substring(0, 120)}…` : url;
-    logWarn(`旁听：分片样响应落选 #${s.diagRejects}：${reason}，type=${type.length > 0 ? type : '?'} status=${status} url=${u}`);
+    const reason: string = `路径对不上任何待抄分片（实际 ${redactUrlForLog(path)}，期望目录 ${redactUrlForLog(s.diagExpectPathDir)}）`;
+    logWarn(`旁听：分片样响应落选 #${s.diagRejects}：${reason}，type=${type.length > 0 ? type : '?'} status=${status}`);
   }
 
   /** URL 对上了分片、但因状态不符/已覆盖被丢弃时记落选原因。 */
@@ -2678,7 +3289,7 @@ export class CdpPassiveSniffer {
       return;
     }
     s.diagRejects++;
-    logWarn(`旁听：分片响应落选 #${s.diagRejects}（第 ${idx} 片）：${reason}`);
+    logWarn(`旁听：分片响应落选 #${s.diagRejects}（第 ${idx} 片）：${redactLogText(reason)}`);
   }
 
   /** seek 后 10 秒仍无新抄取：把当时 buffered 与最近 5 条响应样本再记一行。 */
@@ -2686,7 +3297,7 @@ export class CdpPassiveSniffer {
     let buf: string = '无控制权';
     if (s.controlReady && s.playerCtxId >= 0) {
       const expr: string = '(function(){try{var vs=document.querySelectorAll(\'video\');' +
-        `var v=vs[${s.playerVideoIndex}]||vs[0];` +
+        `var v=vs[${s.playerVideoIndex}];` +
         'if(!v){return \'novid\';}var bs=[];var b=v.buffered;' +
         'for(var i=0;i<b.length;i++){bs.push(Math.round(b.start(i))+\'-\'+Math.round(b.end(i)));}' +
         'return \'buf=[\'+bs.join(\',\')+\'] rs=\'+v.readyState+\' ns=\'+v.networkState+\' t=\'+Math.round(v.currentTime);' +
@@ -2701,7 +3312,7 @@ export class CdpPassiveSniffer {
       return;
     }
     const recent: string = s.diagRecent.length > 0 ? s.diagRecent.join(' | ') : '无';
-    logWarn(`旁听：seek 后 10 秒无新抄取（目标第 ${target} 片），播放器 ${buf}，最近响应样本：${recent}`);
+    logWarn(`旁听：seek 后 10 秒无新抄取（目标第 ${target} 片），播放器 ${redactLogText(buf)}，最近响应样本：${redactLogText(recent)}`);
   }
 
   // ---------------- r527/r529 诊断：请求画像探针（定位后整体拆除） ----------------
@@ -2768,7 +3379,7 @@ export class CdpPassiveSniffer {
     const variantDir: string = CdpPassiveSniffer.diagVariantDirOf(url);
     // 只记头名与个数：Cookie 等头的值绝不进日志（与 r514 纪律一致）
     if (sibling) {
-      logInfo(`诊断：已捕获播放器分片请求头（兄弟变体 ${variantDir} 的第 ${idx} 片——与任务变体不同，仅作探针目标，共 ${pairs.length} 个：${names.join(', ')}）`);
+      logInfo(`诊断：已捕获播放器分片请求头（兄弟变体 ${redactUrlForLog('/' + variantDir)} 的第 ${idx} 片——与任务变体不同，仅作探针目标，共 ${pairs.length} 个：${names.join(', ')}）`);
     } else {
       logInfo(`诊断：已捕获播放器分片请求头（第 ${idx} 片，共 ${pairs.length} 个：${names.join(', ')}）`);
     }
@@ -2810,6 +3421,57 @@ export class CdpPassiveSniffer {
     }
     const prevSlash: number = path.lastIndexOf('/', lastSlash - 1);
     return path.substring(prevSlash + 1, lastSlash + 1);
+  }
+
+  /** 响应头 Content-Type 原文（无则空串），作 SniffBodyWorker 的 charsetHint。 */
+  private static responseContentType(data: string): string {
+    const pairs: DiagHeaderPair[] = CdpPassiveSniffer.parseFirstHeadersObject(data);
+    for (const p of pairs) {
+      if (p.name.toLowerCase() === 'content-type') {
+        return p.value.trim();
+      }
+    }
+    return '';
+  }
+
+  /**
+   * 响应是否证明完整分片：无 Content-Range 时非 206 回 0（不设全长
+   * 校验）、206 回 -1；有 Content-Range 须 bytes 0-(total-1)/total
+   * 且 Content-Length（若有）等于 total，回 total；其余回 -1 拒绝。
+   */
+  private static fullRangeExpectedBytes(data: string, status: number): number {
+    const pairs: DiagHeaderPair[] = CdpPassiveSniffer.parseFirstHeadersObject(data);
+    let contentRange: string = '';
+    let contentLength: string = '';
+    for (const p of pairs) {
+      const lower: string = p.name.toLowerCase();
+      if (lower === 'content-range') {
+        contentRange = p.value.trim();
+      } else if (lower === 'content-length') {
+        contentLength = p.value.trim();
+      }
+    }
+    if (contentRange.length === 0) {
+      return status === 206 ? -1 : 0;
+    }
+    const m: RegExpExecArray | null = /^bytes\s+(\d+)-(\d+)\/(\d+)$/i.exec(contentRange);
+    if (!m) {
+      return -1;
+    }
+    const start: number = parseInt(m[1], 10);
+    const end: number = parseInt(m[2], 10);
+    const total: number = parseInt(m[3], 10);
+    if (isNaN(start) || isNaN(end) || isNaN(total) || total <= 0 ||
+      start !== 0 || end !== total - 1) {
+      return -1;
+    }
+    if (contentLength.length > 0) {
+      const len: number = parseInt(contentLength, 10);
+      if (isNaN(len) || len !== total) {
+        return -1;
+      }
+    }
+    return total;
   }
 
   /**
@@ -2866,8 +3528,8 @@ export class CdpPassiveSniffer {
     const pairRe: RegExp = /"((?:[^"\\]|\\.)*)"\s*:\s*"((?:[^"\\]|\\.)*)"/g;
     let m: RegExpExecArray | null;
     while ((m = pairRe.exec(objText)) !== null) {
-      const name: string = CdpPassiveSniffer.unescapeJsonString(m[1]);
-      const value: string = CdpPassiveSniffer.unescapeJsonString(m[2]);
+      const name: string = unescapeJsonString(m[1]);
+      const value: string = unescapeJsonString(m[2]);
       if (name.length > 0) {
         out.push({ name: name, value: value });
       }
@@ -2908,10 +3570,9 @@ export class CdpPassiveSniffer {
     }
     s.diagProbesStarted = true;
     const p0: Record<string, string> = s.diagP0Headers;
-    const shortUrl: string = targetUrl.length > 100 ? `${targetUrl.substring(0, 100)}…` : targetUrl;
-    logInfo(`诊断：探针电池启动（目标=捕获到的播放器请求：第 ${segIdx} 片，变体目录 ${variantDir.length > 0 ? variantDir : '?'}，${shortUrl}，P0 基线头 ${Object.keys(p0).length} 个）`);
+    logInfo(`诊断：探针电池启动（目标=捕获到的播放器请求：第 ${segIdx} 片，变体目录 ${variantDir.length > 0 ? redactUrlForLog('/' + variantDir) : '?'}，${redactUrlForLog(targetUrl)}，P0 基线头 ${Object.keys(p0).length} 个）`);
     CdpPassiveSniffer.runDiagProbes(s, targetUrl, segIdx, captured, p0).catch((e: Error) => {
-      logWarn(`诊断：探针电池异常中断: ${e.message}`);
+      logWarn(`诊断：探针电池异常中断: ${redactLogText(e.message)}`);
     });
   }
 
@@ -2927,22 +3588,37 @@ export class CdpPassiveSniffer {
       logWarn('诊断：P0 跳过（未拿到现行会话头快照）');
       results.push('P0=跳过');
     }
+    if (!CdpPassiveSniffer.alive(s)) {
+      return;
+    }
     // P1 全量复刻：播放器请求头逐字全带
     const p1: Record<string, string> = CdpPassiveSniffer.diagRecordFrom(captured, 'all');
     const r1: string = await CdpPassiveSniffer.runDiagProbe('P1 全量复刻（播放器请求头全带）', url, p1);
     results.push(`P1=${r1}`);
+    if (!CdpPassiveSniffer.alive(s)) {
+      return;
+    }
     // P2 = P1 去掉 Cookie
     const p2: Record<string, string> = CdpPassiveSniffer.diagRecordFrom(captured, 'noCookie');
     const r2: string = await CdpPassiveSniffer.runDiagProbe('P2 全量去 Cookie', url, p2);
     results.push(`P2=${r2}`);
+    if (!CdpPassiveSniffer.alive(s)) {
+      return;
+    }
     // P3 = P1 去掉全部 Sec-Fetch-* 头
     const p3: Record<string, string> = CdpPassiveSniffer.diagRecordFrom(captured, 'noSecFetch');
     const r3: string = await CdpPassiveSniffer.runDiagProbe('P3 全量去 Sec-Fetch-*', url, p3);
     results.push(`P3=${r3}`);
+    if (!CdpPassiveSniffer.alive(s)) {
+      return;
+    }
     // P4 = P1 去掉全部 sec-ch-ua* 头
     const p4: Record<string, string> = CdpPassiveSniffer.diagRecordFrom(captured, 'noSecChUa');
     const r4: string = await CdpPassiveSniffer.runDiagProbe('P4 全量去 sec-ch-ua*', url, p4);
     results.push(`P4=${r4}`);
+    if (!CdpPassiveSniffer.alive(s)) {
+      return;
+    }
     // P5 = P0 只加 Sec-Fetch 三件套（按播放器实际值）
     const p5: Record<string, string> = {};
     for (const key of Object.keys(p0)) {
@@ -2956,6 +3632,9 @@ export class CdpPassiveSniffer {
     }
     const r5: string = await CdpPassiveSniffer.runDiagProbe('P5 基线+Sec-Fetch 三件套（播放器实际值）', url, p5);
     results.push(`P5=${r5}`);
+    if (!CdpPassiveSniffer.alive(s)) {
+      return;
+    }
     // P6 1DM+ 配方（r529 新增）：任务 UA + 极简头表 + 探针执行时刻现读的
     // Cookie——1DM+ 18.2 反编译实证的头构建器口径（它每请求现读
     // CookieManager）。现读拿不到/为空时退 P0 存量 Cookie 并记日志注明
@@ -2987,7 +3666,7 @@ export class CdpPassiveSniffer {
       p6['Cookie'] = freshCookie;
     } else {
       const storedCookie: string | undefined = p0['Cookie'];
-      const freshWhy: string = freshErr.length > 0 ? `现读不可用（${freshErr}）` : '现读为空';
+      const freshWhy: string = freshErr.length > 0 ? `现读不可用（${redactLogText(freshErr)}）` : '现读为空';
       if (storedCookie !== undefined && storedCookie.length > 0) {
         p6['Cookie'] = storedCookie;
         logInfo(`诊断：P6 Cookie ${freshWhy}，用 P0 存量`);
@@ -2997,11 +3676,17 @@ export class CdpPassiveSniffer {
     }
     const r6: string = await CdpPassiveSniffer.runDiagProbe('P6 1DM+ 配方（极简头表+现读 Cookie）', url, p6);
     results.push(`P6=${r6}`);
+    if (!CdpPassiveSniffer.alive(s)) {
+      return;
+    }
     // P7 指纹探针（r530 新增）：换传输层——Go+uTLS Chrome 指纹直取同一
     // 条 URL（头口径与播放器 wire 一致：UA+Referer+Cookie 存量），判别
     // 门禁认的是不是 TLS 指纹本身
     const r7: string = await CdpPassiveSniffer.runDiagProbeUtls(url, captured, p0);
     results.push(`P7=${r7}`);
+    if (!CdpPassiveSniffer.alive(s)) {
+      return;
+    }
     logInfo(`诊断汇总：${results.join(' ')}（目标分片第 ${segIdx} 片）`);
     // r539：结论落账——P1 头表与 P7 配方原样存下，HlsDownloader 在批次
     // 边界凭状态码决定直拉接管（P7 优先、其次 P1），接管请求与探针
@@ -3068,8 +3753,14 @@ export class CdpPassiveSniffer {
 
   /** 由页面 URL 派生 Origin（scheme://host[:port]），P6 配方用。 */
   private static diagOriginOf(url: string): string {
-    const m: RegExpExecArray | null = /^(https?:\/\/[^\/]+)/.exec(url);
-    return m ? m[1] : '';
+    const m: RegExpExecArray | null = /^(https?:\/\/[^/?#\s]+)/.exec(url);
+    if (!m) {
+      return '';
+    }
+    const origin: string = m[1];
+    const schemeEnd: number = origin.indexOf('://') + 3;
+    const at: number = origin.lastIndexOf('@');
+    return at >= schemeEnd ? origin.substring(0, schemeEnd) + origin.substring(at + 1) : origin;
   }
 
   /**
@@ -3118,19 +3809,33 @@ export class CdpPassiveSniffer {
         usingCache: false
       });
       let bytes: number = -1;
-      try {
-        const buf: ArrayBuffer = resp.result as ArrayBuffer;
-        if (buf) {
-          bytes = buf.byteLength;
+      let htmlLike: boolean = false;
+      if (resp.responseCode >= 200 && resp.responseCode < 300) {
+        try {
+          const buf: ArrayBuffer = resp.result as ArrayBuffer;
+          if (buf && buf.byteLength > 0) {
+            bytes = buf.byteLength;
+            const view: Uint8Array = new Uint8Array(buf);
+            let head: string = '';
+            const take: number = Math.min(1024, bytes);
+            for (let i: number = 0; i < take; i++) {
+              head += String.fromCharCode(view[i]);
+            }
+            htmlLike = /<!doctype|<html/i.test(head);
+          }
+        } catch (e2) {
+          bytes = -1;
         }
-      } catch (e2) {
-        bytes = -1;
+        if (bytes <= 0 || htmlLike) {
+          logWarn(`诊断：${name} -> HTTP ${resp.responseCode}，${bytes} 字节，${htmlLike ? '正文疑似 HTML 中间页' : '正文为空或长度不可用'}，不计成功`);
+          return '0';
+        }
       }
       logInfo(`诊断：${name} -> HTTP ${resp.responseCode}，${bytes} 字节`);
       return `${resp.responseCode}`;
     } catch (e) {
       const err: BusinessError = e as BusinessError;
-      logWarn(`诊断：${name} -> 异常 code=${err.code}: ${err.message}`);
+      logWarn(`诊断：${name} -> 异常 code=${err.code}: ${redactLogText(err.message)}`);
       return `异常${err.code}`;
     } finally {
       req.destroy();
@@ -3160,24 +3865,30 @@ export class CdpPassiveSniffer {
     }
     const storedCookie: string | undefined = p0['Cookie'];
     try {
-      const bridge: typeof import('./UtlsProbeBridge') = await import('./UtlsProbeBridge');
+      const bridge: typeof import('./UtlsProbeBridge') =
+        await import('./UtlsProbeBridge');
       const text: string = await bridge.utlsFetchText(url, referer,
         storedCookie === undefined ? '' : storedCookie, ua);
       const statusMatch: RegExpExecArray | null = /^STATUS: (\d+)$/m.exec(text);
       const status: number = statusMatch ? parseInt(statusMatch[1], 10) : -1;
       if (status > 0) {
         const bytesMatch: RegExpExecArray | null = /^BODY_BYTES: (\d+)$/m.exec(text);
+        const bodyBytes: number = bytesMatch ? parseInt(bytesMatch[1], 10) : -1;
+        if (status >= 200 && status < 300 && bodyBytes <= 0) {
+          logWarn(`诊断：P7 指纹探针（uTLS-Chrome） -> HTTP ${status}，${bodyBytes === 0 ? '正文为零字节' : 'BODY_BYTES 缺失或无效'}，不计成功`);
+          return '0';
+        }
         logInfo(`诊断：P7 指纹探针（uTLS-Chrome） -> HTTP ${status}，${bytesMatch ? bytesMatch[1] : '?'} 字节`);
         return `${status}`;
       }
       const errMatch: RegExpExecArray | null = /^ERROR: (.*)$/m.exec(text);
       const errText: string = errMatch ? errMatch[1] :
         (status === 0 ? '传输失败（结果文本无 ERROR 行）' : '结果文本无 STATUS 行');
-      logWarn(`诊断：P7 指纹探针（uTLS-Chrome） -> 异常: ${errText}`);
+      logWarn(`诊断：P7 指纹探针（uTLS-Chrome） -> 异常: ${redactLogText(errText)}`);
       return '异常0';
     } catch (e) {
       const err: BusinessError = e as BusinessError;
-      logWarn(`诊断：P7 指纹探针（uTLS-Chrome） -> 异常 code=${err.code}: ${err.message}`);
+      logWarn(`诊断：P7 指纹探针（uTLS-Chrome） -> 异常 code=${err.code}: ${redactLogText(err.message)}`);
       return `异常${err.code}`;
     }
   }
@@ -3189,18 +3900,26 @@ export class CdpPassiveSniffer {
     if (!s) {
       return;
     }
-    const m: RegExpExecArray | null = /"context":\{"id":(\d+),"origin":"((?:[^"\\]|\\.)*)"/.exec(data);
-    if (!m) {
+    const at: number = data.indexOf('"context"');
+    if (at < 0) {
       return;
     }
-    const id: number = parseInt(m[1], 10);
-    if (!isNaN(id)) {
-      // r528：auxData.frameId 一并登记——与 Network 事件的 frameId 对上后，
-      // 就知道哪个 frame 在发分片（候选打分最强信号）；事件里没有时为空串，
-      // 打分自动退回 duration/buffered 口径，不构成硬依赖
-      const fm: RegExpExecArray | null = /"auxData":\{[^}]*"frameId":"([^"]+)"/.exec(data);
-      s.contexts.set(id, { id, origin: m[2], frameId: fm ? fm[1] : '' });
+    const tail: string = data.substring(at);
+    const idMatch: RegExpExecArray | null = /"id"\s*:\s*(\d+)/.exec(tail);
+    const originMatch: RegExpExecArray | null =
+      /"origin"\s*:\s*"((?:[^"\\]|\\.)*)"/.exec(tail);
+    if (!idMatch || !originMatch) {
+      return;
     }
+    const id: number = parseInt(idMatch[1], 10);
+    const origin: string = unescapeJsonString(originMatch[1]);
+    if (isNaN(id)) {
+      return;
+    }
+    // r528：auxData.frameId 一并登记——与 Network 事件的 frameId 对上后，
+    // 就知道哪个 frame 在发分片（候选打分最强信号）；事件里没有时为空串
+    const fm: RegExpExecArray | null = /"frameId"\s*:\s*"([^"]+)"/.exec(tail);
+    s.contexts.set(id, { id, origin: origin, frameId: fm ? fm[1] : '' });
   }
 
   private static onContextDestroyed(data: string): void {
@@ -3208,7 +3927,7 @@ export class CdpPassiveSniffer {
     if (!s) {
       return;
     }
-    const m: RegExpExecArray | null = /"executionContextId":(\d+)/.exec(data);
+    const m: RegExpExecArray | null = /"executionContextId"\s*:\s*(\d+)/.exec(data);
     if (!m) {
       return;
     }
@@ -3217,6 +3936,7 @@ export class CdpPassiveSniffer {
     if (s.playerCtxId === id) {
       s.playerCtxId = -1;
       s.controlReady = false;
+      s.playerTagged = false;
       logWarn('旁听：播放器上下文已销毁（页面可能已跳转），转纯被动监听');
     }
   }
@@ -3240,14 +3960,18 @@ export class CdpPassiveSniffer {
    */
   private static async ensureContexts(s: SniffSession): Promise<void> {
     // 等上下文事件到齐（Runtime.enable 后已有上下文会补发 created 事件）
-    const waitEnd: number = Date.now() + 3000;
+    const waitEnd: number = Date.now() +
+      Math.min(3000, CdpPassiveSniffer.remainingSessionMs(s));
     while (CdpPassiveSniffer.alive(s) && s.contexts.size === 0 && Date.now() < waitEnd) {
-      await CdpPassiveSniffer.sleepMs(300);
+      await CdpPassiveSniffer.sleepWithinSession(s, 300);
     }
     if (!CdpPassiveSniffer.alive(s)) {
       return;
     }
     if (s.contexts.size === 0) {
+      if (CdpPassiveSniffer.remainingSessionMs(s) <= 0) {
+        return;
+      }
       // r525 兜底：登记表为空可能是在存上下文的 created 事件已丢（导航
       // 竞速/重载清理误伤等）——事件不会自发补来，干等只会恒 0。补发一次
       // Runtime.disable→enable，逼浏览器把全部在存上下文的 created 事件
@@ -3264,16 +3988,20 @@ export class CdpPassiveSniffer {
       // disable 会让浏览器侧清空登记：本地表同步清掉，免得重播前的旧
       // 条目（若有残留）与新事件混杂（走到这里时表本就为空，此为防御）
       s.contexts.clear();
+      if (CdpPassiveSniffer.remainingSessionMs(s) <= 0) {
+        return;
+      }
       try {
         await CdpPassiveSniffer.sendCommand('Runtime.enable', '');
         logInfo('旁听：Runtime 重播已触发，等待上下文重新登记');
       } catch (e) {
-        logWarn(`旁听：Runtime 重播失败（仅被动监听）：${(e as Error).message}`);
+        logWarn(`旁听：Runtime 重播失败（仅被动监听）：${redactLogText((e as Error).message)}`);
         return;
       }
-      const replayEnd: number = Date.now() + 2000;
+      const replayEnd: number = Date.now() +
+        Math.min(2000, CdpPassiveSniffer.remainingSessionMs(s));
       while (CdpPassiveSniffer.alive(s) && s.contexts.size === 0 && Date.now() < replayEnd) {
-        await CdpPassiveSniffer.sleepMs(300);
+        await CdpPassiveSniffer.sleepWithinSession(s, 300);
       }
       if (!CdpPassiveSniffer.alive(s)) {
         return;
@@ -3281,41 +4009,66 @@ export class CdpPassiveSniffer {
     }
   }
 
-  /** r528 候选探测表达式：取该帧内时长最长的 video，报其全套发现信号。 */
-  private static probeExpr(): string {
+  /** 候选探测表达式：枚举该帧全部 video（上限 16，按信号强度截断），
+   * 逐元素报时长/就绪/暂停/缓冲/直播/受控标记。 */
+  private static probeExpr(sessionTag: string): string {
     return '(function(){try{var vs=document.querySelectorAll(\'video\');' +
       'if(!vs||vs.length===0){return \'novid\';}' +
-      'var bi=0,bd=-1;for(var i=0;i<vs.length;i++){var d=0;try{d=vs[i].duration||0;}catch(e){}' +
-      'if(d>bd){bd=d;bi=i;}}' +
-      'var v=vs[bi];var bn=0;try{if(v.buffered&&v.buffered.length>0){bn=1;}}catch(e){}' +
-      'return \'vid:\'+vs.length+\':dur=\'+(Math.round((v.duration||0)*10)/10)+\':rs=\'+(v.readyState||0)' +
-      '+\':\'+(v.paused?\'paused\':\'playing\')+\':buf=\'+bn+\':idx=\'+bi;' +
-      '}catch(e){return \'err:\'+e.message;}})()';
+      'var tag=' + JSON.stringify(sessionTag) + ';var es=[];' +
+      'for(var i=0;i<vs.length;i++){var v=vs[i];var d=0;try{d=v.duration||0;}catch(e){}' +
+      'var inf=(d===Infinity)?1:0;var dur=inf?999999:(isFinite(d)?Math.round(d*10)/10:0);' +
+      'var bn=0;try{if(v.buffered&&v.buffered.length>0){bn=1;}}catch(e){}' +
+      'var ctrl=(v.__onedmCtrl===tag)?1:0;' +
+      'es.push({i:i,dur:dur,rs:(v.readyState||0),p:v.paused?1:0,b:bn,inf:inf,c:ctrl,' +
+      'k:ctrl*8+((!inf&&dur>0)?4:0)+(v.paused?0:2)+bn});}' +
+      'if(es.length>16){es.sort(function(a,b){return b.k-a.k;});es=es.slice(0,16);' +
+      'es.sort(function(a,b){return a.i-b.i;});}' +
+      'var out=\'vid:\'+vs.length;' +
+      'for(var j=0;j<es.length;j++){var e=es[j];out+=\':v=\'+e.i+\',\'+e.dur+\',\'+e.rs' +
+      '+\',\'+e.p+\',\'+e.b+\',\'+e.inf+\',\'+e.c;}' +
+      'return out;}catch(e){return \'err:\'+e.message;}})()';
   }
 
-  /** 把一帧的探测返回串解析成候选（无 video/异常返回 null）。 */
-  private static parseProbeResult(c: CtxInfo, r: string, hasTraffic: boolean): PlayerCandidate | null {
+  /** 把一帧的探测返回串解析成逐元素候选（无 video/异常返回空表）。 */
+  private static parseProbeResults(c: CtxInfo, r: string,
+    hasTraffic: boolean): PlayerCandidate[] {
+    const out: PlayerCandidate[] = [];
     if (!r.startsWith('vid:')) {
-      return null;
+      return out;
     }
-    const num = (re: RegExp): number => {
-      const m: RegExpExecArray | null = re.exec(r);
-      return m ? parseFloat(m[1]) : 0;
-    };
-    const cand: PlayerCandidate = {
-      ctxId: c.id,
-      origin: c.origin,
-      frameId: c.frameId,
-      videoCount: Math.round(num(/^vid:(\d+)/)),
-      videoIndex: Math.round(num(/:idx=(\d+)/)),
-      duration: num(/:dur=([0-9.]+)/),
-      readyState: Math.round(num(/:rs=(\d+)/)),
-      paused: r.indexOf(':paused') >= 0,
-      bufferedNonEmpty: /:buf=1/.test(r),
-      hasTraffic: hasTraffic,
-      score: 0
-    };
-    return cand;
+    const countMatch: RegExpExecArray | null = /^vid:(\d+)/.exec(r);
+    const videoCount: number = countMatch ? parseInt(countMatch[1], 10) : 0;
+    const parts: string[] = r.split(':v=');
+    for (let i: number = 1; i < parts.length; i++) {
+      const f: string[] = parts[i].split(',');
+      if (f.length < 7) {
+        continue;
+      }
+      const videoIndex: number = parseInt(f[0], 10);
+      if (isNaN(videoIndex)) {
+        continue;
+      }
+      let duration: number = parseFloat(f[1]);
+      if (isNaN(duration)) {
+        duration = 0;
+      }
+      out.push({
+        ctxId: c.id,
+        origin: c.origin,
+        frameId: c.frameId,
+        videoCount: videoCount,
+        videoIndex: videoIndex,
+        duration: duration,
+        readyState: parseInt(f[2], 10),
+        paused: f[3] === '1',
+        bufferedNonEmpty: f[4] === '1',
+        hasTraffic: hasTraffic,
+        score: 0,
+        isInfinite: f[5] === '1',
+        controlled: f[6] === '1'
+      });
+    }
+    return out;
   }
 
   /**
@@ -3335,11 +4088,14 @@ export class CdpPassiveSniffer {
     if (c.bufferedNonEmpty) {
       score += 30;
     }
+    if (c.frameId.length > 0 && s.playlistHostFrames.has(c.frameId)) {
+      score += 50;
+    }
     score += c.readyState * 5;
     if (!c.paused) {
       score += 5;
     }
-    if (s.triedWrong.has(c.ctxId) && !c.hasTraffic && c.duration <= 0) {
+    if (s.triedWrong.has(`${c.ctxId}:${c.videoIndex}`) && !c.hasTraffic && c.duration <= 0) {
       score -= 500;
     }
     return score;
@@ -3375,17 +4131,40 @@ export class CdpPassiveSniffer {
       }
       let r: string = '';
       try {
-        r = await CdpPassiveSniffer.evaluateIn(c.id, CdpPassiveSniffer.probeExpr());
+        r = await CdpPassiveSniffer.evaluateIn(c.id,
+          CdpPassiveSniffer.probeExpr(s.sessionTag));
       } catch (e) {
         continue;
       }
-      const hasTraffic: boolean = c.frameId.length > 0 && s.trafficFrames.has(c.frameId);
-      const cand: PlayerCandidate | null = CdpPassiveSniffer.parseProbeResult(c, r, hasTraffic);
-      if (cand === null) {
+      if (s.contexts.get(c.id) !== c) {
         continue;
       }
-      cand.score = CdpPassiveSniffer.scoreCandidate(s, cand);
-      out.push(cand);
+      const hasTraffic: boolean = c.frameId.length > 0 && s.trafficFrames.has(c.frameId);
+      const cands: PlayerCandidate[] =
+        CdpPassiveSniffer.parseProbeResults(c, r, hasTraffic);
+      for (const cand of cands) {
+        cand.score = CdpPassiveSniffer.scoreCandidate(s, cand);
+        out.push(cand);
+      }
+    }
+    for (let i: number = out.length - 1; i >= 0; i--) {
+      if (!s.contexts.has(out[i].ctxId)) {
+        out.splice(i, 1);
+      }
+    }
+    let hasFiniteDuration: boolean = false;
+    for (const cand of out) {
+      if (!cand.isInfinite && cand.duration > 0) {
+        hasFiniteDuration = true;
+        break;
+      }
+    }
+    if (hasFiniteDuration) {
+      for (const cand of out) {
+        if (cand.isInfinite) {
+          cand.score -= 50;
+        }
+      }
     }
     const rank = (c: PlayerCandidate): number => {
       // r531：全零平局时源页同源候选最优先（返回值仅在同分时被比较；
@@ -3409,12 +4188,15 @@ export class CdpPassiveSniffer {
       if (rk !== 0) {
         return rk;
       }
-      return a.ctxId - b.ctxId;
+      if (a.ctxId !== b.ctxId) {
+        return a.ctxId - b.ctxId;
+      }
+      return a.videoIndex - b.videoIndex;
     });
     s.candidates = out;
     for (let i: number = 0; i < out.length; i++) {
       const c: PlayerCandidate = out[i];
-      logInfo(`旁听：候选 #${i + 1} origin=${c.origin} dur=${c.duration} rs=${c.readyState} buf=${c.bufferedNonEmpty ? '有' : '无'} ${c.paused ? 'paused' : 'playing'} 流量=${c.hasTraffic ? '有' : '无'} 得分=${c.score}`);
+      logInfo(`旁听：候选 #${i + 1} origin=${redactLogText(c.origin)} idx=${c.videoIndex} dur=${c.duration} rs=${c.readyState} buf=${c.bufferedNonEmpty ? '有' : '无'} ${c.paused ? 'paused' : 'playing'} 流量=${c.hasTraffic ? '有' : '无'} 得分=${c.score}`);
     }
     return out;
   }
@@ -3430,17 +4212,57 @@ export class CdpPassiveSniffer {
     s.controlReady = true;
     s.candidateSelectedAt = Date.now();
     s.candidateTrafficAtSelect = s.matchedResponses;
+    s.playerTagged = cand.controlled;
     if (why === '定位') {
-      logInfo(`旁听：播放器已定位（origin=${cand.origin}，候选 ${s.candidates.length} 个中得分最高 ${cand.score}，vid:${cand.videoCount}:dur=${cand.duration}:${cand.paused ? 'paused' : 'playing'}）`);
+      logInfo(`旁听：播放器已定位（origin=${redactLogText(cand.origin)}，候选 ${s.candidates.length} 个中得分最高 ${cand.score}，vid:${cand.videoCount}:dur=${cand.duration}:${cand.paused ? 'paused' : 'playing'}）`);
     } else {
-      logInfo(`旁听：播放器已切换（${why}，origin=${cand.origin}，得分 ${cand.score}）`);
+      logInfo(`旁听：播放器已切换（${why}，origin=${redactLogText(cand.origin)}，得分 ${cand.score}）`);
+    }
+  }
+
+  /** 释放受控元素：按标记定位，恢复原 rate/muted/paused 并摘标记 */
+  private static async releasePlayer(s: SniffSession): Promise<void> {
+    if (!s.controlReady || s.playerCtxId < 0 || !s.playerTagged) {
+      return;
+    }
+    const expr: string = '(function(){try{var vs=document.querySelectorAll(\'video\');' +
+      'var tag=' + JSON.stringify(s.sessionTag) + ';var v=null;' +
+      'for(var i=0;i<vs.length;i++){if(vs[i].__onedmCtrl===tag){v=vs[i];break;}}' +
+      'if(!v){return \'gone\';}var o=v.__onedmCtrlOrig||{};' +
+      'try{if(v.playbackRate===8&&typeof o.rate===\'number\'){v.playbackRate=o.rate;}}catch(e){}' +
+      'try{if(v.muted===true&&typeof o.muted===\'boolean\'){v.muted=o.muted;}}catch(e){}' +
+      'try{if(o.paused&&!v.paused){v.pause();}}catch(e){}' +
+      'try{delete v.__onedmCtrl;delete v.__onedmCtrlOrig;}catch(e){v.__onedmCtrl=\'\';}' +
+      'return \'released\';}catch(e){return \'err:\'+e.message;}})()';
+    try {
+      await CdpPassiveSniffer.evaluateIn(s.playerCtxId, expr);
+    } catch (e) {
+      // 释放失败静默：标记随页面/会话消亡
+    } finally {
+      s.playerTagged = false;
+    }
+  }
+
+  /** 选中候选并起播：新候选未带标记时先释放旧受控元素 */
+  private static async selectAndControl(s: SniffSession, cand: PlayerCandidate,
+    why: string): Promise<void> {
+    if (!cand.controlled) {
+      await CdpPassiveSniffer.releasePlayer(s);
+      if (!CdpPassiveSniffer.alive(s)) {
+        return;
+      }
+    }
+    CdpPassiveSniffer.applySelection(s, cand, why);
+    const st: string = await CdpPassiveSniffer.controlVideo(s, -1);
+    if (CdpPassiveSniffer.alive(s)) {
+      CdpPassiveSniffer.logControlResult(st);
     }
   }
 
   /** r528：当前选中候选在最近候选表里的条目（表已刷新/上下文已销毁时为 null）。 */
   private static selectedCandidate(s: SniffSession): PlayerCandidate | null {
     for (const c of s.candidates) {
-      if (c.ctxId === s.playerCtxId) {
+      if (c.ctxId === s.playerCtxId && c.videoIndex === s.playerVideoIndex) {
         return c;
       }
     }
@@ -3471,7 +4293,7 @@ export class CdpPassiveSniffer {
   /** r531：候选表里得分最高的已就绪候选（表已按得分降序，首个即是）。 */
   private static firstReadyCandidate(s: SniffSession): PlayerCandidate | null {
     for (const c of s.candidates) {
-      if (CdpPassiveSniffer.candidateReady(s, c)) {
+      if (CdpPassiveSniffer.candidateReady(s, c) && (!c.isInfinite || c.hasTraffic)) {
         return c;
       }
     }
@@ -3484,14 +4306,54 @@ export class CdpPassiveSniffer {
    * 播放器），并回读可见性/网络/就绪/时长供等待判读行与就绪复核。
    * 无源时 play() 的拒绝已 catch，无害。
    */
-  private static wakeExpr(videoIndex: number): string {
+  private static wakeExpr(videoIndex: number, readOnly: boolean = false): string {
     return '(function(){try{var vs=document.querySelectorAll(\'video\');' +
-      `var v=vs[${videoIndex}]||vs[0];` +
+      `var v=vs[${videoIndex}];` +
       'if(!v){return \'novid\';}' +
+      `var readOnly=${readOnly ? 'true' : 'false'};` +
+      'if(!v.__onedmWakeOrig){' +
+      'if(readOnly){return \'novid\';}' +
+      'v.__onedmWakeOrig={paused:!!v.paused,muted:!!v.muted};' +
+      '}' +
+      'var orig=v.__onedmWakeOrig;' +
+      'var w=v.__onedmWakeState;' +
+      'if(!readOnly&&(!w||!w.active)){' +
       'try{v.scrollIntoView();}catch(e){}' +
-      'v.muted=true;try{var p=v.play();if(p&&p.catch){p.catch(function(e){});}}catch(e){}' +
+      'w={active:false,play:\'pending\',timer:0,restored:false,' +
+      'paused:!!v.paused,muted:!!v.muted};' +
+      'v.__onedmWakeState=w;' +
+      'if(!w.paused){' +
+      'w.play=\'ok\';w.restored=true;' +
+      '}else{' +
+      'w.active=true;' +
+      'var restore=function(){' +
+      'if(v.__onedmWakeState!==w||w.restored){return;}' +
+      'if(w.timer){clearTimeout(w.timer);w.timer=0;}' +
+      'try{v.pause();}catch(e){}' +
+      'try{if(v.paused){v.muted=w.muted;}}catch(e){}' +
+      'w.restored=true;w.active=false;' +
+      '};' +
+      'var finish=function(status){' +
+      'if(v.__onedmWakeState!==w){return;}' +
+      'w.play=status;restore();' +
+      '};' +
+      'try{' +
+      'v.muted=true;' +
+      'w.timer=setTimeout(function(){restore();},1200);' +
+      'var p=v.play();' +
+      'if(p&&typeof p.then===\'function\'){' +
+      'p.then(function(){finish(\'ok\');},function(){finish(\'rejected\');});' +
+      '}else if(!v.paused){finish(\'ok\');}' +
+      '}catch(e){finish(\'rejected\');}' +
+      '}' +
+      '}' +
+      'if(!w){return \'novid\';}' +
+      'var d=v.duration||0;var dur=isFinite(d)?Math.round(d*10)/10:(d===Infinity?999999:0);' +
       'return \'vis=\'+(document.visibilityState||\'?\')+\':ns=\'+(v.networkState||0)' +
-      '+\':rs=\'+(v.readyState||0)+\':dur=\'+(Math.round((v.duration||0)*10)/10);' +
+      '+\':rs=\'+(v.readyState||0)+\':dur=\'+dur' +
+      '+\':play=\'+w.play+\':origPaused=\'+(orig.paused?1:0)' +
+      '+\':origMuted=\'+(orig.muted?1:0)' +
+      '+\':paused=\'+(v.paused?1:0)+\':muted=\'+(v.muted?1:0);' +
       '}catch(e){return \'err:\'+e.message;}})()';
   }
 
@@ -3508,12 +4370,15 @@ export class CdpPassiveSniffer {
    * 三振/无控制权收尾都不变）。
    */
   private static async waitForPlayerReady(s: SniffSession): Promise<void> {
-    const limitMs: number = s.halfLoaded ? CdpPassiveSniffer.WAIT_READY_HALF_MS :
-      CdpPassiveSniffer.WAIT_READY_MS;
+    const limitMs: number = Math.min(
+      s.halfLoaded ? CdpPassiveSniffer.WAIT_READY_HALF_MS :
+        CdpPassiveSniffer.WAIT_READY_MS,
+      CdpPassiveSniffer.remainingSessionMs(s));
     const limitSec: number = Math.round(limitMs / 1000);
     const startedAt: number = Date.now();
-    const halfAt: number = startedAt + (s.halfLoaded ?
-      CdpPassiveSniffer.WAIT_RELOAD_AT_HALF_MS : CdpPassiveSniffer.WAIT_RELOAD_AT_MS);
+    const halfAt: number = startedAt + Math.min(
+      s.halfLoaded ? CdpPassiveSniffer.WAIT_RELOAD_AT_HALF_MS :
+        CdpPassiveSniffer.WAIT_RELOAD_AT_MS, limitMs);
     let reloadUsed: boolean = false;
     logWarn(`旁听：等待播放器就绪（全部候选未就绪：dur 均为 0 且无匹配流量；上限 ${limitSec} 秒${s.halfLoaded ? '，半载入放宽' : ''}，等待期内不计跳播无收获、不判抓错）`);
     while (CdpPassiveSniffer.alive(s) && Date.now() - startedAt < limitMs) {
@@ -3531,7 +4396,6 @@ export class CdpPassiveSniffer {
       }
       let ready: PlayerCandidate | null = CdpPassiveSniffer.firstReadyCandidate(s);
       const best: PlayerCandidate | null = list.length > 0 ? list[0] : null;
-      // 对最优候选做唤醒并回读状态（等待判读行与就绪复核共用这次回读）
       let vis: string = '?';
       let netState: number = -1;
       let wakeRs: number = -1;
@@ -3540,11 +4404,28 @@ export class CdpPassiveSniffer {
         try {
           r = await CdpPassiveSniffer.evaluateIn(best.ctxId,
             CdpPassiveSniffer.wakeExpr(best.videoIndex));
+          if (r.indexOf(':play=pending') >= 0) {
+            await CdpPassiveSniffer.sleepWithinSession(s, 180);
+            if (!CdpPassiveSniffer.alive(s)) {
+              return;
+            }
+            const r2: string = await CdpPassiveSniffer.evaluateIn(best.ctxId,
+              CdpPassiveSniffer.wakeExpr(best.videoIndex, true));
+            if (r2.length > 0) {
+              r = r2;
+            }
+          }
         } catch (e) {
+          logWarn(`旁听：最优候选唤醒回读异常 ctx=${best.ctxId} index=${best.videoIndex} ${redactLogText((e as Error).message)}`);
           r = '';
         }
         if (!CdpPassiveSniffer.alive(s)) {
           return;
+        }
+        if (r === 'novid' || r.indexOf(':play=rejected') >= 0 || r.startsWith('err:')) {
+          logWarn(`旁听：最优候选唤醒未成功 ctx=${best.ctxId} index=${best.videoIndex} ${redactLogText(r)}`);
+        } else if (r.length > 0) {
+          logInfo(`旁听：最优候选唤醒回读 ctx=${best.ctxId} index=${best.videoIndex} ${redactLogText(r)}`);
         }
         if (r.length > 0) {
           const visM: RegExpExecArray | null = /vis=([^:]+)/.exec(r);
@@ -3563,7 +4444,6 @@ export class CdpPassiveSniffer {
           if (durM) {
             const wakeDur: number = parseFloat(durM[1]);
             if (wakeDur > best.duration) {
-              // 探测快照之后元数据刚到：以唤醒回读为准复核就绪
               best.duration = wakeDur;
               if (CdpPassiveSniffer.candidateReady(s, best)) {
                 ready = best;
@@ -3572,18 +4452,56 @@ export class CdpPassiveSniffer {
           }
         }
       }
-      // r600：跨域 iframe 候选尽早唤醒——除最优外再唤醒次优至多 2 个，
-      // 不长期被动观察 dur=0（真播放器可能排在广告候选之后）
+      // 跨域 iframe 候选尽早唤醒——除最优外再唤醒次优至多 2 个
       if (ready === null && list.length > 1) {
+        const pending: PlayerCandidate[] = [];
         for (let wi: number = 1; wi < Math.min(3, list.length); wi++) {
+          const cand: PlayerCandidate = list[wi];
           try {
-            await CdpPassiveSniffer.evaluateIn(list[wi].ctxId,
-              CdpPassiveSniffer.wakeExpr(list[wi].videoIndex));
+            const r: string = await CdpPassiveSniffer.evaluateIn(cand.ctxId,
+              CdpPassiveSniffer.wakeExpr(cand.videoIndex));
+            if (!CdpPassiveSniffer.alive(s)) {
+              return;
+            }
+            if (r.indexOf(':play=pending') >= 0) {
+              pending.push(cand);
+            } else if (r === 'novid' || r.indexOf(':play=rejected') >= 0 ||
+              r.startsWith('err:')) {
+              logWarn(`旁听：次优候选唤醒未成功 ctx=${cand.ctxId} index=${cand.videoIndex} ${redactLogText(r)}`);
+            } else if (r.length > 0) {
+              logInfo(`旁听：次优候选唤醒回读 ctx=${cand.ctxId} index=${cand.videoIndex} ${redactLogText(r)}`);
+            }
           } catch (e) {
-            // 唤醒失败静默，下一轮复评再试
+            logWarn(`旁听：次优候选唤醒异常 ctx=${cand.ctxId} index=${cand.videoIndex} ${redactLogText((e as Error).message)}`);
           }
           if (!CdpPassiveSniffer.alive(s)) {
             return;
+          }
+        }
+        if (pending.length > 0) {
+          await CdpPassiveSniffer.sleepWithinSession(s, 180);
+          if (!CdpPassiveSniffer.alive(s)) {
+            return;
+          }
+          for (const cand of pending) {
+            try {
+              const r: string = await CdpPassiveSniffer.evaluateIn(cand.ctxId,
+                CdpPassiveSniffer.wakeExpr(cand.videoIndex, true));
+              if (!CdpPassiveSniffer.alive(s)) {
+                return;
+              }
+              if (r === 'novid' || r.indexOf(':play=rejected') >= 0 ||
+                r.startsWith('err:')) {
+                logWarn(`旁听：次优候选唤醒未成功 ctx=${cand.ctxId} index=${cand.videoIndex} ${redactLogText(r)}`);
+              } else if (r.length > 0) {
+                logInfo(`旁听：次优候选唤醒回读 ctx=${cand.ctxId} index=${cand.videoIndex} ${redactLogText(r)}`);
+              }
+            } catch (e) {
+              logWarn(`旁听：次优候选回读异常 ctx=${cand.ctxId} index=${cand.videoIndex} ${redactLogText((e as Error).message)}`);
+            }
+            if (!CdpPassiveSniffer.alive(s)) {
+              return;
+            }
           }
         }
       }
@@ -3591,29 +4509,22 @@ export class CdpPassiveSniffer {
         const elapsed: number = Math.round((Date.now() - startedAt) / 1000);
         const hostReq: boolean = ready.frameId.length > 0 &&
           s.playlistHostFrames.has(ready.frameId);
-        logInfo(`旁听：播放器已就绪（origin=${ready.origin} dur=${ready.duration} 分片流量=${ready.hasTraffic ? '有' : '无'} 清单主机请求=${hostReq ? '有' : '无'}，等待 ${elapsed} 秒），转入正常扫掠`);
-        CdpPassiveSniffer.applySelection(s, ready, '等待就绪');
-        const st: string = await CdpPassiveSniffer.controlVideo(s, -1);
-        if (CdpPassiveSniffer.alive(s)) {
-          logInfo(`旁听：已起播（静音 8 倍速）：${st}`);
+        logInfo(`旁听：播放器已就绪（origin=${redactLogText(ready.origin)} dur=${ready.duration} 分片流量=${ready.hasTraffic ? '有' : '无'} 清单主机请求=${hostReq ? '有' : '无'}，等待 ${elapsed} 秒），转入正常扫掠`);
+        if (CdpPassiveSniffer.remainingSessionMs(s) <= 0) {
+          return;
         }
+        await CdpPassiveSniffer.selectAndControl(s, ready, '等待就绪');
         return;
       }
-      // 等待判读行：据此区分三种情形——「脚本没跑」（尚无候选或清单
-      // 主机请求恒无）、「清单拉了但没挂源」（清单主机请求=有而 dur
-      // 恒 0）、「已就绪但发现没认」（dur 在候选行/回读里已变正，下
-      // 一轮即转扫掠）
       const elapsedSec: number = Math.round((Date.now() - startedAt) / 1000);
       if (best !== null) {
         const hostReq: boolean = best.frameId.length > 0 &&
           s.playlistHostFrames.has(best.frameId);
         const rsShow: number = wakeRs >= 0 ? wakeRs : best.readyState;
-        logInfo(`旁听：等待播放器就绪（已等 ${elapsedSec}/${limitSec} 秒，最优候选 origin=${best.origin} dur=${best.duration} rs=${rsShow} ns=${netState >= 0 ? netState : '?'} 清单主机请求=${hostReq ? '有' : '无'} 可见性=${vis}）`);
+        logInfo(`旁听：等待播放器就绪（已等 ${elapsedSec}/${limitSec} 秒，最优候选 origin=${redactLogText(best.origin)} dur=${best.duration} rs=${rsShow} ns=${netState >= 0 ? netState : '?'} 清单主机请求=${hostReq ? '有' : '无'} 可见性=${vis}）`);
       } else {
         logInfo(`旁听：等待播放器就绪（已等 ${elapsedSec}/${limitSec} 秒，尚无含 video 的候选，清单主机请求=${s.playlistHostFrames.size > 0 ? '有' : '无'}）`);
       }
-      // 等待过半仍无任何清单主机请求：播放器脚本多半没跑起来，重载
-      // 宿主页一次再继续等（清理全部前置到重载之前，同解死结口径）
       if (!reloadUsed && Date.now() >= halfAt && s.playlistHostFrames.size === 0) {
         reloadUsed = true;
         logWarn('旁听：等待期仍无任何清单主机请求，重载宿主页一次唤醒播放器（等待期重载）');
@@ -3621,9 +4532,13 @@ export class CdpPassiveSniffer {
         s.contexts.clear();
         s.playerCtxId = -1;
         s.controlReady = false;
+        s.playerTagged = false;
         s.triedWrong.clear();
         s.candidatesExhausted = false;
         s.candidates = [];
+        if (CdpPassiveSniffer.remainingSessionMs(s) <= 0) {
+          return;
+        }
         const ok: boolean = await SniffHost.reloadPage(s.pageReferer);
         if (!CdpPassiveSniffer.alive(s)) {
           return;
@@ -3631,14 +4546,14 @@ export class CdpPassiveSniffer {
         if (!ok) {
           logWarn('旁听：等待期重载宿主页失败，继续等待');
         } else {
-          await CdpPassiveSniffer.sleepMs(1500);
+          await CdpPassiveSniffer.sleepWithinSession(s, 1500);
           if (!CdpPassiveSniffer.alive(s)) {
             return;
           }
         }
         continue;
       }
-      await CdpPassiveSniffer.sleepMs(CdpPassiveSniffer.reevalIntervalMs(s));
+      await CdpPassiveSniffer.sleepWithinSession(s, CdpPassiveSniffer.reevalIntervalMs(s));
     }
     if (CdpPassiveSniffer.alive(s)) {
       logWarn(`旁听：等待播放器就绪超时（${limitSec} 秒内无候选就绪），按既有口径继续扫掠`);
@@ -3665,7 +4580,15 @@ export class CdpPassiveSniffer {
       logWarn(`旁听：未找到含 video 的播放器上下文（探测 ${s.lastProbeCtxCount} 个），仅被动监听`);
       return;
     }
-    CdpPassiveSniffer.applySelection(s, list[0], '定位');
+    const pick: PlayerCandidate =
+      CdpPassiveSniffer.firstReadyCandidate(s) ?? list[0];
+    if (!pick.controlled) {
+      await CdpPassiveSniffer.releasePlayer(s);
+      if (!CdpPassiveSniffer.alive(s)) {
+        return;
+      }
+    }
+    CdpPassiveSniffer.applySelection(s, pick, '定位');
   }
 
   /**
@@ -3689,25 +4612,25 @@ export class CdpPassiveSniffer {
     }
     const best: PlayerCandidate = list[0];
     if (!s.controlReady || s.playerCtxId < 0) {
-      CdpPassiveSniffer.applySelection(s, best, '复评补位');
-      const st0: string = await CdpPassiveSniffer.controlVideo(s, -1);
-      if (CdpPassiveSniffer.alive(s)) {
-        logInfo(`旁听：已起播（静音 8 倍速）：${st0}`);
-      }
+      await CdpPassiveSniffer.selectAndControl(s, best, '复评补位');
       return;
     }
     if (best.ctxId === s.playerCtxId) {
+      if (best.videoIndex !== s.playerVideoIndex) {
+        if (best.controlled) {
+          s.playerVideoIndex = best.videoIndex;
+          s.playerOrigin = best.origin;
+        } else {
+          await CdpPassiveSniffer.selectAndControl(s, best, '复评同帧换元素');
+        }
+      }
       return;
     }
     const cur: PlayerCandidate | null = CdpPassiveSniffer.selectedCandidate(s);
     const curScore: number = cur ? cur.score : -1;
     if (best.score > curScore) {
-      logInfo(`旁听：复评发现更优候选（origin=${best.origin}，dur=${best.duration}，流量=${best.hasTraffic ? '有' : '无'}，得分 ${best.score} > 当前 ${curScore}），切换播放器`);
-      CdpPassiveSniffer.applySelection(s, best, '复评切换');
-      const st1: string = await CdpPassiveSniffer.controlVideo(s, -1);
-      if (CdpPassiveSniffer.alive(s)) {
-        logInfo(`旁听：已起播（静音 8 倍速）：${st1}`);
-      }
+      logInfo(`旁听：复评发现更优候选（origin=${redactLogText(best.origin)}，dur=${best.duration}，流量=${best.hasTraffic ? '有' : '无'}，得分 ${best.score} > 当前 ${curScore}），切换播放器`);
+      await CdpPassiveSniffer.selectAndControl(s, best, '复评切换');
     }
   }
 
@@ -3732,75 +4655,162 @@ export class CdpPassiveSniffer {
     if (s.matchedResponses !== s.candidateTrafficAtSelect) {
       return false;
     }
-    // 复探当前候选：元数据可能刚到（duration 变正）或其 frame 已开始发片
     const ctx: CtxInfo | undefined = s.contexts.get(s.playerCtxId);
-    if (ctx) {
-      let r: string = '';
-      try {
-        r = await CdpPassiveSniffer.evaluateIn(ctx.id, CdpPassiveSniffer.probeExpr());
-      } catch (e) {
-        r = '';
-      }
-      if (!CdpPassiveSniffer.alive(s)) {
-        return false;
-      }
-      if (r.length > 0) {
-        const hasTraffic: boolean = ctx.frameId.length > 0 && s.trafficFrames.has(ctx.frameId);
-        const fresh: PlayerCandidate | null =
-          CdpPassiveSniffer.parseProbeResult(ctx, r, hasTraffic);
-        if (fresh !== null && (fresh.duration > 0 || fresh.hasTraffic)) {
-          // 已变真：刷新候选表里的快照，本轮不切换
-          fresh.score = CdpPassiveSniffer.scoreCandidate(s, fresh);
-          for (let i: number = 0; i < s.candidates.length; i++) {
-            if (s.candidates[i].ctxId === fresh.ctxId) {
-              s.candidates[i] = fresh;
-              break;
-            }
-          }
-          return false;
-        }
+    if (!ctx) {
+      return false;
+    }
+    const capturedAt: number = s.captured;
+    const matchedAt: number = s.matchedResponses;
+    let r: string = '';
+    try {
+      r = await CdpPassiveSniffer.evaluateIn(ctx.id,
+        CdpPassiveSniffer.probeExpr(s.sessionTag));
+    } catch (e) {
+      // 复探异常不改判错状态（区分异常/无元素/有效零时长）
+      return false;
+    }
+    if (!CdpPassiveSniffer.alive(s) || s.playerCtxId !== ctx.id ||
+      s.contexts.get(ctx.id) !== ctx) {
+      return false;
+    }
+    if ((s.captured !== capturedAt && s.captured > 0) ||
+      s.matchedResponses !== matchedAt) {
+      return false;
+    }
+    if (r.trim().length === 0) {
+      return false;
+    }
+    const hasTraffic: boolean = ctx.frameId.length > 0 && s.trafficFrames.has(ctx.frameId);
+    const freshList: PlayerCandidate[] =
+      CdpPassiveSniffer.parseProbeResults(ctx, r, hasTraffic);
+    let current: PlayerCandidate | null = null;
+    for (const cand of freshList) {
+      cand.score = CdpPassiveSniffer.scoreCandidate(s, cand);
+      if (cand.controlled) {
+        current = cand;
+      } else if (current === null && cand.videoIndex === s.playerVideoIndex) {
+        current = cand;
       }
     }
+    if (current === null) {
+      return false;
+    }
+    if (current.controlled && current.videoIndex !== s.playerVideoIndex) {
+      s.playerVideoIndex = current.videoIndex;
+    }
+    if ((current.duration > 0 && !current.isInfinite) || current.hasTraffic) {
+      for (let i: number = 0; i < s.candidates.length; i++) {
+        if (s.candidates[i].ctxId === current.ctxId &&
+          s.candidates[i].videoIndex === current.videoIndex) {
+          s.candidates[i] = current;
+          break;
+        }
+      }
+      return false;
+    }
+    // 同帧已有有限时长元素：先在同帧换元素，不判整帧抓错
+    let bestAlt: PlayerCandidate | null = null;
+    for (const cand of freshList) {
+      if (cand.videoIndex !== current.videoIndex && !cand.isInfinite &&
+        cand.duration > 0 &&
+        !s.triedWrong.has(`${cand.ctxId}:${cand.videoIndex}`) &&
+        (bestAlt === null || cand.score > bestAlt.score)) {
+        bestAlt = cand;
+      }
+    }
+    if (bestAlt !== null) {
+      s.triedWrong.add(`${s.playerCtxId}:${s.playerVideoIndex}`);
+      await CdpPassiveSniffer.selectAndControl(s, bestAlt, '抓错同帧换元素');
+      return CdpPassiveSniffer.alive(s);
+    }
+    if (current.duration !== 0 || current.hasTraffic) {
+      return false;
+    }
     const badOrigin: string = s.playerOrigin;
-    s.triedWrong.add(s.playerCtxId);
-    logWarn(`旁听：抓错目标（origin=${badOrigin}，起播满 ${Math.round(CdpPassiveSniffer.wrongTargetGraceMs(s) / 1000)} 秒 duration 仍为 0 且无匹配分片响应），换下一个候选（不计无收获）`);
+    s.triedWrong.add(`${s.playerCtxId}:${s.playerVideoIndex}`);
+    logWarn(`旁听：抓错目标（origin=${redactLogText(badOrigin)}，起播满 ${Math.round(CdpPassiveSniffer.wrongTargetGraceMs(s) / 1000)} 秒 duration 仍为 0 且无匹配分片响应），换下一个候选（不计无收获）`);
     let next: PlayerCandidate | null = null;
     for (const c of s.candidates) {
-      if (c.ctxId !== s.playerCtxId && !s.triedWrong.has(c.ctxId)) {
-        next = c;
-        break;
+      const liveCtx: CtxInfo | undefined = s.contexts.get(c.ctxId);
+      if (!liveCtx || liveCtx.origin !== c.origin || liveCtx.frameId !== c.frameId) {
+        continue;
       }
+      if (c.ctxId === s.playerCtxId && c.videoIndex === s.playerVideoIndex) {
+        continue;
+      }
+      if (s.triedWrong.has(`${c.ctxId}:${c.videoIndex}`)) {
+        continue;
+      }
+      next = c;
+      break;
     }
     if (next === null) {
       s.candidatesExhausted = true;
       logWarn('旁听：候选已轮完仍无匹配分片流量，回到跳播无收获计数');
       return false;
     }
-    CdpPassiveSniffer.applySelection(s, next, '抓错换候选');
-    const st: string = await CdpPassiveSniffer.controlVideo(s, -1);
-    if (CdpPassiveSniffer.alive(s)) {
-      logInfo(`旁听：已起播（静音 8 倍速）：${st}`);
-    }
-    return true;
+    await CdpPassiveSniffer.selectAndControl(s, next, '抓错换候选');
+    return CdpPassiveSniffer.alive(s);
   }
 
-  /** 控制播放器：静音、8 倍速、（可选）跳到 t 秒、确保在播。返回状态串。 */
+  /** 控制播放器：静音、8 倍速、（可选）跳到 t 秒、确保在播。返回状态串。
+   * 受控元素按会话标记定位（下标漂移不误控）；play() 结果限时判读。 */
   private static async controlVideo(s: SniffSession, seekTo: number): Promise<string> {
     if (s.playerCtxId < 0) {
       return '无控制权';
     }
     const seek: string = seekTo >= 0 ? `try{v.currentTime=${seekTo.toFixed(2)};}catch(e){}` : '';
-    // r528：控制对象是选中候选在其帧内的那个 video（发现阶段定的序号）
-    const js: string = '(function(){try{var vs=document.querySelectorAll(\'video\');' +
-      `var v=vs[${s.playerVideoIndex}]||vs[0];` +
-      'if(!v){return \'novid\';}v.muted=true;try{v.playbackRate=8;}catch(e){}' + seek +
-      'var p=v.play();if(p&&p.catch){p.catch(function(e){});}' +
-      'return \'t=\'+Math.round(v.currentTime*10)/10+\' dur=\'+Math.round(v.duration||0)+\' \'+(v.paused?\'paused\':\'playing\');' +
+    const locate: string = s.playerTagged ?
+      'for(var i=0;i<vs.length;i++){if(vs[i].__onedmCtrl===tag){v=vs[i];vi=i;break;}}' +
+      'if(!v){return \'标记失效\';}' :
+      'if(!v){' +
+      `v=vs[${s.playerVideoIndex}];vi=${s.playerVideoIndex};` +
+      'if(!v){return \'novid\';}' +
+      'v.__onedmCtrlOrig={muted:!!v.muted,rate:(v.playbackRate||1),paused:!!v.paused};' +
+      'v.__onedmCtrl=tag;}';
+    const js: string = '(async function(){try{var vs=document.querySelectorAll(\'video\');' +
+      'var tag=' + JSON.stringify(s.sessionTag) + ';var v=null;var vi=-1;' +
+      locate +
+      'v.muted=true;try{v.playbackRate=8;}catch(e){}' + seek +
+      'var timer;var status;' +
+      'try{' +
+      'var p=v.play();' +
+      'var done=await Promise.race([' +
+      'Promise.resolve(p).then(function(){return true;}),' +
+      'new Promise(function(resolve){timer=setTimeout(function(){resolve(false);},1200);})' +
+      ']);' +
+      'status=done?(v.paused?\'paused\':\'playing\'):\'paused play=pending\';' +
+      '}catch(e){' +
+      'status=\'paused play=rejected:\'+(e&&e.name?e.name:\'Error\');' +
+      '}finally{if(timer!==undefined){clearTimeout(timer);}}' +
+      'return \'idx=\'+vi+\' t=\'+Math.round(v.currentTime*10)/10+' +
+      '\' dur=\'+Math.round(v.duration||0)+\' \'+status;' +
       '}catch(e){return \'err:\'+e.message;}})()';
     try {
-      return await CdpPassiveSniffer.evaluateIn(s.playerCtxId, js);
+      const state: string = await CdpPassiveSniffer.evaluateIn(s.playerCtxId, js);
+      if (state === '标记失效') {
+        s.controlReady = false;
+        s.playerTagged = false;
+        logWarn('旁听：受控元素标记失效（页面已替换播放器），转复评重发现');
+        return state;
+      }
+      const idxMatch: RegExpExecArray | null = /^idx=(\d+)/.exec(state);
+      if (idxMatch) {
+        s.playerVideoIndex = parseInt(idxMatch[1], 10);
+        s.playerTagged = true;
+      }
+      return state;
     } catch (e) {
       return `evaluate失败:${(e as Error).message}`;
+    }
+  }
+
+  /** 起播结果判读日志：确认 playing 才记已起播，其余记未确认 */
+  private static logControlResult(state: string): void {
+    if (state.indexOf(' playing') >= 0 && state.indexOf('play=') < 0) {
+      logInfo(`旁听：已起播（静音 8 倍速）：${redactLogText(state)}`);
+    } else {
+      logWarn(`旁听：起播未确认（静音 8 倍速）：${redactLogText(state)}`);
     }
   }
 
@@ -3821,8 +4831,9 @@ export class CdpPassiveSniffer {
     }
     await CdpPassiveSniffer.discoverPlayer(s);
     for (let retry: number = 0; retry < CdpPassiveSniffer.PREPARE_RETRY_MAX && CdpPassiveSniffer.alive(s) &&
+      CdpPassiveSniffer.remainingSessionMs(s) > 0 &&
       !s.controlReady && s.runtimeOk && (afterReload || s.captured === 0); retry++) {
-      await CdpPassiveSniffer.sleepMs(CdpPassiveSniffer.PREPARE_RETRY_MS);
+      await CdpPassiveSniffer.sleepWithinSession(s, CdpPassiveSniffer.PREPARE_RETRY_MS);
       if (!CdpPassiveSniffer.alive(s)) {
         return;
       }
@@ -3835,10 +4846,15 @@ export class CdpPassiveSniffer {
     if (s.controlReady) {
       if (afterReload) {
         // r525：重载后控制权恢复的判读行（与首次定位的日志区分开）
-        logInfo(`旁听：播放器已重新定位（origin=${s.playerOrigin}），恢复扫掠控制`);
+        logInfo(`旁听：播放器已重新定位（origin=${redactLogText(s.playerOrigin)}），恢复扫掠控制`);
+      }
+      if (CdpPassiveSniffer.remainingSessionMs(s) <= 0) {
+        return;
       }
       const state: string = await CdpPassiveSniffer.controlVideo(s, -1);
-      logInfo(`旁听：已起播（静音 8 倍速）：${state}`);
+      if (CdpPassiveSniffer.alive(s)) {
+        CdpPassiveSniffer.logControlResult(state);
+      }
     }
   }
 
@@ -3850,10 +4866,15 @@ export class CdpPassiveSniffer {
     const start: number = s.cumStart[target];
     const dur: number = s.durations[target] > 0 ? s.durations[target] : 5;
     const end: number = start + dur;
+    const tol: number = Math.min(0.5, dur / 4);
+    const locate: string = s.playerTagged ?
+      'for(var i=0;i<vs.length;i++){if(vs[i].__onedmCtrl===tag){v=vs[i];break;}}' :
+      `v=vs[${s.playerVideoIndex.toString()}];`;
     const expr: string = '(function(){try{var vs=document.querySelectorAll(\'video\');' +
-      `var v=vs[${s.playerVideoIndex}]||vs[0];` +
+      'var tag=' + JSON.stringify(s.sessionTag) + ';var v=null;' +
+      locate +
       'if(!v){return \'novid\';}var b=v.buffered;' +
-      `for(var i=0;i<b.length;i++){if(b.start(i)<=${(start + 0.5).toFixed(2)}&&b.end(i)>=${(end - 0.5).toFixed(2)}){return 'covered';}}` +
+      `for(var i=0;i<b.length;i++){if(b.start(i)<=${(start + tol).toString()}&&b.end(i)>=${(end - tol).toString()}){return 'covered';}}` +
       'return \'no\';}catch(e){return \'err:\'+e.message;}})()';
     try {
       const r: string = await CdpPassiveSniffer.evaluateIn(s.playerCtxId, expr);
@@ -3879,11 +4900,15 @@ export class CdpPassiveSniffer {
     if (s.reloadBreaks >= CdpPassiveSniffer.RELOAD_BREAK_MAX) {
       return false;
     }
+    const capturedBefore: number = s.captured;
     if (!await CdpPassiveSniffer.bufferedCovers(s, target)) {
       return false;
     }
     if (!CdpPassiveSniffer.alive(s)) {
       return false;
+    }
+    if (s.covered.has(target) || s.captured !== capturedBefore) {
+      return true;
     }
     const n: number = s.reloadBreaks + 1;
     logWarn(`旁听：第 ${target} 片已在播放器缓冲内、不会再有请求可抄，重载宿主页逼出请求（解死结第 ${n} 次，不计无收获）`);
@@ -3896,6 +4921,7 @@ export class CdpPassiveSniffer {
     s.contexts.clear();
     s.playerCtxId = -1;
     s.controlReady = false;
+    s.playerTagged = false;
     s.lastCaptureAt = Date.now();
     const ok: boolean = await SniffHost.reloadPage(s.pageReferer);
     if (!CdpPassiveSniffer.alive(s)) {
@@ -3903,12 +4929,27 @@ export class CdpPassiveSniffer {
       return true;
     }
     if (!ok) {
-      logWarn('旁听：解死结重载失败，本轮仍按无收获计数');
+      logWarn('旁听：解死结重载失败，重新发现播放器后本轮按无收获计数');
+      await CdpPassiveSniffer.discoverPlayer(s);
+      if (CdpPassiveSniffer.alive(s) && s.controlReady) {
+        const sel: PlayerCandidate | null = CdpPassiveSniffer.selectedCandidate(s);
+        if (sel !== null && CdpPassiveSniffer.candidateReady(s, sel)) {
+          const state: string = await CdpPassiveSniffer.controlVideo(s, -1);
+          if (CdpPassiveSniffer.alive(s)) {
+            CdpPassiveSniffer.logControlResult(state);
+          }
+        } else {
+          s.controlReady = false;
+          s.playerCtxId = -1;
+          logWarn('旁听：重发现候选未就绪，不接管，待复评补位');
+        }
+      }
       return false;
     }
     s.reloadBreaks = n;
-    await CdpPassiveSniffer.sleepMs(1500);
-    if (!CdpPassiveSniffer.alive(s)) {
+    await CdpPassiveSniffer.sleepWithinSession(s, 1500);
+    if (!CdpPassiveSniffer.alive(s) ||
+      CdpPassiveSniffer.remainingSessionMs(s) <= 0) {
       return true;
     }
     await CdpPassiveSniffer.preparePlayer(s, true);
@@ -3917,13 +4958,17 @@ export class CdpPassiveSniffer {
 
   /** 扫掠主循环：起播 → 逐段跳播逼取 → 覆盖满或预算耗尽收尾。 */
   private static async runSweep(s: SniffSession): Promise<void> {
+    const deadline: number = s.startedAt + CdpPassiveSniffer.SESSION_MAX_MS;
+    if (!CdpPassiveSniffer.alive(s) || Date.now() >= deadline) {
+      return;
+    }
     // 先给播放器自然缓冲留几秒（页面刚打开时它自己就会先拉一批）
-    await CdpPassiveSniffer.sleepMs(2500);
-    if (!CdpPassiveSniffer.alive(s)) {
+    await CdpPassiveSniffer.sleepWithinSession(s, 2500);
+    if (!CdpPassiveSniffer.alive(s) || Date.now() >= deadline) {
       return;
     }
     await CdpPassiveSniffer.preparePlayer(s, false);
-    if (!CdpPassiveSniffer.alive(s)) {
+    if (!CdpPassiveSniffer.alive(s) || Date.now() >= deadline) {
       return;
     }
     s.lastReevalAt = Date.now();
@@ -3934,28 +4979,50 @@ export class CdpPassiveSniffer {
     if (s.captured === 0 && s.runtimeOk &&
       CdpPassiveSniffer.firstReadyCandidate(s) === null) {
       await CdpPassiveSniffer.waitForPlayerReady(s);
-      if (!CdpPassiveSniffer.alive(s)) {
+      if (!CdpPassiveSniffer.alive(s) || Date.now() >= deadline) {
         return;
       }
       s.lastReevalAt = Date.now();
     }
-    const deadline: number = s.startedAt + CdpPassiveSniffer.SESSION_MAX_MS;
+    if (s.captured === 0 && s.runtimeOk) {
+      const ready: PlayerCandidate | null = CdpPassiveSniffer.firstReadyCandidate(s);
+      const sel: PlayerCandidate | null = CdpPassiveSniffer.selectedCandidate(s);
+      if (ready !== null && ready !== sel &&
+        (sel === null || !CdpPassiveSniffer.candidateReady(s, sel)) &&
+        !(ready.ctxId === s.playerCtxId && ready.videoIndex === s.playerVideoIndex)) {
+        await CdpPassiveSniffer.selectAndControl(s, ready, '就绪候选');
+        if (!CdpPassiveSniffer.alive(s) || Date.now() >= deadline) {
+          return;
+        }
+      }
+    }
     let failedSeeks: number = 0;
+    let lastFailedTarget: number = -1;
+    let capturedAtLastFail: number = 0;
     while (CdpPassiveSniffer.alive(s) && s.covered.size < s.total && Date.now() < deadline) {
       // r528 持续复评：首片之前按周期重枚举候选，真播放器晚就绪/更优
       // 候选出现时中途切换（半载入时周期放宽，见 reevalIntervalMs）
-      if (s.captured === 0 &&
+      if ((s.captured === 0 || !s.controlReady) &&
         Date.now() - s.lastReevalAt >= CdpPassiveSniffer.reevalIntervalMs(s)) {
         await CdpPassiveSniffer.reEvaluate(s);
-        if (!CdpPassiveSniffer.alive(s)) {
+        if (!CdpPassiveSniffer.alive(s) || Date.now() >= deadline) {
           return;
         }
       }
       let target: number = -1;
-      for (let i: number = 0; i < s.total; i++) {
+      const scanFrom: number = s.sweepScanHint < s.total ? s.sweepScanHint : 0;
+      for (let i: number = scanFrom; i < s.total; i++) {
         if (!s.covered.has(i)) {
           target = i;
           break;
+        }
+      }
+      if (target < 0) {
+        for (let i: number = 0; i < scanFrom; i++) {
+          if (!s.covered.has(i)) {
+            target = i;
+            break;
+          }
         }
       }
       if (target < 0) {
@@ -3973,17 +5040,23 @@ export class CdpPassiveSniffer {
             `无播放器控制权且 ${Math.round(idleLimit / 1000)} 秒无新分片`, true);
           return;
         }
-        await CdpPassiveSniffer.sleepMs(3000);
+        await CdpPassiveSniffer.sleepWithinSession(s, 3000);
         continue;
       }
       const dur: number = s.durations[target] > 0 ? s.durations[target] : 5;
       const t: number = s.cumStart[target] + Math.min(0.5, dur / 2);
       const beforeCaptured: number = s.captured;
       const state: string = await CdpPassiveSniffer.controlVideo(s, t);
+      if (!CdpPassiveSniffer.alive(s) || Date.now() >= deadline) {
+        return;
+      }
       if (!CdpPassiveSniffer.alive(s)) {
         return;
       }
-      logInfo(`旁听：跳播扫掠 → 第 ${target} 片（t=${t.toFixed(1)}s，播放器 ${state}），覆盖 ${s.covered.size}/${s.total}`);
+      if (state.startsWith('idx=')) {
+        s.sweepScanHint = target + 1;
+      }
+      logInfo(`旁听：跳播扫掠 → 第 ${target} 片（t=${t.toFixed(1)}s，播放器 ${redactLogText(state)}），覆盖 ${s.covered.size}/${s.total}`);
       const seekAtMs: number = Date.now();
       let stallDumped: boolean = false;
       // r528：首片之前且选中候选 duration 仍为 0（疑似假目标）时，本轮
@@ -3993,7 +5066,7 @@ export class CdpPassiveSniffer {
       if (s.captured === 0 && selCand !== null && selCand.duration <= 0) {
         waitMs = Math.min(waitMs, CdpPassiveSniffer.wrongTargetGraceMs(s));
       }
-      const waitEnd: number = Date.now() + waitMs;
+      const waitEnd: number = Math.min(Date.now() + waitMs, deadline);
       while (CdpPassiveSniffer.alive(s) && Date.now() < waitEnd && !s.covered.has(target)) {
         // 播放器顺带缓冲了后面几片也算有收获，不必死等目标片
         if (s.captured - beforeCaptured >= 4) {
@@ -4008,9 +5081,10 @@ export class CdpPassiveSniffer {
             // 诊断失败不影响扫掠
           });
         }
-        await CdpPassiveSniffer.sleepMs(500);
+        await CdpPassiveSniffer.sleepWithinSession(s,
+          Math.min(500, waitEnd - Date.now()));
       }
-      if (!CdpPassiveSniffer.alive(s)) {
+      if (!CdpPassiveSniffer.alive(s) || Date.now() >= deadline) {
         return;
       }
       if (!s.covered.has(target) && s.captured === beforeCaptured) {
@@ -4018,10 +5092,17 @@ export class CdpPassiveSniffer {
         // ——是则换候选、本轮不计无收获（计入三振只会重演 r527 的误杀：
         // 对着广告 video seek 满三轮、真播放器始终没被控制过）
         const switched: boolean = await CdpPassiveSniffer.trySwitchWrongTarget(s);
-        if (!CdpPassiveSniffer.alive(s)) {
+        if (!CdpPassiveSniffer.alive(s) || Date.now() >= deadline) {
           return;
         }
         if (switched) {
+          failedSeeks = 0;
+          lastFailedTarget = -1;
+          continue;
+        }
+        if (s.covered.has(target) || s.captured !== beforeCaptured) {
+          failedSeeks = 0;
+          lastFailedTarget = -1;
           continue;
         }
         // r521 解死结：先分清这轮无收获是不是「目标片已在缓冲里、根本不会
@@ -4031,19 +5112,32 @@ export class CdpPassiveSniffer {
         // 解死结有会话级上限（RELOAD_BREAK_MAX），超限后回到原计数，页面
         // 真坏掉时仍会熔断收场，不会无限重载空转。
         const broke: boolean = await CdpPassiveSniffer.tryReloadBreak(s, target);
-        if (!CdpPassiveSniffer.alive(s)) {
+        if (!CdpPassiveSniffer.alive(s) || Date.now() >= deadline) {
           return;
         }
         if (broke) {
+          failedSeeks = 0;
+          lastFailedTarget = -1;
           continue;
         }
+        if (s.covered.has(target) || s.captured !== beforeCaptured) {
+          failedSeeks = 0;
+          lastFailedTarget = -1;
+          continue;
+        }
+        if (lastFailedTarget >= 0 && s.captured > capturedAtLastFail) {
+          failedSeeks = 0;
+        }
         failedSeeks++;
+        lastFailedTarget = target;
+        capturedAtLastFail = s.captured;
         if (failedSeeks >= 3) {
-          CdpPassiveSniffer.endSession(s, `连续 3 次跳播无收获（卡在第 ${target} 片）`, true);
+          CdpPassiveSniffer.endSession(s, `连续 3 次跳播无收获（最近目标第 ${target} 片）`, true);
           return;
         }
       } else {
         failedSeeks = 0;
+        lastFailedTarget = -1;
       }
     }
     if (!CdpPassiveSniffer.alive(s)) {
@@ -4065,66 +5159,17 @@ export class CdpPassiveSniffer {
         return new ArrayBuffer(0);
       }
       const u8: Uint8Array = new util.Base64Helper().decodeSync(body);
+      if (u8.byteOffset === 0 && u8.byteLength === u8.buffer.byteLength) {
+        return u8.buffer;
+      }
       return u8.buffer.slice(u8.byteOffset, u8.byteOffset + u8.byteLength);
     }
-    const text: string = CdpPassiveSniffer.unescapeJsonString(body);
+    const text: string = unescapeJsonString(body);
     if (text.length === 0) {
       return new ArrayBuffer(0);
     }
     // r569：文本支是 cp1252 解码串，逆映射回原始字节（勿 UTF-8 编码）
     return encodeCp1252Block(text);
-  }
-
-  private static unescapeJsonString(s: string): string {
-    let out: string = '';
-    let i: number = 0;
-    while (i < s.length) {
-      const ch: string = s.charAt(i);
-      if (ch === '\\' && i + 1 < s.length) {
-        const next: string = s.charAt(i + 1);
-        if (next === 'n') {
-          out += '\n';
-          i += 2;
-        } else if (next === 'r') {
-          out += '\r';
-          i += 2;
-        } else if (next === 't') {
-          out += '\t';
-          i += 2;
-        } else if (next === '"') {
-          out += '"';
-          i += 2;
-        } else if (next === '\\') {
-          out += '\\';
-          i += 2;
-        } else if (next === '/') {
-          out += '/';
-          i += 2;
-        } else if (next === 'b') {
-          out += '\b';
-          i += 2;
-        } else if (next === 'f') {
-          out += '\f';
-          i += 2;
-        } else if (next === 'u' && i + 5 < s.length) {
-          const code: number = parseInt(s.substring(i + 2, i + 6), 16);
-          if (!isNaN(code)) {
-            out += String.fromCharCode(code);
-            i += 6;
-          } else {
-            out += next;
-            i += 2;
-          }
-        } else {
-          out += next;
-          i += 2;
-        }
-      } else {
-        out += ch;
-        i += 1;
-      }
-    }
-    return out;
   }
 
   private static extractString(json: string, key: string): string {

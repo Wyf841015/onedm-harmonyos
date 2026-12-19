@@ -17,6 +17,7 @@
  */
 import util from '@ohos.util';
 import fs from '@ohos.file.fs';
+import { writeFully } from '../utils/FsIo';
 
 /** r548：流式处理的原始块大小（字符数）。131072 是 4 的倍数——base64 按
  * 本块长切片时中间块恒 4 字符对齐，padding 只会出现在最后一块。 */
@@ -30,7 +31,8 @@ export function extractString(json: string, key: string): string {
 }
 
 export function extractBool(json: string, key: string): boolean {
-  return json.indexOf('"' + key + '":true') >= 0;
+  // 容忍 JSON 合法空白（"key" : true），旧口径要求冒号后紧接 true 会误判
+  return new RegExp('"' + key + '"\\s*:\\s*true\\b').test(json);
 }
 
 export function unescapeJsonString(s: string): string {
@@ -85,7 +87,8 @@ export function unescapeJsonString(s: string): string {
   return out;
 }
 
-export function decodeBody(body: string, base64Encoded: boolean): ArrayBuffer {
+export function decodeBody(body: string, base64Encoded: boolean,
+  charsetHint: string = ''): ArrayBuffer {
   if (base64Encoded) {
     if (body.length === 0) {
       return new ArrayBuffer(0);
@@ -97,8 +100,30 @@ export function decodeBody(body: string, base64Encoded: boolean): ArrayBuffer {
   if (text.length === 0) {
     return new ArrayBuffer(0);
   }
-  // r569：文本支是 cp1252 解码串，逆映射回原始字节（勿 UTF-8 编码）
+  // 文本支：确认 CP1252 才逆映射；确认 UTF-8/文本类型走 UTF-8；
+  // 无提示时以「含非 CP1252 码点」判定为真文本（见 writeTextBodyBlocks 两遍口径）
+  if (isUtf8Hint(charsetHint) ||
+    (!isCp1252Hint(charsetHint) && hasNonCp1252CodePoint(text))) {
+    const u8: Uint8Array = new util.TextEncoder().encodeInto(text);
+    return u8.buffer.slice(u8.byteOffset, u8.byteOffset + u8.byteLength);
+  }
   return encodeCp1252Block(text);
+}
+
+function isJsonSpace(c: string): boolean {
+  return c === ' ' || c === '\t' || c === '\n' || c === '\r' || c === '\f' || c === '\v';
+}
+
+/** 字符集/正文类型提示是否确认 CP1252（windows-1252/latin1 等） */
+export function isCp1252Hint(hint: string): boolean {
+  const h: string = (hint ?? '').toLowerCase();
+  return h.includes('1252') || h.includes('latin') || h.includes('iso-8859');
+}
+
+/** 字符集/正文类型提示是否确认 UTF-8 文本 */
+export function isUtf8Hint(hint: string): boolean {
+  const h: string = (hint ?? '').toLowerCase();
+  return h.includes('utf-8') || h.includes('utf8');
 }
 
 /**
@@ -111,7 +136,7 @@ export function decodeBody(body: string, base64Encoded: boolean): ArrayBuffer {
  * 全程只移下标、不产出子串——多 MB 正文不再被整体拷一份出来。
  */
 export function findBodyRange(msg: string): number[] {
-  const key: string = '"body":';
+  const key: string = '"body"';
   let from: number = 0;
   while (from < msg.length) {
     const at: number = msg.indexOf(key, from);
@@ -119,13 +144,17 @@ export function findBodyRange(msg: string): number[] {
       return [-1, -1];
     }
     let i: number = at + key.length;
-    while (i < msg.length) {
-      const c: string = msg.charAt(i);
-      if (c === ' ' || c === '\t' || c === '\n' || c === '\r' || c === '\f' || c === '\v') {
-        i++;
-      } else {
-        break;
-      }
+    // 冒号前后都容忍 JSON 合法空白（"body" : "..."）
+    while (i < msg.length && isJsonSpace(msg.charAt(i))) {
+      i++;
+    }
+    if (i >= msg.length || msg.charAt(i) !== ':') {
+      from = at + key.length;
+      continue;
+    }
+    i++;
+    while (i < msg.length && isJsonSpace(msg.charAt(i))) {
+      i++;
     }
     if (i < msg.length && msg.charAt(i) === '"') {
       const start: number = i + 1;
@@ -152,7 +181,7 @@ export function findBodyRange(msg: string): number[] {
  * @Concurrent 函数只能调用 import 进来的函数。 */
 export function writeBodyBlock(fd: number, buf: ArrayBuffer): void {
   try {
-    fs.writeSync(fd, buf);
+    writeFully(fd, buf);
   } catch (e) {
     throw new Error(`落盘失败: ${(e as Error).message}`);
   }
@@ -228,7 +257,16 @@ export function encodeCp1252Block(text: string): ArrayBuffer {
     if (b >= 0) {
       bytes.push(b);
     } else {
-      const u8: Uint8Array = new util.TextEncoder().encodeInto(text.charAt(i));
+      // 非 BMP 字符按完整代理对编码，不拆成两个孤代理
+      let chunk: string = text.charAt(i);
+      if (cp >= 0xD800 && cp <= 0xDBFF && i + 1 < text.length) {
+        const next: number = text.charCodeAt(i + 1);
+        if (next >= 0xDC00 && next <= 0xDFFF) {
+          chunk = text.substring(i, i + 2);
+          i++;
+        }
+      }
+      const u8: Uint8Array = new util.TextEncoder().encodeInto(chunk);
       for (let k: number = 0; k < u8.length; k++) {
         bytes.push(u8[k]);
       }
@@ -294,7 +332,8 @@ export function unescapeBlock(raw: string, isFinal: boolean): string[] {
         segStart = i;
         continue;
       }
-      const code: number = parseInt(raw.slice(i + 2, i + 6), 16);
+      const hex: string = raw.slice(i + 2, i + 6);
+      const code: number = /^[0-9a-fA-F]{4}$/.test(hex) ? parseInt(hex, 16) : NaN;
       if (!isNaN(code)) {
         pieces.push(String.fromCharCode(code));
         i += 6;
@@ -333,4 +372,117 @@ export function unescapeBlock(raw: string, isFinal: boolean): string[] {
     pieces.push(raw.slice(segStart));
   }
   return [pieces.join(''), carry];
+}
+
+/** 文本里是否有 CP1252 逆映射不了的码点（真 UTF-8 文本的标志） */
+export function hasNonCp1252CodePoint(text: string): boolean {
+  for (let i: number = 0; i < text.length; i++) {
+    if (cp1252ByteForCodePoint(text.charCodeAt(i)) === -1) {
+      return true;
+    }
+  }
+  return false;
+}
+
+/**
+ * base64 正文分块写盘：逐块 unescape、去空白、按 4 字符对齐解码，
+ * 尾部不足 4 的残段结转；最终余 1 字符判截断抛错。返回写入字节数。
+ */
+export function writeBase64BodyBlocks(msg: string, start: number, end: number,
+  fd: number): number {
+  let bytes: number = 0;
+  let pos: number = start;
+  let rawCarry: string = '';
+  let pending: string = '';
+  while (true) {
+    const hasRaw: boolean = pos < end;
+    const blockEnd: number = hasRaw ? Math.min(pos + BODY_BLOCK_CHARS, end) : pos;
+    const rawBlock: string = rawCarry + (hasRaw ? msg.substring(pos, blockEnd) : '');
+    const isFinal: boolean = blockEnd >= end;
+    const parts: string[] = unescapeBlock(rawBlock, isFinal);
+    rawCarry = parts[1];
+    pending += parts[0].replace(/[ \t\r\n]/g, '');
+    const take: number = isFinal ? pending.length : pending.length - (pending.length % 4);
+    if (take > 0) {
+      if (isFinal && pending.length % 4 === 1) {
+        throw new Error('base64 正文截断（末段余 1 字符）');
+      }
+      const buf: ArrayBuffer = decodeBase64Block(pending.substring(0, take));
+      writeBodyBlock(fd, buf);
+      bytes += buf.byteLength;
+      pending = pending.substring(take);
+    } else if (isFinal && pending.length % 4 === 1) {
+      throw new Error('base64 正文截断（末段余 1 字符）');
+    }
+    pos = blockEnd;
+    if (isFinal) {
+      break;
+    }
+  }
+  return bytes;
+}
+
+/**
+ * 文本正文分块写盘（两遍）：第一遍只扫描判定编码——含非 CP1252 码点
+ * 即真文本、整段 UTF-8 编码；全可逆映射才按 CP1252 逆映射回原始字节
+ * （二进制分片的口径）。charsetHint 确认字符集时跳过启发式：
+ * utf-8 提示整段 UTF-8、cp1252 提示整段逆映射（é/€ 等单字节误写由此收口，
+ * 调用方传响应 charset/content-type）。跨块代理对尾部结转不拆。返回字节数。
+ */
+export function writeTextBodyBlocks(msg: string, start: number, end: number,
+  fd: number, charsetHint: string = ''): number {
+  let useUtf8: boolean = isUtf8Hint(charsetHint);
+  const confirmedCp1252: boolean = isCp1252Hint(charsetHint);
+  let bytes: number = 0;
+  const encoder: util.TextEncoder = new util.TextEncoder();
+  for (let pass: number = 0; pass < 2; pass++) {
+    if (pass === 0 && (useUtf8 || confirmedCp1252)) {
+      continue;
+    }
+    let pos: number = start;
+    let rawCarry: string = '';
+    let textCarry: string = '';
+    while (true) {
+      const hasRaw: boolean = pos < end;
+      const blockEnd: number = hasRaw ? Math.min(pos + BODY_BLOCK_CHARS, end) : pos;
+      const rawBlock: string = rawCarry + (hasRaw ? msg.substring(pos, blockEnd) : '');
+      const isFinal: boolean = blockEnd >= end;
+      const parts: string[] = unescapeBlock(rawBlock, isFinal);
+      rawCarry = parts[1];
+      let text: string = parts[0];
+      if (pass === 0) {
+        if (!useUtf8 && hasNonCp1252CodePoint(text)) {
+          useUtf8 = true;
+        }
+      } else {
+        if (useUtf8) {
+          text = textCarry + text;
+          textCarry = '';
+          if (!isFinal && text.length > 0) {
+            const last: number = text.charCodeAt(text.length - 1);
+            if (last >= 0xD800 && last <= 0xDBFF) {
+              textCarry = text.charAt(text.length - 1);
+              text = text.substring(0, text.length - 1);
+            }
+          }
+        }
+        if (text.length > 0) {
+          let buf: ArrayBuffer;
+          if (useUtf8) {
+            const u8: Uint8Array = encoder.encodeInto(text);
+            buf = u8.buffer.slice(u8.byteOffset, u8.byteOffset + u8.byteLength);
+          } else {
+            buf = encodeCp1252Block(text);
+          }
+          writeBodyBlock(fd, buf);
+          bytes += buf.byteLength;
+        }
+      }
+      pos = blockEnd;
+      if (isFinal) {
+        break;
+      }
+    }
+  }
+  return bytes;
 }

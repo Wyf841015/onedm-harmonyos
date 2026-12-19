@@ -200,7 +200,15 @@ export struct VideoPlayer {
 
   /** r619：保存进度（节流由调用方控制）。接近结尾/过短清记录 */
   private saveProgress(force: boolean): void {
-    if (this.duration < 30 || this.currentTime < 5) {
+    if (this.duration < 30) {
+      return;
+    }
+    if (this.currentTime < 5) {
+      // r751：强制保存（退出/暂停/切集）时已回退到开头，清旧续播记录，
+      // 下次不再跳回此前位置；非强制的节流保存不误清（初始化阶段）
+      if (force) {
+        PlaybackProgressStore.getInstance().clear(this.filePath);
+      }
       return;
     }
     const now: number = Date.now();
@@ -217,6 +225,8 @@ export struct VideoPlayer {
   }
 
   aboutToDisappear(): void {
+    this.closing = false;
+    AppStorage.setOrCreate<boolean>('videoPlayerClosing', false);
     this.saveProgress(true);
     this.clearHideTimer();
     this.stopRewind();
@@ -365,6 +375,9 @@ export struct VideoPlayer {
       return;
     }
     this.closing = true;
+    // r751：关闭中标志供宿主 onBackPressed 消费返回，避免等待方向恢复
+    // 期间系统返回再弹一页（与下方 pop 双重退栈）
+    AppStorage.setOrCreate<boolean>('videoPlayerClosing', true);
     AppStorage.setOrCreate<boolean>('videoPlayerFullscreen', false);
     if (this.isFullscreen) {
       this.isFullscreen = false;
@@ -378,6 +391,7 @@ export struct VideoPlayer {
       }
     }
     NavStore.pop();
+    AppStorage.setOrCreate<boolean>('videoPlayerClosing', false);
   }
 
   /** r296：锁屏切换。锁定：停掉进行中的长按快进/快退与隐藏计时（栏由渲染条件全隐）；解锁：控制层重现并重新计时 */

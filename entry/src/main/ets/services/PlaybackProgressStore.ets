@@ -49,11 +49,6 @@ export class PlaybackProgressStore {
     if (p.startsWith('file://')) {
       p = p.substring('file://'.length);
     }
-    try {
-      p = decodeURIComponent(p);
-    } catch (e) {
-      // 非法转义保持原样
-    }
     return p;
   }
 
@@ -68,38 +63,61 @@ export class PlaybackProgressStore {
       return;
     }
     if (this.loading) {
-      return this.loading;
+      await this.loading;
+      return;
     }
     this.loading = this.doInit(context);
-    return this.loading;
+    try {
+      await this.loading;
+    } finally {
+      this.loading = null;
+    }
   }
 
+  // r751：局部集合解析并逐项校验，全部成功后统一提交；失败保留原有
+  // 数据且 loaded 保持 false（persist 不会覆盖存量），下次 init 可重试
   private async doInit(context: Context): Promise<void> {
     try {
-      this.prefs = await preferences.getPreferences(context, PREFS_NAME);
-      const text: string = (await this.prefs.get(PREFS_KEY, '[]')) as string;
-      const arr: Object = JSON.parse(text) as Object;
-      if (Array.isArray(arr)) {
-        const list: PlaybackProgressEntry[] = [];
-        for (const o of arr as Array<Record<string, string | number>>) {
-          const key: string = (o.key ?? '') as string;
-          const pos: number = (o.positionMs ?? 0) as number;
-          if (key.length > 0 && pos > 0) {
-            list.push({
-              key: key,
-              name: (o.name ?? '') as string,
-              positionMs: pos,
-              durationMs: (o.durationMs ?? 0) as number,
-              updatedAt: (o.updatedAt ?? 0) as number
-            });
-          }
-        }
-        this.entries = list;
+      const prefs: preferences.Preferences =
+        await preferences.getPreferences(context, PREFS_NAME);
+      const text: preferences.ValueType = await prefs.get(PREFS_KEY, '[]');
+      if (typeof text !== 'string') {
+        throw new Error('播放进度存储类型异常');
       }
+      const arr: PlaybackProgressEntry[] =
+        JSON.parse(text) as PlaybackProgressEntry[];
+      if (!Array.isArray(arr)) {
+        throw new Error('播放进度不是数组');
+      }
+      const list: PlaybackProgressEntry[] = [];
+      for (const o of arr) {
+        if (o === null || typeof o !== 'object' || Array.isArray(o) ||
+          typeof o.key !== 'string' || o.key.length === 0 ||
+          typeof o.positionMs !== 'number' || !Number.isFinite(o.positionMs) ||
+          (o.name !== undefined && typeof o.name !== 'string') ||
+          (o.durationMs !== undefined &&
+            (typeof o.durationMs !== 'number' || !Number.isFinite(o.durationMs))) ||
+          (o.updatedAt !== undefined &&
+            (typeof o.updatedAt !== 'number' || !Number.isFinite(o.updatedAt)))) {
+          throw new Error('播放进度条目格式异常');
+        }
+        if (o.positionMs > 0) {
+          list.push({
+            key: o.key,
+            name: o.name ?? '',
+            positionMs: o.positionMs,
+            durationMs: o.durationMs ?? 0,
+            updatedAt: o.updatedAt ?? 0
+          });
+        }
+      }
+      this.entries = list;
+      this.prefs = prefs;
+      this.loaded = true;
     } catch (e) {
-      this.entries = [];
+      logInfo(`播放进度：初始化失败: ${(e as Error).message}`);
+      return;
     }
-    this.loaded = true;
     logInfo(`播放进度：已载入 ${this.entries.length} 条续播记录`);
   }
 
@@ -163,48 +181,24 @@ export class PlaybackProgressStore {
     this.persist();
   }
 
-  /** 593修复第6批C：优先精确匹配路径，仅在路径未命中且同名唯一时兜底删除 */
+  /** r751：只按规范化路径精确删除一条；同名兜底只用于 lookup，
+   * 删除不猜同名，避免完播一个视频清掉其它目录同名视频的进度 */
   clear(path: string): void {
     if (!this.loaded) {
       return;
     }
-
     const key: string = PlaybackProgressStore.normalizeKey(path);
-    const name: string = PlaybackProgressStore.baseName(path);
-    let exactIndex: number = -1;
-    let nameIndex: number = -1;
-    let nameCount: number = 0;
-
-    for (let i: number = 0; i < this.entries.length; i++) {
-      const entry: PlaybackProgressEntry = this.entries[i];
-
-      // 593修复第6批C：精确路径命中优先，只删除命中的一条记录
-      if (entry.key === key) {
-        exactIndex = i;
-        break;
-      }
-
-      if (name.length > 0 && entry.name === name) {
-        nameIndex = i;
-        nameCount++;
-      }
-    }
-
-    // 593修复第6批C：同名多条存在歧义，无精确命中时禁止删除
-    const removeIndex: number = exactIndex >= 0
-      ? exactIndex
-      : (nameCount === 1 ? nameIndex : -1);
-
-    if (removeIndex < 0) {
+    const idx: number = this.entries.findIndex((e) => e.key === key);
+    if (idx < 0) {
       return;
     }
-
-    this.entries.splice(removeIndex, 1);
+    this.entries.splice(idx, 1);
     this.persist();
   }
 
   private persist(): void {
-    if (!this.prefs) {
+    // r751：未加载成功时禁止覆盖存量
+    if (!this.loaded || !this.prefs) {
       return;
     }
     const prefs: preferences.Preferences = this.prefs;

@@ -8,6 +8,7 @@
 import fs from '@ohos.file.fs';
 import util from '@ohos.util';
 import { cp1252ByteForCodePoint } from './SniffBodyCodec';
+import { writeFully } from '../utils/FsIo';
 /** 修复任务回传：detected=false 时其余字段无意义。 */
 export interface TsRepairResult {
   detected: boolean;
@@ -28,6 +29,81 @@ export interface RepairFileResult {
   stats: number[];
   regionLog: string;
   err: string;
+}
+
+let repairTempCounter: number = 0;
+
+/** 路径规范化（仅词法层）：统一斜杠、折叠重复斜杠与 ./.. 段，供同文件判定 */
+function normalizeFilePath(path: string): string {
+  const unified: string = path.trim().replace(/\\/g, '/').replace(/\/+/g, '/');
+  const absolute: boolean = unified.startsWith('/');
+  const parts: string[] = [];
+  for (const seg of unified.split('/')) {
+    if (seg.length === 0 || seg === '.') {
+      continue;
+    }
+    if (seg === '..') {
+      if (parts.length > 0 && parts[parts.length - 1] !== '..') {
+        parts.pop();
+      } else if (!absolute) {
+        parts.push(seg);
+      }
+      continue;
+    }
+    parts.push(seg);
+  }
+  return (absolute ? '/' : '') + parts.join('/');
+}
+
+/** 源/目标是否同一文件：规范化路径相等，或 inode 相同（硬链接/别名路径） */
+function sameFilePath(a: string, b: string): boolean {
+  if (normalizeFilePath(a) === normalizeFilePath(b)) {
+    return true;
+  }
+  try {
+    const inoA: bigint = fs.statSync(a).ino;
+    const inoB: bigint = fs.statSync(b).ino;
+    return inoA !== BigInt(0) && inoA === inoB;
+  } catch (e) {
+    return false;
+  }
+}
+
+/** 在目标同目录生成不冲突的修复临时文件路径（原子提交用） */
+function makeRepairTempPath(dstPath: string): string {
+  for (let attempt: number = 0; attempt < 32; attempt++) {
+    repairTempCounter++;
+    const candidate: string = `${dstPath}.repair_${Date.now()}_${repairTempCounter}.tmp`;
+    try {
+      fs.statSync(candidate);
+    } catch (e) {
+      return candidate;
+    }
+  }
+  throw new Error('生成修复临时文件路径失败：连续 32 次未找到可用路径');
+}
+
+/** 校验临时文件长度后原子替换目标文件 */
+function commitRepairTempFile(tmpPath: string, dstPath: string, expectedBytes: number): void {
+  const actual: number = fs.statSync(tmpPath).size;
+  if (actual !== expectedBytes) {
+    throw new Error(`TS 临时文件长度不符: 实际 ${actual}，预期 ${expectedBytes}`);
+  }
+  fs.renameSync(tmpPath, dstPath);
+}
+
+/** 按区域表计算修复输出的预期总字节数 */
+function expectedRepairBytes(regTypes: number[], regStarts: number[],
+  regEnds: number[], regEmitLens: number[]): number {
+  let total: number = 0;
+  for (let i: number = 0; i < regTypes.length; i++) {
+    if (regTypes[i] === 0) {
+      total += regEnds[i] - regStarts[i];
+    } else if (regTypes[i] === 1) {
+      total += regEmitLens[i];
+    }
+  }
+  return total;
 }
 
 
@@ -119,31 +195,59 @@ export function findTsSyncCandidatesImpl(path: string): number[] {
   return picked;
 }
 
-/** 把 srcPath 从 offset 起流式复制到 dstPath（裁坏头用，1MB 分块）。 */
+/** 把 srcPath 从 offset 起流式复制到 dstPath（裁坏头用，1MB 分块）。
+ * 完整写循环防短写；失败删除残缺目标，不留半成品冒充成功。 */
 export function copyFromOffsetImpl(srcPath: string, offset: number, dstPath: string): boolean {
+  if (!Number.isFinite(offset) || !Number.isInteger(offset) || offset < 0) {
+    return false;
+  }
+  let src: fs.File | null = null;
+  let dst: fs.File | null = null;
   try {
-    const src: fs.File = fs.openSync(srcPath, fs.OpenMode.READ_ONLY);
-    const dst: fs.File = fs.openSync(dstPath,
-      fs.OpenMode.CREATE | fs.OpenMode.READ_WRITE | fs.OpenMode.TRUNC);
+    const size: number = fs.statSync(srcPath).size;
+    if (offset > size) {
+      return false;
+    }
+    src = fs.openSync(srcPath, fs.OpenMode.READ_ONLY);
     try {
-      // r571：offset 定点读（旧口径顺序跳读坏头，offset 大时白读一遍）
+      dst = fs.openSync(dstPath,
+        fs.OpenMode.CREATE | fs.OpenMode.READ_WRITE | fs.OpenMode.TRUNC);
       let pos: number = offset;
-      while (true) {
-        const chunk: ArrayBuffer = new ArrayBuffer(1024 * 1024);
-        const read: number = fs.readSync(src.fd, chunk, { offset: pos, length: chunk.byteLength });
+      while (pos < size) {
+        const want: number = Math.min(1024 * 1024, size - pos);
+        const chunk: ArrayBuffer = new ArrayBuffer(want);
+        const read: number = fs.readSync(src.fd, chunk, { offset: pos, length: want });
         if (read <= 0) {
-          break;
+          throw new Error(`TS 裁头复制提前 EOF: ${pos}/${size}`);
         }
-        fs.writeSync(dst.fd, new Uint8Array(chunk, 0, read).buffer);
+        writeFully(dst.fd, chunk, read);
         pos += read;
       }
       return true;
     } finally {
-      fs.closeSync(src);
-      fs.closeSync(dst);
+      if (dst !== null) {
+        try {
+          fs.closeSync(dst);
+        } catch (e) {
+          // 忽略
+        }
+      }
     }
   } catch (e) {
+    try {
+      fs.unlinkSync(dstPath);
+    } catch (err) {
+      // 目标可能尚未创建
+    }
     return false;
+  } finally {
+    if (src !== null) {
+      try {
+        fs.closeSync(src);
+      } catch (e) {
+        // 忽略
+      }
+    }
   }
 }
 
@@ -158,6 +262,10 @@ export function detectTextRoundTripDensity(path: string, size: number): number {
   let maxDensity: number = 0;
   for (const off of offsets) {
     const data: Uint8Array = readRangeImpl(path, off, sampleLen);
+    const expected: number = Math.min(sampleLen, Math.max(0, size - off));
+    if (data.length < expected) {
+      throw new Error(`TS 损坏检测采样读取不完整: offset=${off} got=${data.length}/${expected}`);
+    }
     if (data.length < 1024) {
       continue;
     }
@@ -343,14 +451,21 @@ export function repairTextRoundTripFileImpl(srcPath: string, dstPath: string,
           reader.ensure(breakPos + 8192);
           let bestB: number = -1;
           let bestScore: number = 0;
+          let bestOut: number = 0;
           for (let b: number = Math.max(0, ok - 8); b <= ok; b++) {
-            const score: number = decodeTrialScore(reader, b * 188);
-            if (score > bestScore) {
-              bestScore = score;
+            const info: number[] = decodeTrialInfo(reader, b * 188);
+            if (info[0] > bestScore) {
+              bestScore = info[0];
+              bestOut = info[1];
               bestB = b;
             }
           }
-          if (bestB >= 0 && bestScore >= 4) {
+          // 短损坏尾段（干净区后仅 1~3 个损坏包）试解码凑不满 4 次同步命中：
+          // 按实际解码出的完整包数定阈值，全部完整包同步命中即认分界，
+          // 不再把以 0x47 开头的膨胀包按干净包复制导致错位
+          const decodedPackets: number = Math.floor(bestOut / 188);
+          const requiredScore: number = Math.min(4, decodedPackets);
+          if (bestB >= 0 && requiredScore > 0 && bestScore >= requiredScore) {
             regionEnd = reader.absPos() + bestB * 188;
             reader.advance(bestB * 188);
           } else {
@@ -417,35 +532,38 @@ export function repairTextRoundTripFileImpl(srcPath: string, dstPath: string,
         let adjStart: number = start;
         let adjEnd: number = end;
         if (!(rate >= 0.99 && v[0] >= 188)) {
-          let bestRate: number = rate;
-          let bestV: number[] = v;
+          // 微调候选先用有限窗口筛选边界（整区最多 17 次全量解码太贵），
+          // 只对窗口评分最优的候选做整区校验；小区域窗口即整区，结果不变
+          let bestWindowRate: number = rate;
           let bestS: number = start;
           let bestE: number = end;
           for (let d: number = 1; d <= 8 && start + d < end; d++) {
-            const vv: number[] = validateCorruptRegion(srcFile.fd, start + d, end);
+            const vv: number[] = validateCorruptRegionWindow(srcFile.fd, start + d, end);
             const rr: number = vv[2] > 0 ? vv[1] / vv[2] : 0;
-            if (rr > bestRate) {
-              bestRate = rr;
-              bestV = vv;
+            if (rr > bestWindowRate) {
+              bestWindowRate = rr;
               bestS = start + d;
               bestE = end;
             }
           }
           for (let d: number = 1; d <= 8 && end - d > start; d++) {
-            const vv: number[] = validateCorruptRegion(srcFile.fd, start, end - d);
+            const vv: number[] = validateCorruptRegionWindow(srcFile.fd, start, end - d);
             const rr: number = vv[2] > 0 ? vv[1] / vv[2] : 0;
-            if (rr > bestRate) {
-              bestRate = rr;
-              bestV = vv;
+            if (rr > bestWindowRate) {
+              bestWindowRate = rr;
               bestS = start;
               bestE = end - d;
             }
           }
-          if (bestRate >= 0.99 && bestV[0] >= 188) {
-            v = bestV;
-            rate = bestRate;
-            adjStart = bestS;
-            adjEnd = bestE;
+          if ((bestS !== start || bestE !== end) && bestWindowRate >= 0.99) {
+            const fullV: number[] = validateCorruptRegion(srcFile.fd, bestS, bestE);
+            const fullRate: number = fullV[2] > 0 ? fullV[1] / fullV[2] : 0;
+            if (fullRate >= 0.99 && fullV[0] >= 188) {
+              v = fullV;
+              rate = fullRate;
+              adjStart = bestS;
+              adjEnd = bestE;
+            }
           }
         }
         if (rate >= 0.99 && v[0] >= 188) {
@@ -454,6 +572,8 @@ export function repairTextRoundTripFileImpl(srcPath: string, dstPath: string,
           regStarts[idx] = adjStart;
           regEnds[idx] = adjEnd;
           regEmitLens[idx] = Math.floor(v[0] / 188) * 188;
+          // 解码截断丢弃的尾部（不足一包）计入跳过统计，不绕过 skipLimit
+          noteSkip(adjEnd, v[0] - regEmitLens[idx]);
           invalidBytes += v[3];
         } else {
           regTypes[idx] = 2;
@@ -538,9 +658,14 @@ function cleanRunAt(reader: TsRegionReader, base: number, maxRun: number): numbe
 
 /** 试解码评分：从原始偏移 base 解码前 6 包，数 188 对齐同步命中。 */
 function decodeTrialScore(reader: TsRegionReader, base: number): number {
+  return decodeTrialInfo(reader, base)[0];
+}
+
+/** 试解码信息：[同步命中数, 解码字节数]（短尾段按完整包数定阈值用） */
+function decodeTrialInfo(reader: TsRegionReader, base: number): number[] {
   const avail: number = reader.avail() - base;
   if (avail <= 0) {
-    return 0;
+    return [0, 0];
   }
   const take: number = Math.min(avail, 188 * 6 * 2);
   const slice: Uint8Array = reader.buf.slice(reader.start + base,
@@ -563,26 +688,38 @@ function decodeTrialScore(reader: TsRegionReader, base: number): number {
     }
     out++;
   }
-  return hits;
+  return [hits, out];
 }
 
-/** 整区校验：流式解码计数，返回 [解码字节数, 同步命中, 包数, 无效字节]。 */
+/** 整区校验：流式解码计数，返回 [解码字节数, 同步命中, 包数, 无效字节]。
+ * 同步命中只在完整包解码完成后累计，末尾残包不计，同步率不超 100%。 */
 function validateCorruptRegion(fd: number, start: number, end: number): number[] {
+  return validateCorruptRegionRange(fd, start, end, end);
+}
+
+/** 有限窗口校验（微调边界筛选）：只解码前 188*1024 字节定候选优劣 */
+function validateCorruptRegionWindow(fd: number, start: number, end: number): number[] {
+  return validateCorruptRegionRange(fd, start, end, Math.min(end, start + 188 * 1024));
+}
+
+function validateCorruptRegionRange(fd: number, start: number, end: number,
+  decodeEnd: number): number[] {
   const decoder: util.TextDecoder = new util.TextDecoder();
   let pos: number = start;
   let out: number = 0;
   let hits: number = 0;
   let invalid: number = 0;
-  while (pos < end) {
-    const want: number = Math.min(1024 * 1024, end - pos);
+  let packetSync: boolean = false;
+  while (pos < decodeEnd) {
+    const want: number = Math.min(1024 * 1024, decodeEnd - pos);
     const chunk: ArrayBuffer = new ArrayBuffer(want);
     const read: number = fs.readSync(fd, chunk, { offset: pos, length: want });
     if (read <= 0) {
-      break;
+      throw new Error(`TS 修复校验提前 EOF: ${pos}/${end}`);
     }
     pos += read;
     const text: string = decoder.decodeToString(new Uint8Array(chunk, 0, read),
-      { stream: pos < end });
+      { stream: pos < decodeEnd });
     for (let i: number = 0; i < text.length; i++) {
       let cp: number = text.charCodeAt(i);
       if (cp >= 0xD800 && cp <= 0xDBFF && i + 1 < text.length) {
@@ -594,90 +731,126 @@ function validateCorruptRegion(fd: number, start: number, end: number): number[]
         b = 0;
         invalid++;
       }
-      if (out % 188 === 0 && b === 0x47) {
-        hits++;
+      if (out % 188 === 0) {
+        packetSync = b === 0x47;
       }
       out++;
+      if (out % 188 === 0 && packetSync) {
+        hits++;
+      }
     }
   }
   return [out, hits, Math.floor(out / 188), invalid];
 }
 
-/** 第二遍输出：干净区整段复制，损坏区整区流式解码写出 emitLen 字节。 */
+/** 第二遍输出：干净区整段复制，损坏区整区流式解码写出 emitLen 字节。
+ * 先写同目录临时文件，完整写循环 + 输出长度校验后原子替换目标；
+ * 提前 EOF/长度不符直接抛错并清理临时文件，不留截断成品。 */
 function emitRepairedFile(srcPath: string, dstPath: string, regTypes: number[],
   regStarts: number[], regEnds: number[], regEmitLens: number[]): void {
-  const src: fs.File = fs.openSync(srcPath, fs.OpenMode.READ_ONLY);
-  const dst: fs.File = fs.openSync(dstPath,
-    fs.OpenMode.CREATE | fs.OpenMode.READ_WRITE | fs.OpenMode.TRUNC);
+  if (sameFilePath(srcPath, dstPath)) {
+    throw new Error('源文件与目标文件相同，禁止输出。');
+  }
+  const expected: number = expectedRepairBytes(regTypes, regStarts, regEnds, regEmitLens);
+  if (expected < 188) {
+    throw new Error('TS 修复输出为空或不足一个完整 TS 包，已放弃');
+  }
+  const tmpPath: string = makeRepairTempPath(dstPath);
+  let written: number = 0;
   try {
-    for (let idx: number = 0; idx < regTypes.length; idx++) {
-      if (regTypes[idx] === 0) {
-        let pos: number = regStarts[idx];
-        while (pos < regEnds[idx]) {
-          const want: number = Math.min(1024 * 1024, regEnds[idx] - pos);
-          const chunk: ArrayBuffer = new ArrayBuffer(want);
-          const read: number = fs.readSync(src.fd, chunk,
-            { offset: pos, length: want });
-          if (read <= 0) {
-            break;
+    const src: fs.File = fs.openSync(srcPath, fs.OpenMode.READ_ONLY);
+    try {
+      const dst: fs.File = fs.openSync(tmpPath,
+        fs.OpenMode.CREATE | fs.OpenMode.READ_WRITE | fs.OpenMode.TRUNC);
+      try {
+        for (let idx: number = 0; idx < regTypes.length; idx++) {
+          if (regTypes[idx] === 0) {
+            let pos: number = regStarts[idx];
+            while (pos < regEnds[idx]) {
+              const want: number = Math.min(1024 * 1024, regEnds[idx] - pos);
+              const chunk: ArrayBuffer = new ArrayBuffer(want);
+              const read: number = fs.readSync(src.fd, chunk,
+                { offset: pos, length: want });
+              if (read <= 0) {
+                throw new Error(`TS 修复输出提前 EOF（干净区）: ${pos}/${regEnds[idx]}`);
+              }
+              writeFully(dst.fd, chunk, read);
+              written += read;
+              pos += read;
+            }
+          } else if (regTypes[idx] === 1) {
+            const decoder: util.TextDecoder = new util.TextDecoder();
+            const outBuf: Uint8Array = new Uint8Array(1024 * 1024);
+            let pos: number = regStarts[idx];
+            let emitted: number = 0;
+            while (pos < regEnds[idx] && emitted < regEmitLens[idx]) {
+              const want: number = Math.min(1024 * 1024, regEnds[idx] - pos);
+              const chunk: ArrayBuffer = new ArrayBuffer(want);
+              const read: number = fs.readSync(src.fd, chunk,
+                { offset: pos, length: want });
+              if (read <= 0) {
+                throw new Error(`TS 修复输出提前 EOF（修复区）: ${pos}/${regEnds[idx]}`);
+              }
+              pos += read;
+              const text: string = decoder.decodeToString(
+                new Uint8Array(chunk, 0, read), { stream: pos < regEnds[idx] });
+              let n: number = 0;
+              for (let i: number = 0; i < text.length &&
+                emitted + n < regEmitLens[idx]; i++) {
+                let cp: number = text.charCodeAt(i);
+                if (cp >= 0xD800 && cp <= 0xDBFF && i + 1 < text.length) {
+                  i++;
+                  cp = 0x10000;
+                }
+                let b: number = cp1252ByteForCodePoint(cp);
+                if (b < 0) {
+                  b = 0;
+                }
+                outBuf[n] = b;
+                n++;
+                if (n >= outBuf.length) {
+                  writeFully(dst.fd, outBuf.buffer as ArrayBuffer, n);
+                  emitted += n;
+                  written += n;
+                  n = 0;
+                }
+              }
+              if (n > 0) {
+                writeFully(dst.fd, outBuf.buffer as ArrayBuffer, n);
+                emitted += n;
+                written += n;
+              }
+            }
+            if (emitted < regEmitLens[idx]) {
+              throw new Error(`TS 修复输出提前 EOF（修复区）: ${emitted}/${regEmitLens[idx]}`);
+            }
           }
-          fs.writeSync(dst.fd, chunk, { length: read });
-          pos += read;
         }
-      } else if (regTypes[idx] === 1) {
-        const decoder: util.TextDecoder = new util.TextDecoder();
-        const outBuf: Uint8Array = new Uint8Array(1024 * 1024);
-        let pos: number = regStarts[idx];
-        let emitted: number = 0;
-        while (pos < regEnds[idx] && emitted < regEmitLens[idx]) {
-          const want: number = Math.min(1024 * 1024, regEnds[idx] - pos);
-          const chunk: ArrayBuffer = new ArrayBuffer(want);
-          const read: number = fs.readSync(src.fd, chunk,
-            { offset: pos, length: want });
-          if (read <= 0) {
-            break;
-          }
-          pos += read;
-          const text: string = decoder.decodeToString(
-            new Uint8Array(chunk, 0, read), { stream: pos < regEnds[idx] });
-          let n: number = 0;
-          for (let i: number = 0; i < text.length &&
-            emitted + n < regEmitLens[idx]; i++) {
-            let cp: number = text.charCodeAt(i);
-            if (cp >= 0xD800 && cp <= 0xDBFF && i + 1 < text.length) {
-              i++;
-              cp = 0x10000;
-            }
-            let b: number = cp1252ByteForCodePoint(cp);
-            if (b < 0) {
-              b = 0;
-            }
-            outBuf[n] = b;
-            n++;
-            if (n >= outBuf.length) {
-              fs.writeSync(dst.fd, outBuf.buffer, { length: n });
-              emitted += n;
-              n = 0;
-            }
-          }
-          if (n > 0) {
-            fs.writeSync(dst.fd, outBuf.buffer, { length: n });
-            emitted += n;
-          }
+      } finally {
+        try {
+          fs.closeSync(dst);
+        } catch (e) {
+          // 忽略
         }
       }
+    } finally {
+      try {
+        fs.closeSync(src);
+      } catch (e) {
+        // 忽略
+      }
     }
-  } finally {
+    if (written !== expected) {
+      throw new Error(`TS 修复输出长度不符: 已写 ${written}，预期 ${expected}`);
+    }
+    commitRepairTempFile(tmpPath, dstPath, expected);
+  } catch (e) {
     try {
-      fs.closeSync(src);
-    } catch (e) {
-      // 忽略
+      fs.unlinkSync(tmpPath);
+    } catch (err) {
+      // 临时文件可能尚未创建或已提交
     }
-    try {
-      fs.closeSync(dst);
-    } catch (e) {
-      // 忽略
-    }
+    throw e as Error;
   }
 }
 

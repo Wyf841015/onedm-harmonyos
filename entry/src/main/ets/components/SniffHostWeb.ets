@@ -27,12 +27,12 @@ import { logInfo, logWarn } from '../utils/Logger';
  * 的 HOST_FETCH_SCRIPT 注入，回调名与浏览器页一致（JSInterface）。
  */
 class SniffHostJsBridge {
-  onWebFetchChunk(id: number, b64: string, isLast: boolean): void {
-    WebViewFetcher.onWebFetchChunk(id, b64, isLast);
+  onWebFetchChunk(id: number, token: string, b64: string, isLast: boolean): void {
+    WebViewFetcher.onWebFetchChunk(id, token, b64, isLast);
   }
 
-  onWebFetchError(id: number, msg: string): void {
-    WebViewFetcher.onWebFetchError(id, msg);
+  onWebFetchError(id: number, token: string, msg: string): void {
+    WebViewFetcher.onWebFetchError(id, token, msg);
   }
 }
 
@@ -88,10 +88,31 @@ export struct SniffHostWeb {
         }
         SniffHost.setController(this.controller, this.slot);
       })
+      .onPageBegin((event: OnPageBeginEvent) => {
+        if (!SniffHost.isActiveController(this.controller)) {
+          return;
+        }
+        try {
+          SniffHost.onHostPageBegin(this.controller, event.url);
+        } catch (e) {
+          // 回调读不到也不阻塞
+        }
+      })
+      .onProgressChange((event: OnProgressChangeEvent) => {
+        if (!SniffHost.isActiveController(this.controller)) {
+          return;
+        }
+        try {
+          SniffHost.onHostProgress(this.controller, this.controller.getUrl(),
+            event.newProgress);
+        } catch (e) {
+          // 回调读不到也不阻塞
+        }
+      })
       .onPageEnd((event: OnPageEndEvent) => {
         // r556：只有活动槽的页面事件才算宿主的（备用实例停在空白页，
         // 它的 onPageEnd 若喂进去会把活动槽的 loadedUrl 冲掉）
-        if (!SniffHost.isActiveSlot(this.slot)) {
+        if (!SniffHost.isActiveController(this.controller)) {
           return;
         }
         try {
@@ -101,10 +122,13 @@ export struct SniffHostWeb {
         }
       })
       .onErrorReceive((event: OnErrorReceiveEvent) => {
-        if (!SniffHost.isActiveSlot(this.slot)) {
+        if (!SniffHost.isActiveController(this.controller)) {
           return;
         }
         try {
+          if (!event.request.isMainFrame()) {
+            return;
+          }
           const url: string = event.request.getRequestUrl();
           const code: number = event.error.getErrorCode();
           const info: string = event.error.getErrorInfo();
@@ -114,10 +138,13 @@ export struct SniffHostWeb {
         }
       })
       .onHttpErrorReceive((event: OnHttpErrorReceiveEvent) => {
-        if (!SniffHost.isActiveSlot(this.slot)) {
+        if (!SniffHost.isActiveController(this.controller)) {
           return;
         }
         try {
+          if (!event.request.isMainFrame()) {
+            return;
+          }
           const url: string = event.request.getRequestUrl();
           const code: number = event.response.getResponseCode();
           SniffHost.onHttpError(code, url);

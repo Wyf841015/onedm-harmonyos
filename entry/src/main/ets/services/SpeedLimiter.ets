@@ -13,7 +13,7 @@ import { SettingsStore } from './SettingsStore';
 import { hostOf } from '../utils/UrlUtils';
 
 const GLOBAL_KEY: string = 'global';
-/** 单次等待上限，避免极端小限速 + 大分块时长时间卡住（配合引擎缩小分块，正常不会触发） */
+/** 单段等待上限：超长等待分段睡至额度到期，避免单次 setTimeout 过长 */
 const MAX_WAIT_MS: number = 10000;
 
 export class SpeedLimiter {
@@ -39,8 +39,8 @@ export class SpeedLimiter {
     if (kbps > 0) {
       this.taskLimits.set(taskId, kbps);
     } else {
+      // 只清单任务限速，不动独立的优先级登记（极速任务取消限速仍保持优先配额）
       this.taskLimits.delete(taskId);
-    this.taskPriorities.delete(taskId);
     }
   }
 
@@ -91,11 +91,19 @@ export class SpeedLimiter {
       // 普通任务共用剩余 20% 桶（保连接存活）；无极速任务时回落单一全局桶。
       // 单任务/站点限速仍优先于配额（上方已 return）。未设全局限速时配额不生效。
       if (this.hasActivePriority()) {
+        const globalBytes: number = globalLimit * 1024;
+        if (globalBytes < 2) {
+          // 总额度不足 2B/s 无法拆两桶（各至少 1B/s 会超额），回落单一全局桶
+          await this.consume(GLOBAL_KEY, globalBytes, bytes);
+          return;
+        }
+        // 先换算字节/秒再分配：优先桶取 80%（夹在 [1, 总额-1]），普通桶用剩余额度，两桶之和恰为总额
+        const prioBytes: number = Math.max(1, Math.min(globalBytes - 1, Math.round(globalBytes * 0.8)));
         const mine: number = this.taskPriorities.get(taskId) ?? 0;
         if (mine === 1) {
-          await this.consume('prio80', Math.max(1, Math.floor(globalLimit * 0.8)) * 1024, bytes);
+          await this.consume('prio80', prioBytes, bytes);
         } else {
-          await this.consume('normal20', Math.max(1, Math.floor(globalLimit * 0.2)) * 1024, bytes);
+          await this.consume('normal20', globalBytes - prioBytes, bytes);
         }
         return;
       }
@@ -113,15 +121,13 @@ export class SpeedLimiter {
     const start: number = Math.max(now, stored);
     const cost: number = (bytes / limitBytesPerSec) * 1000;
     const finish: number = start + cost;
+    // 预订时一次性更新 nextAt，等待恢复后不再回写共享桶（不覆盖并发任务预订的更晚时间）
     this.nextAt.set(key, finish);
-    const wait: number = finish - now;
-    if (wait > 0) {
-      const capped: number = Math.min(wait, MAX_WAIT_MS);
-      await SpeedLimiter.sleep(capped);
-      // 等不完的部分顺延（被上限截断时保持平均速度仍然趋近限额）
-      if (wait > capped) {
-        this.nextAt.set(key, Date.now() + (wait - capped));
-      }
+    let wait: number = finish - Date.now();
+    while (wait > 0) {
+      // 分段等待至额度到期（单段上限 MAX_WAIT_MS），超长等待也实际等完，不提前放行突破限速
+      await SpeedLimiter.sleep(Math.min(wait, MAX_WAIT_MS));
+      wait = finish - Date.now();
     }
   }
 
@@ -129,6 +135,7 @@ export class SpeedLimiter {
   clear(taskId: string): void {
     // r491：单任务限速覆盖随任务收尾摘除（引擎下次启动会按任务记录重新登记）
     this.taskLimits.delete(taskId);
+    this.nextAt.delete(`task:${taskId}`);
     // 全局/站点桶与任务无关，这里只做兜底：把明显过期的桶清掉，防止 Map 无限增长
     const now: number = Date.now();
     const expired: string[] = [];

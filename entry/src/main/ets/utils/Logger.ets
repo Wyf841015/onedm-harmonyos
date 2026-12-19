@@ -48,6 +48,8 @@ let loggerReady: boolean = false;
 /** 串行化落盘写操作（open→写→关），写日志本身绝不能把应用拖垮 */
 let writeChain: Promise<void> = Promise.resolve();
 let appendedSinceRotateCheck: number = 0;
+/** 恢复代次：clearLogs 时递增，迟到的恢复结果按代次丢弃，不把旧日志塞回来 */
+let restoreGeneration: number = 0;
 
 function pad2(n: number): string {
   return n < 10 ? `0${n}` : `${n}`;
@@ -78,7 +80,11 @@ export function initLogger(context: common.Context): void {
 
 /** 把落盘文件里最近 MAX_LOGS 条读回内存缓冲（插到最前面，崩之前的行在先）。 */
 function restoreFromFile(): void {
+  const generation: number = restoreGeneration;
   fs.readText(logFilePath).then((text: string): void => {
+    if (generation !== restoreGeneration) {
+      return;
+    }
     const entries: LogEntry[] = [];
     for (const raw of text.split('\n')) {
       const m: RegExpMatchArray | null = raw.match(/^(\d{2}:\d{2}:\d{2}) ([IWE]) (.*)$/);
@@ -171,6 +177,7 @@ export function getRecentLogs(limit: number = 800): LogEntry[] {
 
 /** 清空缓冲（落盘文件也一起截断，否则下次启动又把旧日志读回来，看起来像没清干净）。 */
 export function clearLogs(): void {
+  restoreGeneration++;
   logBuffer.splice(0, logBuffer.length);
   if (logFilePath.length === 0) {
     return;
@@ -219,4 +226,72 @@ export function logWarn(msg: string): void {
 export function logError(msg: string): void {
   remember('E', msg);
   hilog.error(DOMAIN, TAG, '%{public}s', msg);
+}
+
+/** 路径段脱敏：过长/含 =/长十六进制/长数字/JWT 形段换成 ***（保留短扩展名） */
+function redactPathSegment(segment: string): string {
+  if (segment.length === 0) {
+    return segment;
+  }
+  const dot: number = segment.lastIndexOf('.');
+  const base: string = dot > 0 ? segment.substring(0, dot) : segment;
+  const ext: string = dot > 0 && segment.length - dot <= 6 ? segment.substring(dot) : '';
+  const sensitive: boolean = base.length > 16 || base.indexOf('=') >= 0 ||
+    /[0-9a-fA-F]{16,}/.test(base) || /[0-9]{12,}/.test(base) ||
+    /^[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{4,}$/.test(base);
+  return sensitive ? `***${ext}` : segment;
+}
+
+/**
+ * 日志用地址脱敏：只留 scheme://host + 脱敏后路径，query/锚点/userinfo 全去掉，
+ * 结果截断到 160 字符。认不出的非路径串返回 [redacted-url]。
+ */
+export function redactUrlForLog(url: string): string {
+  const raw: string = (url ?? '').trim();
+  const m: RegExpExecArray | null =
+    /^([a-zA-Z][a-zA-Z0-9+.\-]*):\/\/([^/?#\s]+)([^?#\s]*)/.exec(raw);
+  if (!m) {
+    if (raw.startsWith('/')) {
+      return raw.split('?')[0].split('#')[0].split('/')
+        .map((seg: string) => redactPathSegment(seg)).join('/');
+    }
+    return '[redacted-url]';
+  }
+  const scheme: string = m[1].toLowerCase();
+  let authority: string = m[2];
+  const at: number = authority.lastIndexOf('@');
+  if (at >= 0) {
+    authority = authority.substring(at + 1);
+  }
+  const path: string = (m[3] ?? '').split('/')
+    .map((seg: string) => redactPathSegment(seg)).join('/');
+  const out: string = `${scheme}://${authority.toLowerCase()}${path}`;
+  return out.length > 160 ? `${out.substring(0, 160)}…` : out;
+}
+
+/**
+ * 日志正文脱敏：把正文里出现的地址逐个换成 redactUrlForLog 的脱敏形
+ * （含 JSON 转义的 https:\/\/ 形与尾随中文标点保留），
+ * 残余的路径 ?query 串也去掉 query。无地址的正文原样返回。
+ */
+export function redactLogText(text: string): string {
+  let out: string = text ?? '';
+  if (out.indexOf('://') >= 0 || out.indexOf(':\\/\\/') >= 0) {
+    out = out.replace(/https?:\\\/\\\/[^\s"'<>]+/gi,
+      (m: string) => redactUrlForLog(m.replace(/\\\//g, '/')));
+    out = out.replace(/[a-zA-Z][a-zA-Z0-9+.\-]*:\/\/[^\s"'<>]+/g, (m: string): string => {
+      let suffix: string = '';
+      let core: string = m;
+      while (core.length > 0 && '，。；：、）】'.indexOf(core.charAt(core.length - 1)) >= 0) {
+        suffix = core.charAt(core.length - 1) + suffix;
+        core = core.substring(0, core.length - 1);
+      }
+      return redactUrlForLog(core) + suffix;
+    });
+  }
+  if (out.indexOf('?') >= 0) {
+    out = out.replace(/(\/[A-Za-z0-9._~%\-\/]*)\?[^\s"'<>]*/g,
+      (_m: string, path: string) => redactUrlForLog(path));
+  }
+  return out;
 }

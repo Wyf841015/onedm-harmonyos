@@ -45,7 +45,7 @@ export struct Shortcuts {
         }
         ListItem() {
 
-      Column() {
+      Column({ space: 12 }) {
         Text('新增快捷方式').fontSize(15).fontColor(Theme.text())
         TextInput({ placeholder: '标题，如 谷歌', text: this.titleInput })
           .onChange((v: string) => {

@@ -207,6 +207,8 @@ export class SettingsStore {
   clipboardCheck: boolean = true;
   /** 启动时检查更新（当前版本没有更新检查功能，字段保留仅用于兼容旧备份文件） */
   checkUpdatesOnStart: boolean = false;
+  /** Google Drive OAuth 客户端 ID（空 = 未配置） */
+  driveClientId: string = '';
   /** Google Drive OAuth 访问令牌（授权后保存） */
   driveAccessToken: string = '';
   /** Google Drive OAuth 刷新令牌 */
@@ -313,6 +315,13 @@ export class SettingsStore {
   /** 智能下载开关：其他应用分享/发来的下载链接自动用本应用下载 */
   smartDownload: boolean = false;
 
+  /** 正在进行的初始化（并发 init 共用同一个；失败后清空允许重试） */
+  private initPromise: Promise<void> | null = null;
+  /** 已落盘的键值快照：只写变化过的键，避免每次改一个开关就把 100 多个键全写一遍 */
+  private savedSnapshot: Map<string, string> = new Map<string, string>();
+  /** 保存队列尾：多次 save 严格串行，旧保存不会在逐键 await 期间被新保存插队覆盖 */
+  private saveTail: Promise<void> = Promise.resolve();
+
   // ---- 代理（Plus 专属功能；鸿蒙 Web 跟随系统代理，此处设置用于下载引擎与记录） ----
 
   static getInstance(): SettingsStore {
@@ -326,50 +335,173 @@ export class SettingsStore {
     if (this.prefs) {
       return;
     }
-    this.prefs = await preferences.getPreferences(context, PREFS_NAME);
-    const p: preferences.Preferences = this.prefs;
-    const storedUa: string = (await p.get('custom_ua', DEFAULT_USER_AGENT)) as string;
+    if (!this.initPromise) {
+      const run: Promise<void> = this.initLocked(context);
+      this.initPromise = run;
+      // 初始化失败后清掉缓存的 Promise，下次 init 能重新加载，
+      // 而不是永远等一个已失败的任务、或拿默认值去覆盖已有配置
+      run.catch(() => {
+        if (this.initPromise === run) {
+          this.initPromise = null;
+        }
+      });
+    }
+    return this.initPromise;
+  }
+
+  private async initLocked(context: Context): Promise<void> {
+    const p: preferences.Preferences = await preferences.getPreferences(context, PREFS_NAME);
+    // 全部键并行读完再逐个赋值：任一读取失败时一个字段都不动、prefs 也不发布，
+    // 不会出现“初始化到一半被当成已就绪、保存时用默认值覆盖已有配置”
+    const values: preferences.ValueType[] = await Promise.all([
+      p.get('desktop_mode_default', false),
+      p.get('incognito_default', false),
+      p.get('save_passwords', true),
+      p.get('sniff_enabled', true),
+      p.get('cloudflare_fix', false),
+      p.get('ua_default_v2', false),
+      p.get('browser_real_ua', false),
+      p.get('secure_dns', false),
+      p.get('browser_return_chain', false),
+      p.get('site_ua_modes', '{}'),
+      p.get('max_threads', 4),
+      p.get('takeover_concurrency', 8),
+      p.get('max_parallel_tasks', 3),
+      p.get('wifi_only', false),
+      p.get('download_dir', 'downloads'),
+      p.get('download_location', 'public'),
+      p.get('auto_transcode_v2', false),
+      p.get('auto_transcode_mp4', true),
+      p.get('keep_folder_structure', false),
+      p.get('advance_download_method', false),
+      p.get('auto_move_on_complete', true),
+      p.get('auto_download_subtitles', true),
+      p.get('speed_limit_kbps', 0),
+      p.get('site_speed_limits', '{}'),
+      p.get('auto_resume_on_start', true),
+      p.get('background_keep_alive', true),
+      p.get('aria2_max_concurrent', 5),
+      p.get('aria2_max_conn_per_server', 16),
+      p.get('aria2_split', 16),
+      p.get('aria2_min_split_mb', 4),
+      p.get('aria2_min_split_migrated_411', false),
+      p.get('aria2_max_overall_kbps', 0),
+      p.get('aria2_max_download_kbps', 0),
+      p.get('aria2_continue', true),
+      p.get('aria2_file_allocation', 'none'),
+      p.get('aria2_disk_cache_mb', 16),
+      p.get('aria2_user_agent', 'Transmission/2.94'),
+      p.get('aria2_connect_timeout', 60),
+      p.get('aria2_timeout', 60),
+      p.get('aria2_max_tries', 5),
+      p.get('aria2_retry_wait', 3),
+      p.get('adblock_enabled', true),
+      p.get('block_popups', true),
+      p.get('adblock_whitelist', '[]'),
+      p.get('cosmetic_filter_enabled', true),
+      p.get('custom_cosmetic_rules', '[]'),
+      p.get('data_saver', false),
+      p.get('preview_video', true),
+      p.get('play_video_landscape', true),
+      p.get('theme_mode', 'light'),
+      p.get('immersive', true),
+      p.get('follow_light_sensor', false),
+      p.get('accent_color', '#007DFF'),
+      p.get('material_strength', 'thick'),
+      p.get('categorize_by_type', false),
+      p.get('auto_unzip_zip', false),
+      p.get('clipboard_check', true),
+      p.get('check_updates_on_start', false),
+      p.get('drive_client_id', ''),
+      p.get('drive_access_token', ''),
+      p.get('drive_refresh_token', ''),
+      p.get('search_engine_name', 'Google'),
+      p.get('homepage_url', 'about:blank'),
+      p.get('homepage_migrated_v1', false),
+      p.get('search_suggestions', true),
+      p.get('javascript_enabled', true),
+      p.get('images_enabled', true),
+      p.get('cookies_enabled', true),
+      p.get('text_size_percent', 100),
+      p.get('force_zoom', false),
+      p.get('text_reflow', true),
+      p.get('web_dark_mode', false),
+      p.get('do_not_track', false),
+      p.get('allow_selection_copy_paste', false),
+      p.get('restore_tabs_on_start', false),
+      p.get('allow_new_window', false),
+      p.get('bottom_address_bar', false),
+      p.get('clear_cookies_on_exit', false),
+      p.get('clear_history_on_exit', false),
+      p.get('clear_web_storage_on_exit', false),
+      p.get('clear_cache_on_exit', false),
+      p.get('auto_retry', true),
+      p.get('retry_count', 3),
+      p.get('retry_interval_sec', 5),
+      p.get('network_switch_reconnect', true),
+      p.get('download_timeout_sec', 30),
+      p.get('delete_links_after_days', 0),
+      p.get('delete_only_finished', true),
+      p.get('notifications_enabled', true),
+      p.get('show_persistent_notification', true),
+      p.get('show_progressbar_notification', true),
+      p.get('show_action_buttons_notification', true),
+      p.get('combine_notifications', false),
+      p.get('play_sound_on_complete', false),
+      p.get('vibrate_on_complete', false),
+      p.get('sniff_extra_types', ''),
+      p.get('sniff_early_inject', true),
+      p.get('sniff_body_mine', true),
+      p.get('sniff_probe_on_enqueue', true),
+      p.get('sniff_ad_source_block', false),
+      p.get('sniff_mse_hint', true),
+      p.get('close_tab_after_capture', false),
+      p.get('capture_page_title', true),
+      p.get('smart_download', false),
+      p.get('custom_ua', DEFAULT_USER_AGENT)
+    ]);
+    const storedUa: string = values[104] as string;
     this.customUserAgent = storedUa.length > 0 ? storedUa : DEFAULT_USER_AGENT;
-    this.desktopModeDefault = (await p.get('desktop_mode_default', false)) as boolean;
-    this.incognitoDefault = (await p.get('incognito_default', false)) as boolean;
-    this.savePasswords = (await p.get('save_passwords', true)) as boolean;
-    this.sniffEnabled = (await p.get('sniff_enabled', true)) as boolean;
-    this.cloudflareFix = (await p.get('cloudflare_fix', false)) as boolean;
+    this.desktopModeDefault = values[0] as boolean;
+    this.incognitoDefault = values[1] as boolean;
+    this.savePasswords = values[2] as boolean;
+    this.sniffEnabled = values[3] as boolean;
+    this.cloudflareFix = values[4] as boolean;
     // v1 默认是“用系统 UA”，但 ArkWeb 自带 UA（`Phone; OpenHarmony 7.0`，既没有 Android 也没有 Mobile）
     // 会被不少站点判成桌面/平板——PornHub 直接给电脑版布局。现在默认改回“伪装移动版 Chrome”，
     // Cloudflare 类站点靠页面自动切换回系统 UA（只有那类站点需要 UA 与 UA-CH 自洽）。
-    const uaMigrated: boolean = (await p.get('ua_default_v2', false)) as boolean;
+    const uaMigrated: boolean = values[5] as boolean;
     if (!uaMigrated) {
       this.browserRealUa = false;
       await p.put('browser_real_ua', false);
       await p.put('ua_default_v2', true);
       await p.flush();
     } else {
-      this.browserRealUa = (await p.get('browser_real_ua', false)) as boolean;
+      this.browserRealUa = values[6] as boolean;
     }
-    this.secureDns = (await p.get('secure_dns', false)) as boolean;
-    this.browserReturnChain = (await p.get('browser_return_chain', false)) as boolean;
+    this.secureDns = values[7] as boolean;
+    this.browserReturnChain = values[8] as boolean;
     try {
-      const uaText: string = (await p.get('site_ua_modes', '{}')) as string;
+      const uaText: string = values[9] as string;
       const uaObj = JSON.parse(uaText) as Record<string, string>;
       this.siteUaModes = (uaObj && typeof uaObj === 'object') ? uaObj : {};
     } catch (e) {
       this.siteUaModes = {};
     }
-    this.maxThreads = (await p.get('max_threads', 4)) as number;
+    this.maxThreads = values[10] as number;
     // r588：接管并发只认 2/4/8/12 四档，存值异常回默认 8
-    const tc: number = (await p.get('takeover_concurrency', 8)) as number;
+    const tc: number = values[11] as number;
     this.takeoverConcurrency = (tc === 2 || tc === 4 || tc === 8 || tc === 12) ? tc : 8;
-    this.maxParallelTasks = (await p.get('max_parallel_tasks', 3)) as number;
+    this.maxParallelTasks = values[12] as number;
     if (this.maxParallelTasks < 1) {
       this.maxParallelTasks = 1;
     }
     if (this.maxParallelTasks > 5) {
       this.maxParallelTasks = 5;
     }
-    this.wifiOnly = (await p.get('wifi_only', false)) as boolean;
-    this.downloadDir = (await p.get('download_dir', 'downloads')) as string;
-    this.downloadLocation = (await p.get('download_location', 'public')) as string;
+    this.wifiOnly = values[13] as boolean;
+    this.downloadDir = values[14] as string;
+    this.downloadLocation = values[15] as string;
     // r164：下载位置固定为系统“下载”目录；老安装存的 'sandbox' 迁移成 'public' 并落盘。
     if (this.downloadLocation === 'sandbox') {
       this.downloadLocation = 'public';
@@ -377,31 +509,31 @@ export class SettingsStore {
       await p.flush();
     }
     // 老安装迁移：以前默认关，导致下完的 .ts 点“打开”系统认不出。改成默认开，只迁一次。
-    const tcMigrated: boolean = (await p.get('auto_transcode_v2', false)) as boolean;
+    const tcMigrated: boolean = values[16] as boolean;
     if (!tcMigrated) {
       this.autoTranscodeMp4 = true;
       await p.put('auto_transcode_mp4', true);
       await p.put('auto_transcode_v2', true);
       await p.flush();
     } else {
-      this.autoTranscodeMp4 = (await p.get('auto_transcode_mp4', true)) as boolean;
+      this.autoTranscodeMp4 = values[17] as boolean;
     }
-    this.keepFolderStructure = (await p.get('keep_folder_structure', false)) as boolean;
-    this.advanceDownloadMethod = (await p.get('advance_download_method', false)) as boolean;
-    this.autoMoveOnComplete = (await p.get('auto_move_on_complete', true)) as boolean;
-    this.autoDownloadSubtitles = (await p.get('auto_download_subtitles', true)) as boolean;
-    this.speedLimitKBps = (await p.get('speed_limit_kbps', 0)) as number;
+    this.keepFolderStructure = values[18] as boolean;
+    this.advanceDownloadMethod = values[19] as boolean;
+    this.autoMoveOnComplete = values[20] as boolean;
+    this.autoDownloadSubtitles = values[21] as boolean;
+    this.speedLimitKBps = values[22] as number;
     this.siteSpeedLimits = SettingsStore.parseJsonRecord(
-      (await p.get('site_speed_limits', '{}')) as string);
-    this.autoResumeOnStart = (await p.get('auto_resume_on_start', true)) as boolean;
-    this.backgroundKeepAlive = (await p.get('background_keep_alive', true)) as boolean;
-    this.aria2MaxConcurrent = SettingsStore.clampInt((await p.get('aria2_max_concurrent', 5)) as number, 1, 10, 5);
-    this.aria2MaxConnectionPerServer = SettingsStore.clampInt((await p.get('aria2_max_conn_per_server', 16)) as number, 1, 16, 16);
-    this.aria2Split = SettingsStore.clampInt((await p.get('aria2_split', 16)) as number, 1, 16, 16);
-    this.aria2MinSplitSizeMB = SettingsStore.clampInt((await p.get('aria2_min_split_mb', 4)) as number, 1, 100, 4);
+      values[23] as string);
+    this.autoResumeOnStart = values[24] as boolean;
+    this.backgroundKeepAlive = values[25] as boolean;
+    this.aria2MaxConcurrent = SettingsStore.clampInt(values[26] as number, 1, 10, 5);
+    this.aria2MaxConnectionPerServer = SettingsStore.clampInt(values[27] as number, 1, 16, 16);
+    this.aria2Split = SettingsStore.clampInt(values[28] as number, 1, 16, 16);
+    this.aria2MinSplitSizeMB = SettingsStore.clampInt(values[29] as number, 1, 100, 4);
     // r583 一次性迁移：411 把 min-split 默认 20MB→4MB，但已存旧值的用户不受新默认影响。
     // 仅当存值恰为旧默认 20 且无迁移标记时改 4 并置标记；用户后来手动改回 20 不再被覆盖。
-    const minSplitMigrated: boolean = (await p.get('aria2_min_split_migrated_411', false)) as boolean;
+    const minSplitMigrated: boolean = values[30] as boolean;
     if (!minSplitMigrated) {
       if (this.aria2MinSplitSizeMB === 20) {
         this.aria2MinSplitSizeMB = 4;
@@ -410,45 +542,46 @@ export class SettingsStore {
       await p.put('aria2_min_split_migrated_411', true);
       await p.flush();
     }
-    this.aria2MaxOverallDownloadLimitKBps = Math.max(0, (await p.get('aria2_max_overall_kbps', 0)) as number);
-    this.aria2MaxDownloadLimitKBps = Math.max(0, (await p.get('aria2_max_download_kbps', 0)) as number);
-    this.aria2Continue = (await p.get('aria2_continue', true)) as boolean;
-    const alloc: string = (await p.get('aria2_file_allocation', 'none')) as string;
+    this.aria2MaxOverallDownloadLimitKBps = Math.max(0, values[31] as number);
+    this.aria2MaxDownloadLimitKBps = Math.max(0, values[32] as number);
+    this.aria2Continue = values[33] as boolean;
+    const alloc: string = values[34] as string;
     this.aria2FileAllocation = (alloc === 'prealloc' || alloc === 'falloc') ? alloc : 'none';
-    this.aria2DiskCacheMB = SettingsStore.clampInt((await p.get('aria2_disk_cache_mb', 16)) as number, 0, 64, 16);
-    const aria2Ua: string = (await p.get('aria2_user_agent', 'Transmission/2.94')) as string;
+    this.aria2DiskCacheMB = SettingsStore.clampInt(values[35] as number, 0, 64, 16);
+    const aria2Ua: string = values[36] as string;
     this.aria2UserAgent = aria2Ua.length > 0 ? aria2Ua : 'Transmission/2.94';
-    this.aria2ConnectTimeoutSec = SettingsStore.clampInt((await p.get('aria2_connect_timeout', 60)) as number, 10, 300, 60);
-    this.aria2TimeoutSec = SettingsStore.clampInt((await p.get('aria2_timeout', 60)) as number, 10, 600, 60);
-    this.aria2MaxTries = SettingsStore.clampInt((await p.get('aria2_max_tries', 5)) as number, 0, 20, 5);
-    this.aria2RetryWaitSec = SettingsStore.clampInt((await p.get('aria2_retry_wait', 3)) as number, 0, 60, 3);
-    this.adblockEnabled = (await p.get('adblock_enabled', true)) as boolean;
-    this.blockPopups = (await p.get('block_popups', true)) as boolean;
+    this.aria2ConnectTimeoutSec = SettingsStore.clampInt(values[37] as number, 10, 300, 60);
+    this.aria2TimeoutSec = SettingsStore.clampInt(values[38] as number, 10, 600, 60);
+    this.aria2MaxTries = SettingsStore.clampInt(values[39] as number, 0, 20, 5);
+    this.aria2RetryWaitSec = SettingsStore.clampInt(values[40] as number, 0, 60, 3);
+    this.adblockEnabled = values[41] as boolean;
+    this.blockPopups = values[42] as boolean;
     this.adblockWhitelist = SettingsStore.parseJsonArray(
-      (await p.get('adblock_whitelist', '[]')) as string);
-    this.cosmeticFilterEnabled = (await p.get('cosmetic_filter_enabled', true)) as boolean;
+      values[43] as string);
+    this.cosmeticFilterEnabled = values[44] as boolean;
     this.customCosmeticRules = SettingsStore.parseJsonArray(
-      (await p.get('custom_cosmetic_rules', '[]')) as string);
-    this.dataSaver = (await p.get('data_saver', false)) as boolean;
-    this.previewVideo = (await p.get('preview_video', true)) as boolean;
-    this.playVideoLandscape = (await p.get('play_video_landscape', true)) as boolean;
-    this.themeMode = (await p.get('theme_mode', 'light')) as ThemeMode;
-    this.immersive = (await p.get('immersive', true)) as boolean;
-    this.followLightSensor = (await p.get('follow_light_sensor', false)) as boolean;
-    const accent: string = (await p.get('accent_color', '#007DFF')) as string;
+      values[45] as string);
+    this.dataSaver = values[46] as boolean;
+    this.previewVideo = values[47] as boolean;
+    this.playVideoLandscape = values[48] as boolean;
+    this.themeMode = values[49] as ThemeMode;
+    this.immersive = values[50] as boolean;
+    this.followLightSensor = values[51] as boolean;
+    const accent: string = values[52] as string;
     this.accentColor = accent.length > 0 ? accent : '#007DFF';
-    const strength: string = (await p.get('material_strength', 'thick')) as string;
+    const strength: string = values[53] as string;
     // 旧版本存过 'ultra'，归到“厚”
     this.materialStrength = strength === 'ultra' ? 'thick' : strength;
-    this.categorizeByType = (await p.get('categorize_by_type', false)) as boolean;
-    this.autoUnzipZip = (await p.get('auto_unzip_zip', false)) as boolean;
-    this.clipboardCheck = (await p.get('clipboard_check', true)) as boolean;
-    this.checkUpdatesOnStart = (await p.get('check_updates_on_start', false)) as boolean;
-    this.driveAccessToken = (await p.get('drive_access_token', '')) as string;
-    this.driveRefreshToken = (await p.get('drive_refresh_token', '')) as string;
+    this.categorizeByType = values[54] as boolean;
+    this.autoUnzipZip = values[55] as boolean;
+    this.clipboardCheck = values[56] as boolean;
+    this.checkUpdatesOnStart = values[57] as boolean;
+    this.driveClientId = values[58] as string;
+    this.driveAccessToken = values[59] as string;
+    this.driveRefreshToken = values[60] as string;
     // 没改过就是 Google；存的值如果不在内置列表里（老版本/脏数据）也回落到 Google，
     // 免得顶栏图标与真正走的引擎对不上
-    const storedEngine: string = (await p.get('search_engine_name', 'Google')) as string;
+    const storedEngine: string = values[61] as string;
     let engineOk: boolean = false;
     for (const engine of SEARCH_ENGINES) {
       if (engine.name === storedEngine) {
@@ -457,174 +590,220 @@ export class SettingsStore {
       }
     }
     this.searchEngineName = engineOk ? storedEngine : 'Google';
-    this.homepageUrl = (await p.get('homepage_url', 'about:blank')) as string;
-    // r45：主页默认改为空白页；把旧默认值（谷歌主页）迁移成空白页（用户明确要求删掉谷歌主页）
-    if (this.homepageUrl === 'https://www.google.com' || this.homepageUrl === 'https://www.google.com/') {
-      this.homepageUrl = 'about:blank';
+    this.homepageUrl = values[62] as string;
+    // r45：主页默认改为空白页；把旧默认值（谷歌主页）迁移成空白页（用户明确要求删掉谷歌主页）。
+    // 只迁一次：迁完置标记，之后用户主动把主页设回谷歌也不会每次启动被改掉
+    if (!(values[63] as boolean)) {
+      if (this.homepageUrl === 'https://www.google.com' || this.homepageUrl === 'https://www.google.com/') {
+        this.homepageUrl = 'about:blank';
+        await p.put('homepage_url', 'about:blank');
+      }
+      await p.put('homepage_migrated_v1', true);
+      await p.flush();
     }
-    this.searchSuggestions = (await p.get('search_suggestions', true)) as boolean;
-    this.javascriptEnabled = (await p.get('javascript_enabled', true)) as boolean;
-    this.imagesEnabled = (await p.get('images_enabled', true)) as boolean;
-    this.cookiesEnabled = (await p.get('cookies_enabled', true)) as boolean;
-    this.textSizePercent = (await p.get('text_size_percent', 100)) as number;
-    this.forceZoom = (await p.get('force_zoom', false)) as boolean;
-    this.textReflow = (await p.get('text_reflow', true)) as boolean;
-    this.webDarkMode = (await p.get('web_dark_mode', false)) as boolean;
-    this.doNotTrack = (await p.get('do_not_track', false)) as boolean;
-    this.allowSelectionCopyPaste = (await p.get('allow_selection_copy_paste', false)) as boolean;
-    this.restoreTabsOnStart = (await p.get('restore_tabs_on_start', false)) as boolean;
-    this.allowNewWindow = (await p.get('allow_new_window', false)) as boolean;
-    this.bottomAddressBar = (await p.get('bottom_address_bar', false)) as boolean;
-    this.clearCookiesOnExit = (await p.get('clear_cookies_on_exit', false)) as boolean;
-    this.clearHistoryOnExit = (await p.get('clear_history_on_exit', false)) as boolean;
-    this.clearWebStorageOnExit = (await p.get('clear_web_storage_on_exit', false)) as boolean;
-    this.clearCacheOnExit = (await p.get('clear_cache_on_exit', false)) as boolean;
-    this.autoRetry = (await p.get('auto_retry', true)) as boolean;
-    this.retryCount = (await p.get('retry_count', 3)) as number;
-    this.retryIntervalSec = (await p.get('retry_interval_sec', 5)) as number;
-    this.networkSwitchReconnect = (await p.get('network_switch_reconnect', true)) as boolean;
-    this.downloadTimeoutSec = (await p.get('download_timeout_sec', 30)) as number;
-    this.deleteLinksAfterDays = (await p.get('delete_links_after_days', 0)) as number;
-    this.deleteOnlyFinished = (await p.get('delete_only_finished', true)) as boolean;
-    this.notificationsEnabled = (await p.get('notifications_enabled', true)) as boolean;
-    this.showPersistentNotification = (await p.get('show_persistent_notification', true)) as boolean;
-    this.showProgressbarNotification = (await p.get('show_progressbar_notification', true)) as boolean;
-    this.showActionButtonsNotification = (await p.get('show_action_buttons_notification', true)) as boolean;
-    this.combineNotifications = (await p.get('combine_notifications', false)) as boolean;
-    this.playSoundOnComplete = (await p.get('play_sound_on_complete', false)) as boolean;
-    this.vibrateOnComplete = (await p.get('vibrate_on_complete', false)) as boolean;
-    this.sniffExtraTypes = (await p.get('sniff_extra_types', '')) as string;
+    this.searchSuggestions = values[64] as boolean;
+    this.javascriptEnabled = values[65] as boolean;
+    this.imagesEnabled = values[66] as boolean;
+    this.cookiesEnabled = values[67] as boolean;
+    this.textSizePercent = values[68] as number;
+    this.forceZoom = values[69] as boolean;
+    this.textReflow = values[70] as boolean;
+    this.webDarkMode = values[71] as boolean;
+    this.doNotTrack = values[72] as boolean;
+    this.allowSelectionCopyPaste = values[73] as boolean;
+    this.restoreTabsOnStart = values[74] as boolean;
+    this.allowNewWindow = values[75] as boolean;
+    this.bottomAddressBar = values[76] as boolean;
+    this.clearCookiesOnExit = values[77] as boolean;
+    this.clearHistoryOnExit = values[78] as boolean;
+    this.clearWebStorageOnExit = values[79] as boolean;
+    this.clearCacheOnExit = values[80] as boolean;
+    this.autoRetry = values[81] as boolean;
+    this.retryCount = values[82] as number;
+    this.retryIntervalSec = values[83] as number;
+    this.networkSwitchReconnect = values[84] as boolean;
+    this.downloadTimeoutSec = values[85] as number;
+    this.deleteLinksAfterDays = values[86] as number;
+    this.deleteOnlyFinished = values[87] as boolean;
+    this.notificationsEnabled = values[88] as boolean;
+    this.showPersistentNotification = values[89] as boolean;
+    this.showProgressbarNotification = values[90] as boolean;
+    this.showActionButtonsNotification = values[91] as boolean;
+    this.combineNotifications = values[92] as boolean;
+    this.playSoundOnComplete = values[93] as boolean;
+    this.vibrateOnComplete = values[94] as boolean;
+    this.sniffExtraTypes = values[95] as string;
     // r716：对齐 1DM 的四条嗅探增强（默认保守，逐条可开）
-    this.sniffEarlyInject = (await p.get('sniff_early_inject', true)) as boolean;
-    this.sniffBodyMine = (await p.get('sniff_body_mine', true)) as boolean;
-    this.sniffProbeOnEnqueue = (await p.get('sniff_probe_on_enqueue', true)) as boolean;
-    this.sniffAdSourceBlock = (await p.get('sniff_ad_source_block', false)) as boolean;
-    this.sniffMseHint = (await p.get('sniff_mse_hint', true)) as boolean;
-    this.closeTabAfterCapture = (await p.get('close_tab_after_capture', false)) as boolean;
-    this.capturePageTitle = (await p.get('capture_page_title', true)) as boolean;
-    this.smartDownload = (await p.get('smart_download', false)) as boolean;
+    this.sniffEarlyInject = values[96] as boolean;
+    this.sniffBodyMine = values[97] as boolean;
+    this.sniffProbeOnEnqueue = values[98] as boolean;
+    this.sniffAdSourceBlock = values[99] as boolean;
+    this.sniffMseHint = values[100] as boolean;
+    this.closeTabAfterCapture = values[101] as boolean;
+    this.capturePageTitle = values[102] as boolean;
+    this.smartDownload = values[103] as boolean;
+    // 全部加载成功后才标记就绪
+    this.prefs = p;
     logInfo('SettingsStore 初始化完成');
   }
 
-  /** 已落盘的键值快照：只写变化过的键，避免每次改一个开关就把 60 个键全写一遍 */
-  private savedSnapshot: Map<string, string> = new Map<string, string>();
-
-  private async putChanged(p: preferences.Preferences, key: string, value: string | number | boolean): Promise<void> {
+  private async putChanged(p: preferences.Preferences, pending: Map<string, string>,
+    key: string, value: string | number | boolean): Promise<void> {
     const encoded: string = typeof value === 'string' ? `s:${value}` : `v:${String(value)}`;
     if (this.savedSnapshot.get(key) === encoded) {
       return;
     }
+    // 先记进本次保存的 pending，flush 成功后才提交到 savedSnapshot：
+    // 中途失败时快照不推进，下次保存会把没落盘的键重写一遍
+    pending.set(key, encoded);
     await p.put(key, value);
-    this.savedSnapshot.set(key, encoded);
   }
 
   async save(): Promise<void> {
+    // 串行排队：快速反向切换设置时，后一次保存等前一次 flush 完再读字段写，
+    // 最终落盘的一定是最后一次的值，不会被交错的旧写入盖掉
+    const run: Promise<void> = this.saveTail.then(async () => {
+      await this.saveLocked();
+    });
+    this.saveTail = run.catch(() => undefined);
+    return run;
+  }
+
+  private async saveLocked(): Promise<void> {
+    try {
+      await this.saveLockedBody();
+    } catch (e) {
+      // 保存失败后快照可能与磁盘不一致，清掉强制下次全量重写
+      this.savedSnapshot.clear();
+      throw new Error(`SettingsStore save failed: ${JSON.stringify(e)}`);
+    }
+  }
+
+  private async saveLockedBody(): Promise<void> {
+    if (!this.prefs && this.initPromise) {
+      // 初始化还在进行时先等它加载完，避免用默认值覆盖已有配置
+      try {
+        await this.initPromise;
+      } catch (e) {
+        throw new Error(`设置存储初始化失败，无法保存: ${e instanceof Error ? e.message : `${e}`}`);
+      }
+    }
     if (!this.prefs) {
-      return;
+      throw new Error('设置存储尚未初始化，无法保存');
     }
     const p: preferences.Preferences = this.prefs;
-    await this.putChanged(p, 'custom_ua', this.customUserAgent);
-    await this.putChanged(p, 'desktop_mode_default', this.desktopModeDefault);
-    await this.putChanged(p, 'incognito_default', this.incognitoDefault);
-    await this.putChanged(p, 'save_passwords', this.savePasswords);
-    await this.putChanged(p, 'sniff_enabled', this.sniffEnabled);
-    await this.putChanged(p, 'cloudflare_fix', this.cloudflareFix);
-    await this.putChanged(p, 'browser_real_ua', this.browserRealUa);
-    await this.putChanged(p, 'secure_dns', this.secureDns);
-    await this.putChanged(p, 'browser_return_chain', this.browserReturnChain);
-    await p.put('site_ua_modes', JSON.stringify(this.siteUaModes));
-    await this.putChanged(p, 'max_threads', this.maxThreads);
-    await this.putChanged(p, 'takeover_concurrency', this.takeoverConcurrency);
-    await this.putChanged(p, 'max_parallel_tasks', this.maxParallelTasks);
-    await this.putChanged(p, 'wifi_only', this.wifiOnly);
-    await this.putChanged(p, 'download_dir', this.downloadDir);
-    await this.putChanged(p, 'download_location', this.downloadLocation);
-    await this.putChanged(p, 'auto_transcode_mp4', this.autoTranscodeMp4);
-    await this.putChanged(p, 'keep_folder_structure', this.keepFolderStructure);
-    await this.putChanged(p, 'advance_download_method', this.advanceDownloadMethod);
-    await this.putChanged(p, 'auto_move_on_complete', this.autoMoveOnComplete);
-    await this.putChanged(p, 'auto_download_subtitles', this.autoDownloadSubtitles);
-    await this.putChanged(p, 'speed_limit_kbps', this.speedLimitKBps);
-    await p.put('site_speed_limits', JSON.stringify(this.siteSpeedLimits));
-    await this.putChanged(p, 'auto_resume_on_start', this.autoResumeOnStart);
-    await this.putChanged(p, 'background_keep_alive', this.backgroundKeepAlive);
-    await this.putChanged(p, 'aria2_max_concurrent', this.aria2MaxConcurrent);
-    await this.putChanged(p, 'aria2_max_conn_per_server', this.aria2MaxConnectionPerServer);
-    await this.putChanged(p, 'aria2_split', this.aria2Split);
-    await this.putChanged(p, 'aria2_min_split_mb', this.aria2MinSplitSizeMB);
-    await this.putChanged(p, 'aria2_max_overall_kbps', this.aria2MaxOverallDownloadLimitKBps);
-    await this.putChanged(p, 'aria2_max_download_kbps', this.aria2MaxDownloadLimitKBps);
-    await this.putChanged(p, 'aria2_continue', this.aria2Continue);
-    await this.putChanged(p, 'aria2_file_allocation', this.aria2FileAllocation);
-    await this.putChanged(p, 'aria2_disk_cache_mb', this.aria2DiskCacheMB);
-    await this.putChanged(p, 'aria2_user_agent', this.aria2UserAgent);
-    await this.putChanged(p, 'aria2_connect_timeout', this.aria2ConnectTimeoutSec);
-    await this.putChanged(p, 'aria2_timeout', this.aria2TimeoutSec);
-    await this.putChanged(p, 'aria2_max_tries', this.aria2MaxTries);
-    await this.putChanged(p, 'aria2_retry_wait', this.aria2RetryWaitSec);
-    await this.putChanged(p, 'adblock_enabled', this.adblockEnabled);
-    await this.putChanged(p, 'block_popups', this.blockPopups);
-    await p.put('adblock_whitelist', JSON.stringify(this.adblockWhitelist));
-    await this.putChanged(p, 'cosmetic_filter_enabled', this.cosmeticFilterEnabled);
-    await p.put('custom_cosmetic_rules', JSON.stringify(this.customCosmeticRules));
-    await this.putChanged(p, 'data_saver', this.dataSaver);
-    await this.putChanged(p, 'preview_video', this.previewVideo);
-    await this.putChanged(p, 'play_video_landscape', this.playVideoLandscape);
-    await this.putChanged(p, 'theme_mode', this.themeMode);
-    await this.putChanged(p, 'immersive', this.immersive);
-    await this.putChanged(p, 'follow_light_sensor', this.followLightSensor);
-    await this.putChanged(p, 'accent_color', this.accentColor);
-    await this.putChanged(p, 'material_strength', this.materialStrength);
-    await this.putChanged(p, 'categorize_by_type', this.categorizeByType);
-    await this.putChanged(p, 'auto_unzip_zip', this.autoUnzipZip);
-    await this.putChanged(p, 'clipboard_check', this.clipboardCheck);
-    await this.putChanged(p, 'check_updates_on_start', this.checkUpdatesOnStart);
-    await this.putChanged(p, 'drive_access_token', this.driveAccessToken);
-    await this.putChanged(p, 'drive_refresh_token', this.driveRefreshToken);
-    await this.putChanged(p, 'search_engine_name', this.searchEngineName);
-    await this.putChanged(p, 'homepage_url', this.homepageUrl);
-    await this.putChanged(p, 'search_suggestions', this.searchSuggestions);
-    await this.putChanged(p, 'javascript_enabled', this.javascriptEnabled);
-    await this.putChanged(p, 'images_enabled', this.imagesEnabled);
-    await this.putChanged(p, 'cookies_enabled', this.cookiesEnabled);
-    await this.putChanged(p, 'text_size_percent', this.textSizePercent);
-    await this.putChanged(p, 'force_zoom', this.forceZoom);
-    await this.putChanged(p, 'text_reflow', this.textReflow);
-    await this.putChanged(p, 'web_dark_mode', this.webDarkMode);
-    await this.putChanged(p, 'do_not_track', this.doNotTrack);
-    await this.putChanged(p, 'allow_selection_copy_paste', this.allowSelectionCopyPaste);
-    await this.putChanged(p, 'restore_tabs_on_start', this.restoreTabsOnStart);
-    await this.putChanged(p, 'allow_new_window', this.allowNewWindow);
-    await this.putChanged(p, 'bottom_address_bar', this.bottomAddressBar);
-    await this.putChanged(p, 'clear_cookies_on_exit', this.clearCookiesOnExit);
-    await this.putChanged(p, 'clear_history_on_exit', this.clearHistoryOnExit);
-    await this.putChanged(p, 'clear_web_storage_on_exit', this.clearWebStorageOnExit);
-    await this.putChanged(p, 'clear_cache_on_exit', this.clearCacheOnExit);
-    await this.putChanged(p, 'auto_retry', this.autoRetry);
-    await this.putChanged(p, 'retry_count', this.retryCount);
-    await this.putChanged(p, 'retry_interval_sec', this.retryIntervalSec);
-    await this.putChanged(p, 'network_switch_reconnect', this.networkSwitchReconnect);
-    await this.putChanged(p, 'download_timeout_sec', this.downloadTimeoutSec);
-    await this.putChanged(p, 'delete_links_after_days', this.deleteLinksAfterDays);
-    await this.putChanged(p, 'delete_only_finished', this.deleteOnlyFinished);
-    await this.putChanged(p, 'notifications_enabled', this.notificationsEnabled);
-    await this.putChanged(p, 'show_persistent_notification', this.showPersistentNotification);
-    await this.putChanged(p, 'show_progressbar_notification', this.showProgressbarNotification);
-    await this.putChanged(p, 'show_action_buttons_notification', this.showActionButtonsNotification);
-    await this.putChanged(p, 'combine_notifications', this.combineNotifications);
-    await this.putChanged(p, 'play_sound_on_complete', this.playSoundOnComplete);
-    await this.putChanged(p, 'vibrate_on_complete', this.vibrateOnComplete);
-    await this.putChanged(p, 'sniff_extra_types', this.sniffExtraTypes);
+    const pending: Map<string, string> = new Map<string, string>();
+    // 容器型字段先序列化成快照字符串，保存期间被改动也不会写出半新半旧的 JSON
+    const siteUaModesJson: string = JSON.stringify(this.siteUaModes);
+    const siteSpeedLimitsJson: string = JSON.stringify(this.siteSpeedLimits);
+    const adblockWhitelistJson: string = JSON.stringify(this.adblockWhitelist);
+    const customCosmeticRulesJson: string = JSON.stringify(this.customCosmeticRules);
+    await this.putChanged(p, pending, 'custom_ua', this.customUserAgent);
+    await this.putChanged(p, pending, 'desktop_mode_default', this.desktopModeDefault);
+    await this.putChanged(p, pending, 'incognito_default', this.incognitoDefault);
+    await this.putChanged(p, pending, 'save_passwords', this.savePasswords);
+    await this.putChanged(p, pending, 'sniff_enabled', this.sniffEnabled);
+    await this.putChanged(p, pending, 'cloudflare_fix', this.cloudflareFix);
+    await this.putChanged(p, pending, 'browser_real_ua', this.browserRealUa);
+    await this.putChanged(p, pending, 'secure_dns', this.secureDns);
+    await this.putChanged(p, pending, 'browser_return_chain', this.browserReturnChain);
+    await this.putChanged(p, pending, 'site_ua_modes', siteUaModesJson);
+    await this.putChanged(p, pending, 'max_threads', this.maxThreads);
+    await this.putChanged(p, pending, 'takeover_concurrency', this.takeoverConcurrency);
+    await this.putChanged(p, pending, 'max_parallel_tasks', this.maxParallelTasks);
+    await this.putChanged(p, pending, 'wifi_only', this.wifiOnly);
+    await this.putChanged(p, pending, 'download_dir', this.downloadDir);
+    await this.putChanged(p, pending, 'download_location', this.downloadLocation);
+    await this.putChanged(p, pending, 'auto_transcode_mp4', this.autoTranscodeMp4);
+    await this.putChanged(p, pending, 'keep_folder_structure', this.keepFolderStructure);
+    await this.putChanged(p, pending, 'advance_download_method', this.advanceDownloadMethod);
+    await this.putChanged(p, pending, 'auto_move_on_complete', this.autoMoveOnComplete);
+    await this.putChanged(p, pending, 'auto_download_subtitles', this.autoDownloadSubtitles);
+    await this.putChanged(p, pending, 'speed_limit_kbps', this.speedLimitKBps);
+    await this.putChanged(p, pending, 'site_speed_limits', siteSpeedLimitsJson);
+    await this.putChanged(p, pending, 'auto_resume_on_start', this.autoResumeOnStart);
+    await this.putChanged(p, pending, 'background_keep_alive', this.backgroundKeepAlive);
+    await this.putChanged(p, pending, 'aria2_max_concurrent', this.aria2MaxConcurrent);
+    await this.putChanged(p, pending, 'aria2_max_conn_per_server', this.aria2MaxConnectionPerServer);
+    await this.putChanged(p, pending, 'aria2_split', this.aria2Split);
+    await this.putChanged(p, pending, 'aria2_min_split_mb', this.aria2MinSplitSizeMB);
+    await this.putChanged(p, pending, 'aria2_max_overall_kbps', this.aria2MaxOverallDownloadLimitKBps);
+    await this.putChanged(p, pending, 'aria2_max_download_kbps', this.aria2MaxDownloadLimitKBps);
+    await this.putChanged(p, pending, 'aria2_continue', this.aria2Continue);
+    await this.putChanged(p, pending, 'aria2_file_allocation', this.aria2FileAllocation);
+    await this.putChanged(p, pending, 'aria2_disk_cache_mb', this.aria2DiskCacheMB);
+    await this.putChanged(p, pending, 'aria2_user_agent', this.aria2UserAgent);
+    await this.putChanged(p, pending, 'aria2_connect_timeout', this.aria2ConnectTimeoutSec);
+    await this.putChanged(p, pending, 'aria2_timeout', this.aria2TimeoutSec);
+    await this.putChanged(p, pending, 'aria2_max_tries', this.aria2MaxTries);
+    await this.putChanged(p, pending, 'aria2_retry_wait', this.aria2RetryWaitSec);
+    await this.putChanged(p, pending, 'adblock_enabled', this.adblockEnabled);
+    await this.putChanged(p, pending, 'block_popups', this.blockPopups);
+    await this.putChanged(p, pending, 'adblock_whitelist', adblockWhitelistJson);
+    await this.putChanged(p, pending, 'cosmetic_filter_enabled', this.cosmeticFilterEnabled);
+    await this.putChanged(p, pending, 'custom_cosmetic_rules', customCosmeticRulesJson);
+    await this.putChanged(p, pending, 'data_saver', this.dataSaver);
+    await this.putChanged(p, pending, 'preview_video', this.previewVideo);
+    await this.putChanged(p, pending, 'play_video_landscape', this.playVideoLandscape);
+    await this.putChanged(p, pending, 'theme_mode', this.themeMode);
+    await this.putChanged(p, pending, 'immersive', this.immersive);
+    await this.putChanged(p, pending, 'follow_light_sensor', this.followLightSensor);
+    await this.putChanged(p, pending, 'accent_color', this.accentColor);
+    await this.putChanged(p, pending, 'material_strength', this.materialStrength);
+    await this.putChanged(p, pending, 'categorize_by_type', this.categorizeByType);
+    await this.putChanged(p, pending, 'auto_unzip_zip', this.autoUnzipZip);
+    await this.putChanged(p, pending, 'clipboard_check', this.clipboardCheck);
+    await this.putChanged(p, pending, 'check_updates_on_start', this.checkUpdatesOnStart);
+    await this.putChanged(p, pending, 'drive_client_id', this.driveClientId);
+    await this.putChanged(p, pending, 'drive_access_token', this.driveAccessToken);
+    await this.putChanged(p, pending, 'drive_refresh_token', this.driveRefreshToken);
+    await this.putChanged(p, pending, 'search_engine_name', this.searchEngineName);
+    await this.putChanged(p, pending, 'homepage_url', this.homepageUrl);
+    await this.putChanged(p, pending, 'search_suggestions', this.searchSuggestions);
+    await this.putChanged(p, pending, 'javascript_enabled', this.javascriptEnabled);
+    await this.putChanged(p, pending, 'images_enabled', this.imagesEnabled);
+    await this.putChanged(p, pending, 'cookies_enabled', this.cookiesEnabled);
+    await this.putChanged(p, pending, 'text_size_percent', this.textSizePercent);
+    await this.putChanged(p, pending, 'force_zoom', this.forceZoom);
+    await this.putChanged(p, pending, 'text_reflow', this.textReflow);
+    await this.putChanged(p, pending, 'web_dark_mode', this.webDarkMode);
+    await this.putChanged(p, pending, 'do_not_track', this.doNotTrack);
+    await this.putChanged(p, pending, 'allow_selection_copy_paste', this.allowSelectionCopyPaste);
+    await this.putChanged(p, pending, 'restore_tabs_on_start', this.restoreTabsOnStart);
+    await this.putChanged(p, pending, 'allow_new_window', this.allowNewWindow);
+    await this.putChanged(p, pending, 'bottom_address_bar', this.bottomAddressBar);
+    await this.putChanged(p, pending, 'clear_cookies_on_exit', this.clearCookiesOnExit);
+    await this.putChanged(p, pending, 'clear_history_on_exit', this.clearHistoryOnExit);
+    await this.putChanged(p, pending, 'clear_web_storage_on_exit', this.clearWebStorageOnExit);
+    await this.putChanged(p, pending, 'clear_cache_on_exit', this.clearCacheOnExit);
+    await this.putChanged(p, pending, 'auto_retry', this.autoRetry);
+    await this.putChanged(p, pending, 'retry_count', this.retryCount);
+    await this.putChanged(p, pending, 'retry_interval_sec', this.retryIntervalSec);
+    await this.putChanged(p, pending, 'network_switch_reconnect', this.networkSwitchReconnect);
+    await this.putChanged(p, pending, 'download_timeout_sec', this.downloadTimeoutSec);
+    await this.putChanged(p, pending, 'delete_links_after_days', this.deleteLinksAfterDays);
+    await this.putChanged(p, pending, 'delete_only_finished', this.deleteOnlyFinished);
+    await this.putChanged(p, pending, 'notifications_enabled', this.notificationsEnabled);
+    await this.putChanged(p, pending, 'show_persistent_notification', this.showPersistentNotification);
+    await this.putChanged(p, pending, 'show_progressbar_notification', this.showProgressbarNotification);
+    await this.putChanged(p, pending, 'show_action_buttons_notification', this.showActionButtonsNotification);
+    await this.putChanged(p, pending, 'combine_notifications', this.combineNotifications);
+    await this.putChanged(p, pending, 'play_sound_on_complete', this.playSoundOnComplete);
+    await this.putChanged(p, pending, 'vibrate_on_complete', this.vibrateOnComplete);
+    await this.putChanged(p, pending, 'sniff_extra_types', this.sniffExtraTypes);
     // r716：四条嗅探增强开关落盘
-    await this.putChanged(p, 'sniff_early_inject', this.sniffEarlyInject);
-    await this.putChanged(p, 'sniff_body_mine', this.sniffBodyMine);
-    await this.putChanged(p, 'sniff_probe_on_enqueue', this.sniffProbeOnEnqueue);
-    await this.putChanged(p, 'sniff_ad_source_block', this.sniffAdSourceBlock);
-    await this.putChanged(p, 'sniff_mse_hint', this.sniffMseHint);
-    await this.putChanged(p, 'close_tab_after_capture', this.closeTabAfterCapture);
-    await this.putChanged(p, 'capture_page_title', this.capturePageTitle);
-    await this.putChanged(p, 'smart_download', this.smartDownload);
+    await this.putChanged(p, pending, 'sniff_early_inject', this.sniffEarlyInject);
+    await this.putChanged(p, pending, 'sniff_body_mine', this.sniffBodyMine);
+    await this.putChanged(p, pending, 'sniff_probe_on_enqueue', this.sniffProbeOnEnqueue);
+    await this.putChanged(p, pending, 'sniff_ad_source_block', this.sniffAdSourceBlock);
+    await this.putChanged(p, pending, 'sniff_mse_hint', this.sniffMseHint);
+    await this.putChanged(p, pending, 'close_tab_after_capture', this.closeTabAfterCapture);
+    await this.putChanged(p, pending, 'capture_page_title', this.capturePageTitle);
+    await this.putChanged(p, pending, 'smart_download', this.smartDownload);
     await p.flush();
+    pending.forEach((encoded: string, key: string) => {
+      this.savedSnapshot.set(key, encoded);
+    });
   }
 
   /** 当前搜索引擎 */
@@ -663,13 +842,41 @@ export class SettingsStore {
     return this.getBrowserUserAgentFor(desktopMode, '');
   }
 
-  /** 可注册域名（google.com / missav.ws）：UA 记忆按它存，别按 www. 这种子域存，否则换个子域就失忆 */
+  /** 可注册域名（google.com / missav.ws）：UA 记忆按它存，别按 www. 这种子域存，否则换个子域就失忆。
+   *  co.uk / com.cn 这类二级公共后缀要多留一段（example.co.uk 而不是 co.uk），
+   *  否则不同站点会共享同一份 UA 配置；IP / localhost 按完整主机名存，不截断 */
   private static registrableOf(host: string): string {
-    const parts: string[] = (host ?? '').toLowerCase().split('.').filter((p: string) => p.length > 0);
+    const raw: string = host ?? '';
+    const h: string = raw.toLowerCase();
+    if (h.includes(':') || h === 'localhost') {
+      return raw;
+    }
+    const parts: string[] = h.split('.').filter((part: string) => part.length > 0);
+    if (parts.length === 4 && parts.join('.') === h) {
+      let isIp: boolean = true;
+      for (const part of parts) {
+        if (part.length > 3 || part.replace(new RegExp('[0-9]', 'g'), '').length > 0 ||
+          (part.length === 3 && part > '255')) {
+          isIp = false;
+          break;
+        }
+      }
+      if (isIp) {
+        return raw;
+      }
+    }
     if (parts.length <= 2) {
       return parts.join('.');
     }
-    return parts.slice(-2).join('.');
+    const twoLevelSuffixes: string[] = ['co.uk', 'org.uk', 'com.cn', 'net.cn', 'org.cn',
+      'com.tw', 'com.hk', 'com.sg', 'com.au', 'net.au', 'co.jp', 'co.kr', 'com.br',
+      'com.mx', 'co.in', 'com.ar', 'co.za', 'com.tr', 'com.pl', 'com.vn', 'com.my',
+      'com.ph', 'co.id', 'com.pk', 'com.bd', 'com.np', 'com.lk', 'com.kh', 'com.mm'];
+    const lastTwo: string = parts.slice(-2).join('.');
+    if (twoLevelSuffixes.includes(lastTwo)) {
+      return parts.slice(-3).join('.');
+    }
+    return lastTwo;
   }
 
   /** 谷歌系域名：Google 只按 UA 里的 Chrome 版本判断，系统 UA 一定被判“浏览器过期”，固定用伪装 UA */
@@ -749,18 +956,29 @@ export class SettingsStore {
     return this.customUserAgent;
   }
 
-  /** 取某站点单独配置的限速（KB/s），没有配置返回 -1（不是 0：0 在设置里表示“不限速”） */
+  /** 取某站点单独配置的限速（KB/s），没有配置返回 -1（不是 0：0 在设置里表示“不限速”）。
+   *  精确域名优先；父域配置取最长匹配，子域的独立限速不会被先插入的父域盖掉 */
   getSiteSpeedLimitForUrl(url: string): number {
     try {
       const host: string = SettingsStore.hostOf(url);
       if (host.length === 0) {
         return -1;
       }
+      let bestLength: number = 0;
+      let bestValue: number = -1;
       for (const domain of Object.keys(this.siteSpeedLimits)) {
-        if (host === domain || host.endsWith(`.${domain}`)) {
+        if (domain.length === 0) {
+          continue;
+        }
+        if (host === domain) {
           return this.siteSpeedLimits[domain];
         }
+        if (domain.length > bestLength && host.endsWith(`.${domain}`)) {
+          bestLength = domain.length;
+          bestValue = this.siteSpeedLimits[domain];
+        }
       }
+      return bestValue;
     } catch (e) {
       // 忽略
     }
@@ -769,17 +987,8 @@ export class SettingsStore {
 
   /** 取某站点的限速（KB/s），没有按站点设置时返回全局限速 */
   getSpeedLimitForUrl(url: string): number {
-    try {
-      const host: string = SettingsStore.hostOf(url);
-      for (const domain of Object.keys(this.siteSpeedLimits)) {
-        if (host === domain || host.endsWith(`.${domain}`)) {
-          return this.siteSpeedLimits[domain];
-        }
-      }
-    } catch (e) {
-      // 忽略
-    }
-    return this.speedLimitKBps;
+    const siteLimit: number = this.getSiteSpeedLimitForUrl(url);
+    return siteLimit === -1 ? this.speedLimitKBps : siteLimit;
   }
 
   /** 某域名是否在广告拦截白名单里 */

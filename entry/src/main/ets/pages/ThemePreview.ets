@@ -59,7 +59,8 @@ export struct ThemePreview {
         author: (obj.author ?? '') as string,
         description: (obj.description ?? '') as string,
         dark: (obj.dark ?? false) as boolean,
-        accentColor: (obj.accentColor ?? '#1A73E8') as string,
+        // r751：强调色格式校验，非法值回退默认蓝（防脏主题把材质色带坏）
+        accentColor: ThemePreview.validAccentColor((obj.accentColor ?? '') as string),
         url: url
       };
       this.theme = info;
@@ -68,6 +69,11 @@ export struct ThemePreview {
       logWarn(this.errorMsg);
     }
     this.loading = false;
+  }
+
+  /** r751：强调色须为 #RRGGBB / #AARRGGBB，否则回退默认 */
+  private static validAccentColor(color: string): string {
+    return /^#([0-9a-fA-F]{6}|[0-9a-fA-F]{8})$/.test(color) ? color : '#1A73E8';
   }
 
   private async installTheme(): Promise<void> {
@@ -88,7 +94,7 @@ export struct ThemePreview {
       Text('从主题链接拉取主题预览并安装。主题 JSON 格式：{"name","author","description","dark","accentColor"}。')
         .fontSize(13).fontColor(Theme.muted()).padding({ left: 16, right: 16, top: 12, bottom: 8 })
 
-      Row() {
+      Row({ space: 8 }) {
         TextInput({ placeholder: '主题 JSON 地址，如 https://…/theme.json', text: this.themeUrl })
           .layoutWeight(1)
           .onChange((v: string) => {

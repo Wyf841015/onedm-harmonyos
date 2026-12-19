@@ -103,32 +103,71 @@ export struct CapturedLinks {
     });
   }
 
-  /** 全部下载 */
-  private downloadAll(): void {
-    const grabbed: GrabbedLink[] = this.links.map((l: CapturedLink) =>
-      new GrabbedLink(l.url, l.headersJson, l.playlistText));
-    if (grabbed.length === 0) {
+  /**
+   * 全部下载。r751：按来源页分组入队（每组带自己的 Referer/请求头
+   * 上下文，原先整批以空来源入队会丢防盗链头），逐组统计成败如实提示。
+   */
+  private async downloadAll(): Promise<void> {
+    if (this.links.length === 0) {
       return;
     }
-    // r560：全部下载同样先过滤网页/非媒体候选并按 URL 去重。
-    const sanitized: GrabQueueSanitizeResult = sanitizeGrabQueueLinks(
-      grabbed, '', SettingsStore.getInstance().sniffExtraTypes);
-    if (sanitized.filtered > 0 || sanitized.deduped > 0) {
-      logInfo(`已捕获链接入队过滤: 原 ${grabbed.length} 条，过滤网页/非媒体 ` +
-        `${sanitized.filtered} 条，同址去重 ${sanitized.deduped} 条，入队 ${sanitized.links.length} 条`);
+    const groups: Map<string, CapturedLink[]> = new Map<string, CapturedLink[]>();
+    for (const l of this.links) {
+      const group: CapturedLink[] | undefined = groups.get(l.pageUrl);
+      if (group !== undefined) {
+        group.push(l);
+      } else {
+        groups.set(l.pageUrl, [l]);
+      }
     }
-    if (sanitized.links.length === 0) {
+    const ctx = getContext(this) as common.UIAbilityContext;
+    let total: number = 0;
+    let failedGroups: number = 0;
+    let firstError: string = '';
+    let filtered: number = 0;
+    let deduped: number = 0;
+    for (const pageUrl of Array.from(groups.keys())) {
+      const grabbed: GrabbedLink[] = (groups.get(pageUrl) as CapturedLink[]).map((l: CapturedLink) =>
+        new GrabbedLink(l.url, l.headersJson, l.playlistText));
+      // r560：入队前过滤网页/非媒体候选并按 URL 去重（按组口径不变）
+      const sanitized: GrabQueueSanitizeResult = sanitizeGrabQueueLinks(
+        grabbed, pageUrl, SettingsStore.getInstance().sniffExtraTypes);
+      filtered += sanitized.filtered;
+      deduped += sanitized.deduped;
+      if (sanitized.links.length === 0) {
+        continue;
+      }
+      try {
+        total += await Grabber.getInstance().addAllToQueue(sanitized.links, pageUrl, ctx);
+      } catch (e) {
+        failedGroups++;
+        const msg: string = (e as Error).message || '';
+        logWarn(`已捕获链接分组入队失败: 来源 ${pageUrl}，原因 ${msg}`);
+        if (firstError.length === 0) {
+          firstError = msg;
+        }
+      }
+    }
+    if (filtered > 0 || deduped > 0) {
+      logInfo(`已捕获链接入队过滤: 原 ${this.links.length} 条，过滤网页/非媒体 ` +
+        `${filtered} 条，同址去重 ${deduped} 条，入队 ${total} 条`);
+    }
+    if (total === 0 && failedGroups === 0) {
       promptAction.showToast({ message: '没有可下载的媒体链接' });
       return;
     }
-    Grabber.getInstance().addAllToQueue(sanitized.links, '', getContext(this) as common.UIAbilityContext).then((count: number) => {
-      promptAction.showToast({ message: `已加入 ${count} 个下载任务` });
+    promptAction.showToast({
+      message: failedGroups > 0
+        ? `已加入 ${total} 个下载任务，${failedGroups} 个来源组失败: ${firstError}`
+        : `已加入 ${total} 个下载任务`
     });
   }
 
   private removeOne(url: string): void {
     CapturedLinksStore.getInstance().remove(url).then(() => {
       this.links = CapturedLinksStore.getInstance().getAll();
+    }).catch((e: Error) => {
+      promptAction.showToast({ message: `删除链接失败: ${e.message || ''}` });
     });
   }
 
@@ -136,6 +175,8 @@ export struct CapturedLinks {
     CapturedLinksStore.getInstance().clear().then(() => {
       this.links = [];
       promptAction.showToast({ message: '已清空' });
+    }).catch((e: Error) => {
+      promptAction.showToast({ message: `清空链接失败: ${e.message || ''}` });
     });
   }
 

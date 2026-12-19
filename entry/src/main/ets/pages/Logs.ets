@@ -143,10 +143,8 @@ export struct Logs {
       // r164：先确立公共下载目录（手机走选择器 DOWNLOAD 模式取目录 URI 直接用），再写文件、复制过去；
       // 写文件本身也要走公共目录，确立失败就直接提示，不写沙箱。
       const base: string = await PublicDownloadDir.ensurePublicDirPath(context);
-      if (base.length === 0) {
-        promptAction.showToast({ message: '系统下载目录未确立，无法导出日志' });
-        return;
-      }
+      // r751：系统下载目录不可用不再直接放弃——先写沙箱临时文件，
+      // 再退到应用专属目录导出并如实提示（见下方回退分支）
       // r218：临时文件写沙箱（writeTextFileToSandbox），再由 exportToPublicDir 拷到公共目录；
       // 直接写公共目录再拷到同一位置，源和目标是同一个文件，TRUNC 会先把文件清成 0 字节，导出的就是空白日志。
       const src: string = MediaHelper.writeTextFileToSandbox(context, fileName, content);
@@ -156,7 +154,11 @@ export struct Logs {
       }
       let out: string = '';
       if (base.length > 0) {
-        out = (await MediaHelper.exportToPublicDir(context, src, fileName)).path;
+        try {
+          out = (await MediaHelper.exportToPublicDir(context, src, fileName)).path;
+        } catch (e) {
+          out = '';
+        }
       }
       if (out.length > 0) {
         this.exportPath = out;
@@ -167,8 +169,8 @@ export struct Logs {
       this.exportPath = sandbox.length > 0 ? sandbox : src;
       promptAction.showToast({
         message: sandbox.length > 0
-          ? '没有系统下载目录权限，已导出到应用专属目录（文件管理器看不到）'
-          : '导出失败'
+          ? '系统下载目录不可用，已导出到应用专属目录（文件管理器看不到）'
+          : '系统下载目录不可用，导出失败，仅保留沙箱临时文件'
       });
     } catch (e) {
       promptAction.showToast({ message: `导出失败: ${(e as Error).message}` });

@@ -17,6 +17,8 @@ export struct ManualFilters {
   @State selected: Set<string> = new Set<string>();
 
   async aboutToAppear(): Promise<void> {
+    // r751：规则源懒加载接线——进页先确保 FilterSourceStore 已载入再读手动规则
+    await FilterSourceStore.getInstance().ensureLoaded('manual-filters');
     await this.reload();
   }
 

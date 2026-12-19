@@ -5,6 +5,7 @@
  */
 import fs from '@ohos.file.fs';
 import cryptoFramework from '@ohos.security.cryptoFramework';
+import { readFullyExact } from '../utils/FsIo';
 
 type HashAlgorithm = 'MD5' | 'SHA256';
 
@@ -39,7 +40,9 @@ export class HashUtil {
         }
         const len: number = Math.min(CHUNK, stat.size - offset);
         const buf: ArrayBuffer = new ArrayBuffer(len);
-        fs.readSync(fd, buf, { offset: offset, length: len });
+        // r751（审查表 HashUtil:42 ✅）：readFullyExact 读满 len 字节，
+        // 短读/截断直接抛错，不再把未读零字节计入摘要
+        readFullyExact(fd, buf, len, offset);
         await md.update({ data: new Uint8Array(buf) });
         offset += len;
         if (onProgress) {
@@ -71,6 +74,21 @@ export class HashUtil {
       bytes[i] = text.charCodeAt(i) & 0xff;
     }
     const md = cryptoFramework.createMd('SHA1');
+    await md.update({ data: bytes });
+    const digest = await md.digest();
+    return HashUtil.bytesToHex(new Uint8Array(digest.data));
+  }
+
+  /**
+   * r751：算一段 ASCII 文本的 MD5（小写十六进制），与 sha1Text 同口径
+   * 逐字符转字节（斗鱼直播签名等 ASCII 场景用）；不会用于非 ASCII 文本。
+   */
+  static async md5Text(text: string): Promise<string> {
+    const bytes: Uint8Array = new Uint8Array(text.length);
+    for (let i = 0; i < text.length; i++) {
+      bytes[i] = text.charCodeAt(i) & 0xff;
+    }
+    const md = cryptoFramework.createMd('MD5');
     await md.update({ data: bytes });
     const digest = await md.digest();
     return HashUtil.bytesToHex(new Uint8Array(digest.data));

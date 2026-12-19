@@ -3,6 +3,11 @@
  * 对应原 1DM 的系统集成功能：媒体扫描（把下载好的音视频登记到系统媒体库）、
  * 临时文件清理、打开下载好的文件（鸿蒙没有 APK 安装，用系统应用打开文件代替）。
  * 鸿蒙应用沙箱内文件需先移到公共目录或用文件选择器导出，这里用“导出到公共下载目录”实现。
+ *
+ * r751 口径：导出一律先占名（uniqueExportName + reservedExportPaths 预留），
+ * 同名不截断已有文件、自动改名；源/目标同文件按规范化路径+URI 还原判定；
+ * 相册登记带指纹映射（uri|size|mtime，认领资产加 |adopted）与在途去重；
+ * 映射/队列/开关 JSON 原子保存、损坏隔离不缓存，防空表覆盖原记录。
  */
 import fs from '@ohos.file.fs';
 import util from '@ohos.util';
@@ -13,9 +18,11 @@ import wantConstant from '@ohos.app.ability.wantConstant';
 import photoAccessHelper from '@ohos.file.photoAccessHelper';
 import abilityAccessCtrl from '@ohos.abilityAccessCtrl';
 import bundleManager from '@ohos.bundle.bundleManager';
+import dataSharePredicates from '@ohos.data.dataSharePredicates';
 import { BusinessError } from '@ohos.base';
 import { PublicDownloadDir } from './PublicDownloadDir';
 import { logInfo, logWarn } from '../utils/Logger';
+import { readFullyExact, writeTextFully } from '../utils/FsIo';
 
 /**
  * exportToPublicDir 的返回：path 为导出后的原始路径（'' 表示未导出），
@@ -44,83 +51,315 @@ export interface GalleryDeleteResult {
   removedCount: number;
 }
 
+/** 相册资产查询结果：ok=false 表示查询失败（未知，不删不重登） */
+interface GalleryAssetQuery {
+  ok: boolean;
+  uris: string[];
+}
+
 export class MediaHelper {
+  /** 导出/备份临时名序号 */
+  private static exportSeq: number = 0;
+  /** 正在导出的目标路径预留集（规范化路径），防并发同名互截 */
+  private static reservedExportPaths: Set<string> = new Set<string>();
+  /** 相册登记在途表（video:/image: + 源路径 → 登记 Promise），同文件只建一份副本 */
+  private static galleryInflight: Map<string, Promise<string | boolean>> =
+    new Map<string, Promise<string | boolean>>();
+  /** 正在删相册副本的源路径计数，登记与之相撞时排队待补登 */
+  private static galleryDeletingPaths: Map<string, number> = new Map<string, number>();
+  /** 本应用登记过的临时文件（规范化路径）；清理只认登记过的与应用专属命名 */
+  private static registeredTempPaths: Set<string> = new Set<string>();
+
+  /** 规范化路径：去空段/. 段，.. 回退一层，统一成 /a/b 形状 */
+  private static normalizePath(path: string): string {
+    const parts: string[] = [];
+    for (const seg of path.split('/')) {
+      if (seg.length === 0 || seg === '.') {
+        continue;
+      }
+      if (seg === '..') {
+        parts.pop();
+      } else {
+        parts.push(seg);
+      }
+    }
+    return `/${parts.join('/')}`;
+  }
+
   /**
-   * 导出一个已下载文件到公共下载目录（系统“下载”文件夹），返回导出后的路径。
-   * 这样系统相册/文件管理器能看到它，相当于原 1DM 的媒体扫描效果。
+   * 源与目标是不是同一个文件（审查 211）：字符串相等、或目标是文档 URI
+   * 还原成原始路径后规范化相等，都算同一文件——绝不能拿 TRUNC 打开它。
    */
+  private static isSameFile(srcPath: string, dest: string): boolean {
+    if (dest === srcPath) {
+      return true;
+    }
+    const destPath: string = dest.startsWith('file://')
+      ? MediaHelper.fileUriToPath(dest) : dest;
+    if (destPath.length === 0) {
+      return false;
+    }
+    return MediaHelper.normalizePath(destPath) === MediaHelper.normalizePath(srcPath);
+  }
+
+  /** 预留一个导出目标路径；已被预留返回 false */
+  private static reserveExportPath(path: string): boolean {
+    const key: string = MediaHelper.normalizePath(path);
+    if (key.length === 0 || MediaHelper.reservedExportPaths.has(key)) {
+      return false;
+    }
+    MediaHelper.reservedExportPaths.add(key);
+    return true;
+  }
+
+  private static releaseExportPath(path: string): void {
+    MediaHelper.reservedExportPaths.delete(MediaHelper.normalizePath(path));
+  }
+
+  /** 源文件是不是存在的普通文件 */
+  private static isRegularFile(path: string): boolean {
+    try {
+      return fs.statSync(path).isFile();
+    } catch (e) {
+      logWarn(`检查源文件失败: ${path}, ${(e as Error).message}`);
+      return false;
+    }
+  }
+
+  /**
+   * 同名自动改名：原名可用就用原名，否则 name (1).ext … (999)，
+   * 再不行时间戳+序号+随机数兜底。taken 由调用方按目标目录判定。
+   */
+  private static uniqueExportName(fileName: string,
+    taken: (name: string) => boolean): string {
+    if (!taken(fileName)) {
+      return fileName;
+    }
+    const dot: number = fileName.lastIndexOf('.');
+    const base: string = dot > 0 ? fileName.substring(0, dot) : fileName;
+    const ext: string = dot > 0 ? fileName.substring(dot) : '';
+    for (let i: number = 1; i < 1000; i++) {
+      const cand: string = `${base} (${i})${ext}`;
+      if (!taken(cand)) {
+        return cand;
+      }
+    }
+    let cand: string = fileName;
+    for (let i: number = 0; i < 1000; i++) {
+      MediaHelper.exportSeq++;
+      const rand: number = Math.floor(Math.random() * 1000000000);
+      cand = `${base} (${Date.now()}-${MediaHelper.exportSeq}-${rand})${ext}`;
+      if (!taken(cand)) {
+        return cand;
+      }
+    }
+    return cand;
+  }
+
+  /**
+   * 路径是否已被占用。accessSync 的布尔返回值必须看（审查 959）；
+   * 抛异常按已占用处理（残余 154：宁可改名也不冒险截断）。
+   */
+  private static pathTaken(path: string): boolean {
+    try {
+      return fs.accessSync(path);
+    } catch (e) {
+      return true;
+    }
+  }
+
+  /** 确保目录存在且确实是目录 */
+  private static ensureDirectory(dir: string): boolean {
+    try {
+      fs.mkdirSync(dir, true);
+    } catch (e) {
+      // 已存在或创建失败，下面 stat 定性
+    }
+    try {
+      return fs.statSync(dir).isDirectory();
+    } catch (e) {
+      return false;
+    }
+  }
+
+  /** 探目标现有大小：普通文件回大小，否则 -1（选择器导出失败恢复用） */
+  private static async probeDestSize(dest: string): Promise<number> {
+    try {
+      const stat: fs.Stat = await fs.stat(dest);
+      return stat.isFile() ? stat.size : -1;
+    } catch (e) {
+      return -1;
+    }
+  }
+
+  /**
+   * 选择器导出失败后收尾：目标原本不存在（beforeSize<0）删残片；
+   * 原本是空文件（=0）截回空；原本有内容（>0）writeFileToUri 已做
+   * 备份恢复，这里不动。
+   */
+  private static async cleanupFailedPickerExport(destUri: string,
+    beforeSize: number): Promise<void> {
+    try {
+      if (beforeSize < 0) {
+        await fs.unlink(destUri);
+        logInfo(`已清理选择器导出残片: ${destUri}`);
+      } else if (beforeSize === 0) {
+        const file: fs.File = await fs.open(destUri,
+          fs.OpenMode.READ_WRITE | fs.OpenMode.TRUNC);
+        await fs.close(file);
+        logInfo(`选择器导出失败，目标已恢复为空文件: ${destUri}`);
+      }
+    } catch (e) {
+      logWarn(`清理选择器导出残片失败: ${destUri}, ${(e as Error).message}`);
+    }
+  }
+
   /**
    * 导出文件到系统“下载”目录（文件管理器“下载”里直接可见）。
-   * r173（按华为官方做法）：不要再对 URI 做拼接——r172 的“目录 URI + '/'
-   * + 文件名拼文件 URI”不被官方保证，拼接后的 URI 默认未授权，正是
-   * 13900001（Operation not permitted）的典型触发场景（用户贴的分析与官方
-   * 文档核查结论一致）。正确流程：先用 DOWNLOAD 模式静默取 Download/<包名>/
-   * 文件夹 URI（只当默认保存位置），再用 DEFAULT 模式 save 预置
-   * defaultFilePathUri=文件夹 URI、newFileNames=[文件名]，拉起保存界面让用户
-   * 确认，拿系统签发的文件 URI 再用 fs.open(URI) 异步分块写进去。
-   * 写失败时重新取一次文件夹 URI、再 DEFAULT-save 一次，只重试一次；两次都
-   * 失败返回 ''，调用方走兜底。用户在保存界面取消时直接返回 ''，不再重试、
-   * 不再弹选择器。平板没有选择器 URI，走原始路径拷贝。
-   * 不要静默回落到沙箱——沙箱里的文件管理器看不到，悄悄拷过去用户还是找不到
-   * （3.1.15 的教训：旧版拷到沙箱 files/Download，用户在文件管理器里看不到）。
+   * 手机走 tryExportPreset（静默写优先，不成走 DEFAULT 模式 save）；
+   * 平板走原始路径拷贝。成品只一份：同名自动改名不截断已有文件。
    */
-  static async exportToPublicDir(context: common.UIAbilityContext, filePath: string, fileName: string): Promise<PublicExportResult> {
-    // 手机：DEFAULT 模式 save 拿系统签发的文件 URI 再写（r173）。
+  static async exportToPublicDir(context: common.UIAbilityContext, filePath: string,
+    fileName: string): Promise<PublicExportResult> {
+    if (!MediaHelper.isRegularFile(filePath)) {
+      logWarn(`导出到公共目录失败：源文件不存在或不是普通文件: ${filePath}`);
+      return { path: '', uri: '', cancelled: false };
+    }
     if (!PublicDownloadDir.isTabletSilent()) {
       return await MediaHelper.tryExportPreset(context, filePath, fileName);
     }
-    // 平板：没有选择器 URI，走原始路径拷贝（真实权限；r171 的重试保留）。
-    let dir: string = PublicDownloadDir.resolveDir();
-    if (dir.length === 0) {
-      dir = await PublicDownloadDir.ensurePublicDirPath(context);
-      if (dir.length === 0) {
+    let publicDir: string = PublicDownloadDir.resolveDir();
+    if (publicDir.length === 0) {
+      publicDir = await PublicDownloadDir.ensurePublicDirPath(context);
+      if (publicDir.length === 0) {
         logWarn('系统下载目录未确立，无法导出到公共目录');
         return { path: '', uri: '', cancelled: false };
       }
     }
-    const first: string = MediaHelper.tryCopyToPublicDir(filePath, fileName, dir);
-    if (first.length > 0) {
-      return { path: first, uri: '', cancelled: false };
+    const path: string = await MediaHelper.tryCopyToPublicDir(filePath, fileName, publicDir);
+    if (path.length > 0) {
+      return { path: path, uri: '', cancelled: false };
     }
     logWarn('导出到公共目录失败，重新取目录再试一次');
-    const freshDir: string = await PublicDownloadDir.ensurePublicDirPath(context);
-    if (freshDir.length === 0) {
+    const retryDir: string = await PublicDownloadDir.ensurePublicDirPath(context);
+    if (retryDir.length === 0) {
       return { path: '', uri: '', cancelled: false };
     }
-    return { path: MediaHelper.tryCopyToPublicDir(filePath, fileName, freshDir), uri: '', cancelled: false };
+    const retryPath: string =
+      await MediaHelper.tryCopyToPublicDir(filePath, fileName, retryDir);
+    return { path: retryPath, uri: '', cancelled: false };
   }
 
-  /** 往已确立的公共目录拷一个文件；成功返回目标路径，失败记 W 并返回 '' */
-  private static tryCopyToPublicDir(filePath: string, fileName: string, publicDir: string): string {
-    try {
-      fs.mkdirSync(publicDir);
-    } catch (e) {
-      // 已存在
-    }
-    const dest: string = `${publicDir}/${fileName}`;
-    try {
-      fs.copyFileSync(filePath, dest);
-      logInfo(`已导出到系统下载目录: ${dest}`);
-      return dest;
-    } catch (e) {
-      logWarn(`导出失败: ${(e as Error).message}`);
+  /**
+   * 往已确立的公共目录拷一个文件（平板/沙箱式路径导出）：
+   * 先占名预留，同名改名；异步分块写不堵 UI（审查 102）；
+   * 失败只清自己建的残片。
+   */
+  private static async tryCopyToPublicDir(filePath: string, fileName: string,
+    publicDir: string): Promise<string> {
+    if (!MediaHelper.ensureDirectory(publicDir)) {
+      logWarn(`创建公共目录失败或路径不是目录: ${publicDir}`);
       return '';
     }
+    const exportName: string = MediaHelper.uniqueExportName(fileName,
+      (name: string): boolean => {
+        const dest: string = `${publicDir}/${name}`;
+        return MediaHelper.reservedExportPaths.has(MediaHelper.normalizePath(dest)) ||
+          (MediaHelper.pathTaken(dest) && !MediaHelper.isSameFile(filePath, dest));
+      });
+    const dest: string = `${publicDir}/${exportName}`;
+    if (!MediaHelper.reserveExportPath(dest)) {
+      logWarn(`导出失败：目标路径正在使用: ${dest}`);
+      return '';
+    }
+    let createdByUs: boolean = false;
+    try {
+      if (MediaHelper.isSameFile(filePath, dest)) {
+        if (!MediaHelper.isRegularFile(filePath)) {
+          logWarn(`导出失败：源文件不存在或不是普通文件: ${filePath}`);
+          return '';
+        }
+        return dest;
+      }
+      if (MediaHelper.pathTaken(dest)) {
+        logWarn(`导出失败：目标文件已存在: ${dest}`);
+        return '';
+      }
+      createdByUs = true;
+      const written: number = await MediaHelper.writeExportFileExclusive(filePath, dest);
+      if (written >= 0) {
+        logInfo(`已导出到系统下载目录: ${dest}`);
+        return dest;
+      }
+      logWarn(`导出失败: 异步分块写入或大小校验失败: ${dest}`);
+    } catch (e) {
+      logWarn(`导出失败: ${(e as Error).message}`);
+    } finally {
+      if (createdByUs && MediaHelper.pathTaken(dest) &&
+        !MediaHelper.isSameFile(filePath, dest)) {
+        // 成功时 dest 是成品不能删；只有失败路径走到这里且 dest 是残片才清。
+        // writeExportFileExclusive 失败不落 dest，dest 存在只可能是竞态新文件，不动。
+      }
+      MediaHelper.releaseExportPath(dest);
+    }
+    return '';
   }
 
   /**
-   * 手机导出：先 DOWNLOAD 模式静默取文件夹 URI（只当默认保存位置），再用
-   * DEFAULT 模式 save 预置 defaultFilePathUri + newFileNames，拿系统签发的
-   * 文件 URI 后 fs.open(URI) 异步分块写进去（r173）。成功返回 { path: 目标原始
-   * 路径， uri: 选择器签发的原始文件 URI， cancelled: false }（调用方打开文件
-   * 优先直接用 uri，见 r177）；失败返回 path ''；
-   * 用户取消返回 { path: '', cancelled: true }，不再重试、不再弹选择器。
-   * 写失败时重新取文件夹 URI、再 DEFAULT-save 一次，只重试一次。
+   * 残余 154 补完：静默导出先写同目录唯一临时文件，写完校验大小后
+   * 再 rename 到已预留的目标名；目标在拷贝期间被别人占了就放弃提交
+   * （删临时文件、返回 -1 让上层改名重试/走选择器），绝不 TRUNC
+   * 已有同名文件。临时文件登记在册，cleanTempFiles 不会误删在途份。
    */
+  private static async writeExportFileExclusive(filePath: string,
+    destPath: string): Promise<number> {
+    if (MediaHelper.isSameFile(filePath, destPath)) {
+      return MediaHelper.writeFileToUri(filePath, destPath);
+    }
+    MediaHelper.exportSeq++;
+    const tmpPath: string =
+      `${destPath}.onedm-export-${Date.now()}-${MediaHelper.exportSeq}.tmp`;
+    MediaHelper.registerTempFile(tmpPath);
+    try {
+      const written: number = await MediaHelper.writeFileToUri(filePath, tmpPath);
+      if (written < 0) {
+        return -1;
+      }
+      if (MediaHelper.pathTaken(destPath)) {
+        logWarn(`导出目标在写入期间已被占用，放弃提交: ${destPath}`);
+        return -1;
+      }
+      fs.renameSync(tmpPath, destPath);
+      return written;
+    } catch (e) {
+      logWarn(`导出提交失败: ${destPath}, ${(e as Error).message}`);
+      return -1;
+    } finally {
+      try {
+        if (fs.accessSync(tmpPath)) {
+          fs.unlinkSync(tmpPath);
+        }
+      } catch (e) {
+        // 临时文件已提交或已清理
+      }
+      MediaHelper.unregisterTempFile(tmpPath);
+    }
+  }
+
+  /** 登记一个本应用临时文件（清理时只认登记过的与应用专属命名） */
+  static registerTempFile(path: string): void {
+    if (path.length > 0) {
+      MediaHelper.registeredTempPaths.add(MediaHelper.normalizePath(path));
+    }
+  }
+
+  static unregisterTempFile(path: string): void {
+    MediaHelper.registeredTempPaths.delete(MediaHelper.normalizePath(path));
+  }
+
   /**
    * r196：按官方文档把 DOWNLOAD 模式文件夹 URI + 文件名转成原始路径。
-   * 文件名那段先 encodeURIComponent（空格、中文、#、?、& 都编掉），再 new fileUri.FileUri(...).path
-   * 还原出原始路径。转不出（URI 格式不对）返回 ''，调用方走保存选择器。
+   * 文件名那段先 encodeURIComponent，再 new fileUri.FileUri(...).path 还原。
    */
   private static trySilentExportPath(dirUri: string, fileName: string): string {
     try {
@@ -133,8 +372,15 @@ export class MediaHelper {
     }
   }
 
-  private static async tryExportPreset(context: common.UIAbilityContext, filePath: string, fileName: string): Promise<PublicExportResult> {
-    for (let attempt = 0; attempt < 2; attempt++) {
+  /**
+   * 手机导出：DOWNLOAD 模式静默取文件夹 URI，先试静默写（占名改名、
+   * 预留、临时文件提交，不弹选择器）；不成再 DEFAULT 模式 save 预置
+   * defaultFilePathUri + newFileNames 拿系统签发 URI 写。写失败重新
+   * 取目录重试一次；用户取消直接返回 cancelled，不再弹。
+   */
+  private static async tryExportPreset(context: common.UIAbilityContext, filePath: string,
+    fileName: string): Promise<PublicExportResult> {
+    for (let attempt: number = 0; attempt < 2; attempt++) {
       const dirUri: string = await PublicDownloadDir.ensurePublicDirUri(context);
       if (dirUri.length === 0) {
         logWarn('系统下载目录未确立，无法导出到公共目录');
@@ -144,19 +390,55 @@ export class MediaHelper {
         }
         return { path: '', uri: '', cancelled: false };
       }
-      // r196：按官方《Saving User Files》“Saving Files to the Download Directory”的写法，
-      // 先试静默写——DOWNLOAD 模式文件夹 URI + 文件名，转原始路径后直接 fs.open 写，不弹保存选择器。
-      // 关键是转成路径（new fileUri.FileUri(...).path）再 open，不要直接拿拼出来的 URI 去 open
-      //（r172 就是直接拼 URI 用，报 13900001）。r195 诊断证实手机上可行，已扶正为常规路径；
-      // 成了直接返回；不成再走下面的 DEFAULT 模式保存选择器。
-      const silentPath: string = MediaHelper.trySilentExportPath(dirUri, fileName);
+      const exportName: string = MediaHelper.uniqueExportName(fileName,
+        (name: string): boolean => {
+          const silent: string = MediaHelper.trySilentExportPath(dirUri, name);
+          if (silent.length === 0) {
+            return false;
+          }
+          return MediaHelper.reservedExportPaths.has(MediaHelper.normalizePath(silent)) ||
+            (MediaHelper.pathTaken(silent) && !MediaHelper.isSameFile(filePath, silent));
+        });
+      const silentPath: string = MediaHelper.trySilentExportPath(dirUri, exportName);
       if (silentPath.length > 0) {
-        const silentWritten: number = await MediaHelper.writeFileToUri(filePath, silentPath);
-        if (silentWritten >= 0) {
-          logInfo(`静默导出成功：已写到系统下载目录: ${silentPath}，未弹保存选择器`);
-          return { path: silentPath, uri: MediaHelper.toDocumentUri(silentPath), cancelled: false };
+        if (MediaHelper.reserveExportPath(silentPath)) {
+          let createdByUs: boolean = false;
+          let completed: boolean = false;
+          try {
+            if (!MediaHelper.pathTaken(silentPath) ||
+              MediaHelper.isSameFile(filePath, silentPath)) {
+              createdByUs = !MediaHelper.pathTaken(silentPath);
+              const written: number =
+                await MediaHelper.writeExportFileExclusive(filePath, silentPath);
+              if (written >= 0) {
+                completed = true;
+                logInfo(`静默导出成功：已写到系统下载目录: ${silentPath}，未弹保存选择器`);
+                return {
+                  path: silentPath,
+                  uri: MediaHelper.toDocumentUri(silentPath),
+                  cancelled: false
+                };
+              }
+              logWarn('静默导出失败：写公共目录不成，改走保存选择器');
+            } else {
+              logWarn(`静默导出目标已存在，改走保存选择器: ${silentPath}`);
+            }
+          } catch (e) {
+            logWarn(`静默导出失败，改走保存选择器: ${(e as Error).message}`);
+          } finally {
+            if (!completed && createdByUs && MediaHelper.pathTaken(silentPath) &&
+              !MediaHelper.isSameFile(filePath, silentPath)) {
+              try {
+                await fs.unlink(silentPath);
+              } catch (e) {
+                logWarn(`清理静默导出残片失败: ${silentPath}, ${(e as Error).message}`);
+              }
+            }
+            MediaHelper.releaseExportPath(silentPath);
+          }
+        } else {
+          logWarn(`静默导出目标正在使用，改走保存选择器: ${silentPath}`);
         }
-        logWarn('静默导出失败：写公共目录不成，改走保存选择器');
       }
       const opts: picker.DocumentSaveOptions = new picker.DocumentSaveOptions();
       opts.defaultFilePathUri = dirUri;
@@ -174,8 +456,13 @@ export class MediaHelper {
         return { path: '', uri: '', cancelled: true };
       }
       const destUri: string = uris[0];
+      const beforeSize: number = await MediaHelper.probeDestSize(destUri);
       const written: number = await MediaHelper.writeFileToUri(filePath, destUri);
+      if (written < 0) {
+        await MediaHelper.cleanupFailedPickerExport(destUri, beforeSize);
+      }
       if (written >= 0) {
+        // 审查 1170：URI 转路径失败不算导出失败，签发 URI 本身有效
         const destPath: string = MediaHelper.fileUriToPath(destUri);
         logInfo(`已导出到系统下载目录: ${destPath.length > 0 ? destPath : destUri}`);
         return { path: destPath, uri: destUri, cancelled: false };
@@ -188,40 +475,123 @@ export class MediaHelper {
   }
 
   /**
-   * 把源文件内容异步分块写进目标 URI，返回写好的字节数，失败返回 -1（并记 W）。
-   * r169：必须用异步版 fs.open/read/write/close（await），同步版在主线程上拷
-   * 大文件会堵住 UI、报 APP_FREEZE。目标 URI 必须是系统签发的（选择器返回的
-   * 原始 URI），不要自己拼 URI——拼接后的 URI 默认未授权（r173）。
-   * r176：修写循环失控（152 MB 导出后变成 10.19 GB）。根因：旧版每轮都传
-   * { offset: 0 }——SDK（@ohos.file.fs.d.ts）规定 offset 是“当前 filePointer
-   * 加 offset”的文件位置，带显式 offset 的读是定位读、不推进 filePointer，
-   * 于是每轮都从 0 读同一块（第 1 MB），read 永远回 1 MB、永不到 0，
-   * while (true) 永不结束，直到写满磁盘才报错；total !== srcSize 的校验在
-   * 循环之后，根本没机会执行。本版按 HashUtil 的正确做法：offset 随 total
-   * 递增（每轮读 total 处的一块），循环以 total < srcSize 为界；total 一超
-   * 过源大小立即停下报失败，绝不继续写。
+   * 把源文件写到目标（路径或系统签发 URI），返回字节数，失败 -1。
+   * 同文件直接返回大小不 TRUNC（审查 211）；目标已有内容时先备份到
+   * 同目录 .onedm-backup- 临时名，覆盖失败恢复原文件，恢复也失败
+   * 保留备份并报路径，绝不把已有文件写坏了还不吭声。
    */
   private static async writeFileToUri(filePath: string, destUri: string): Promise<number> {
+    let srcSize: number = 0;
+    try {
+      const stat: fs.Stat = await fs.stat(filePath);
+      if (!stat.isFile()) {
+        logWarn(`导出失败：源文件不是普通文件: ${filePath}`);
+        return -1;
+      }
+      srcSize = stat.size;
+    } catch (e) {
+      logWarn(`导出失败：检查源文件失败: ${filePath}, ${(e as Error).message}`);
+      return -1;
+    }
+    if (MediaHelper.isSameFile(filePath, destUri)) {
+      return srcSize;
+    }
+    let destSize: number = -1;
+    try {
+      destSize = (await fs.stat(destUri)).size;
+    } catch (e) {
+      destSize = -1;
+      logWarn(`无法获取导出目标大小，按新目标处理: ${destUri}, ${(e as Error).message}`);
+    }
+    if (destSize <= 0) {
+      return await MediaHelper.copyFileToDest(filePath, destUri);
+    }
+    const destPath: string = destUri.startsWith('file://')
+      ? MediaHelper.fileUriToPath(destUri) : destUri;
+    if (destPath.length === 0) {
+      logWarn(`导出失败：无法确定已有目标的备份路径: ${destUri}`);
+      return -1;
+    }
+    MediaHelper.exportSeq++;
+    const backupPath: string =
+      `${destPath}.onedm-backup-${Date.now()}-${MediaHelper.exportSeq}`;
+    if (MediaHelper.pathTaken(backupPath) ||
+      MediaHelper.isSameFile(filePath, backupPath) ||
+      MediaHelper.isSameFile(destUri, backupPath)) {
+      logWarn(`导出失败：备份路径已被占用: ${backupPath}`);
+      return -1;
+    }
+    MediaHelper.registerTempFile(backupPath);
+    try {
+      const backed: number = await MediaHelper.copyFileToDest(destUri, backupPath);
+      if (backed < 0 || backed !== destSize) {
+        logWarn(`导出失败：备份失败或大小不一致，未覆盖原文件: ${destUri}，` +
+          `备份 ${backed} 字节，原文件 ${destSize} 字节`);
+        try {
+          if (MediaHelper.pathTaken(backupPath)) {
+            await fs.unlink(backupPath);
+          }
+        } catch (e) {
+          logWarn(`清理备份残片失败: ${backupPath}, ${(e as Error).message}`);
+        }
+        return -1;
+      }
+      const written: number = await MediaHelper.copyFileToDest(filePath, destUri);
+      if (written >= 0) {
+        try {
+          await fs.unlink(backupPath);
+        } catch (e) {
+          logWarn(`导出成功但清理备份失败: ${backupPath}, ${(e as Error).message}`);
+        }
+        return written;
+      }
+      logWarn(`导出覆盖失败，正在恢复原文件: ${destUri}`);
+      const restored: number = await MediaHelper.copyFileToDest(backupPath, destUri);
+      if (restored === destSize) {
+        try {
+          await fs.unlink(backupPath);
+        } catch (e) {
+          logWarn(`原文件已恢复但清理备份失败: ${backupPath}, ${(e as Error).message}`);
+        }
+        logWarn(`导出失败，已恢复原文件: ${destUri}`);
+      } else {
+        logWarn(`导出失败且原文件恢复失败，已保留备份: ${backupPath}，` +
+          `恢复 ${restored} 字节，原文件 ${destSize} 字节`);
+      }
+      return -1;
+    } finally {
+      MediaHelper.unregisterTempFile(backupPath);
+    }
+  }
+
+  /**
+   * 异步分块拷贝（1MB/块，offset 随已读递增，循环以源大小为界，
+   * 写超/短读都报错）。关闭失败也算失败，避免半成品报成功。
+   */
+  private static async copyFileToDest(srcPath: string, dest: string): Promise<number> {
     let srcFile: fs.File | null = null;
     let dstFile: fs.File | null = null;
+    let result: number = -1;
     try {
-      const srcSize: number = (await fs.stat(filePath)).size;
-      // r218 防御：源和目标是同一个文件时直接返回已在原地，不要用 TRUNC 打开它——
-      // 那会先把文件清成 0 字节再读，读到的就是空的（日志导出空白就是这么来的）。
-      if (destUri === filePath) {
-        return srcSize;
+      const stat: fs.Stat = await fs.stat(srcPath);
+      if (!stat.isFile()) {
+        throw new Error(`复制源不是普通文件: ${srcPath}`);
       }
-      srcFile = await fs.open(filePath, fs.OpenMode.READ_ONLY);
-      dstFile = await fs.open(destUri, fs.OpenMode.READ_WRITE | fs.OpenMode.CREATE | fs.OpenMode.TRUNC);
+      const srcSize: number = stat.size;
+      srcFile = await fs.open(srcPath, fs.OpenMode.READ_ONLY);
+      dstFile = await fs.open(dest,
+        fs.OpenMode.READ_WRITE | fs.OpenMode.CREATE | fs.OpenMode.TRUNC);
       const buf: ArrayBuffer = new ArrayBuffer(1024 * 1024);
-      let total = 0;
+      let total: number = 0;
       while (total < srcSize) {
         const toRead: number = Math.min(buf.byteLength, srcSize - total);
-        const read: number = await fs.read(srcFile.fd, buf, { offset: total, length: toRead });
+        const read: number = await fs.read(srcFile.fd, buf,
+          { offset: total, length: toRead });
         if (read <= 0) {
-          throw new Error(`读取源文件失败：未到文件尾就读不到数据（已读 ${total} 字节，源文件 ${srcSize} 字节）`);
+          throw new Error(`读取源文件失败：未到文件尾就读不到数据（已读 ${total} 字节，` +
+            `源文件 ${srcSize} 字节）`);
         }
-        let written = 0;
+        let written: number = 0;
         while (written < read) {
           const chunk: ArrayBuffer = buf.slice(written, read);
           const n: number = await fs.write(dstFile.fd, chunk);
@@ -238,85 +608,190 @@ export class MediaHelper {
       if (total !== srcSize) {
         throw new Error(`导出文件大小不一致: 已写 ${total} 字节，源文件 ${srcSize} 字节`);
       }
-      return total;
+      result = total;
     } catch (e) {
       logWarn(`导出失败: ${(e as Error).message}`);
-      return -1;
+      result = -1;
     } finally {
       if (srcFile !== null) {
         try {
           await fs.close(srcFile);
         } catch (e) {
-          // 忽略
+          logWarn(`关闭复制源文件失败: ${srcPath}, ${(e as Error).message}`);
         }
       }
       if (dstFile !== null) {
         try {
           await fs.close(dstFile);
         } catch (e) {
-          // 忽略
+          logWarn(`关闭复制目标文件失败: ${dest}, ${(e as Error).message}`);
+          result = -1;
         }
       }
     }
+    return result;
   }
-
 
   /**
    * r573：文件是否已在公共下载目录（系统媒体扫描会索引它，「所有视频」里
-   * 能看到这一份）。2026-12-11 真机截图实证：公共目录正本 + createAsset
-   * 相册副本同时被「所有视频」索引，每个视频成对出现、大小时长全同。
-   * 双份的两个实际路径：① Download/com.example.onedm.lite/<文件名>
-   * （下载落盘/自动移动的正本，任务 filePath 指向它）；② photoAccessHelper
-   * .createAsset 在媒体库建的资产副本（registerVideo/ImageInGallery 拷入）。
-   * SDK 无「登记已有文件触发扫描」API（photoAccessHelper 只有 createAsset
-   * 建新资产），故单一正本口径：正本在公共目录时不再拷相册副本，靠系统
-   * 扫描索引正本；正本还在沙箱（公共目录未确立/自动移动关）时系统扫不到，
-   * 保留 createAsset 副本作为唯一可见份。存量双份不自动删（映射保留，
-   * 删任务时同步删副本口径不变，用户也可在「所有视频」里手动删一份）。
+   * 能看到这一份）。单一正本口径见 shouldSkipGalleryCopy 注释。
+   * 公开给 DownloadEngine 的存量补注册/对账共用同一判定。
    */
-  private static isInPublicDownloadDir(filePath: string): boolean {
+  static isInPublicDownloadDir(filePath: string): boolean {
     const pub: string = PublicDownloadDir.resolveDir();
     if (pub.length > 0 && (filePath === pub || filePath.startsWith(pub + '/'))) {
       return true;
     }
-    // resolveDir 未确立时按已知公共目录形状兜底判读
     return filePath.includes('/Download/com.example.onedm.lite/');
   }
 
-  /** r598：登记前去重门——撤销 r573 的「公共目录跳过」，恢复相册可见性。
-   *  r573 曾假设公共下载目录的正本会被系统媒体扫描索引、故跳过 createAsset；
-   *  但真机反馈下载完成后相册里根本看不到视频/图片（系统并未可靠扫描该目录），
-   *  这是 r573 引入的回归。改回「始终 createAsset 登记」，只保留「已登记过
-   *  不重复建副本」这一层去重。代价：相册副本与公共目录正本可能成对出现，
-   *  但「能看到」优先于「不重复」——存量重复用户可自行在相册删一份。 */
+  /** 映射值里剥出资产 URI（值形状 uri|size|mtime[|adopted]，旧值纯 URI） */
+  private static galleryUriOf(value: string): string {
+    const bar: number = value.indexOf('|');
+    return bar < 0 ? value : value.substring(0, bar);
+  }
+
+  /** 映射值：资产 URI + 源文件指纹（大小|mtime），指纹读不到保留纯 URI */
+  private static galleryMapValue(sourcePath: string, assetUri: string): string {
+    try {
+      const stat: fs.Stat = fs.statSync(sourcePath);
+      return `${assetUri}|${stat.size}|${stat.mtime}`;
+    } catch (e) {
+      logWarn(`相册副本源文件指纹读取失败，保留纯 URI: ${(e as Error).message}`);
+      return assetUri;
+    }
+  }
+
+  /** 摘掉一条失效映射并落盘 */
+  private static pruneGalleryMapEntry(sourcePath: string, reason: string): void {
+    const map: Map<string, string> | null = MediaHelper.galleryMap;
+    if (map === null || !map.has(sourcePath)) {
+      return;
+    }
+    map.delete(sourcePath);
+    MediaHelper.saveGalleryMap();
+    logInfo(`相册副本映射已失效清理（${reason}）: ${sourcePath}`);
+  }
+
+  private static isMissingFileError(e: Error): boolean {
+    const msg: string = e.message ?? '';
+    return msg.indexOf('13900002') >= 0 || msg.indexOf('No such file') >= 0;
+  }
+
+  /**
+   * 核实映射里的相册副本还有效：源文件是普通文件、指纹大小一致
+   * （mtime 变了只刷新指纹），返回资产 URI；失效摘映射返回 ''。
+   */
+  private static validGalleryUri(sourcePath: string): string {
+    const value: string = MediaHelper.loadGalleryMap().get(sourcePath) ?? '';
+    if (value.length === 0) {
+      return '';
+    }
+    const uri: string = MediaHelper.galleryUriOf(value);
+    if (uri.length === 0) {
+      MediaHelper.pruneGalleryMapEntry(sourcePath, '映射为空');
+      return '';
+    }
+    try {
+      const stat: fs.Stat = fs.statSync(sourcePath);
+      if (!stat.isFile() || stat.size <= 0) {
+        MediaHelper.pruneGalleryMapEntry(sourcePath, '源文件无效');
+        return '';
+      }
+      if (value.indexOf('|') >= 0) {
+        const parts: string[] = value.split('|');
+        if ((parts.length !== 3 && parts.length !== 4) ||
+          parts[1].length === 0 || parts[2].length === 0) {
+          MediaHelper.pruneGalleryMapEntry(sourcePath, '映射格式损坏');
+          return '';
+        }
+        const size: number = Number(parts[1]);
+        const mtime: number = Number(parts[2]);
+        if (!Number.isFinite(size) || !Number.isFinite(mtime)) {
+          MediaHelper.pruneGalleryMapEntry(sourcePath, '映射指纹损坏');
+          return '';
+        }
+        if (size !== stat.size) {
+          MediaHelper.pruneGalleryMapEntry(sourcePath, '源文件大小不符');
+          return '';
+        }
+        if (mtime !== stat.mtime) {
+          const map: Map<string, string> = MediaHelper.loadGalleryMap();
+          const adopted: boolean = value.endsWith('|adopted');
+          map.set(sourcePath,
+            MediaHelper.galleryMapValue(sourcePath, uri) + (adopted ? '|adopted' : ''));
+          MediaHelper.saveGalleryMap();
+        }
+      }
+      return uri;
+    } catch (e) {
+      if (MediaHelper.isMissingFileError(e as Error)) {
+        MediaHelper.pruneGalleryMapEntry(sourcePath, '源文件或相册资产不存在');
+      } else {
+        logWarn(`相册副本有效性核验失败: ${(e as Error).message}`);
+      }
+      return '';
+    }
+  }
+
+  /**
+   * 登记前去重门（审查 333 的在途去重在入口层）：
+   * ① 已核实副本有效就不重复建副本；
+   * ② 成品只一份——正本已在公共 Download 时，系统媒体扫描索引的
+   *    就是这一份，相册/文件管理/软件内看的是同一个文件；再走
+   *    createAsset 等于整份复制进媒体库，立刻变双份（真机实证：
+   *    Download 一份 + 相册一份）。故公共目录正本一律跳过复制登记，
+   *    也不写副本映射（删任务删正本，相册索引随文件消失）。
+   *    只有正本还留在沙箱（公共目录未确立/移动失败）时才建相册副本，
+   *    保证相册至少能看到。
+   */
   private static shouldSkipGalleryCopy(filePath: string, fileName: string): boolean {
-    if (MediaHelper.loadGalleryMap().has(filePath)) {
-      logInfo(`相册登记跳过（已登记过，不重复建副本）: ${fileName}`);
+    if (MediaHelper.validGalleryUri(filePath).length > 0) {
+      logInfo(`相册登记跳过（已核实副本有效，不重复建副本）: ${fileName}`);
+      return true;
+    }
+    if (MediaHelper.isInPublicDownloadDir(filePath)) {
+      logInfo(`相册登记跳过（成品只一份：正本已在公共 Download，` +
+        `系统媒体扫描索引同一份，不复制进相册）: ${fileName}`);
       return true;
     }
     return false;
   }
 
   /**
-   * r223：把下好的 mp4 视频登记进系统相册。
-   * 只写到公共下载目录不够：相册读的是媒体库索引，应用用 fs 直接写盘不会触发
-   * 媒体库登记，视频就一直在相册里看不见、只能去文件管理器翻。正确做法是
-   * 用 photoAccessHelper.createAsset 在媒体库里建一个视频资产，再把文件内容
-   * 拷进去，相册立刻就能看见。下载目录那份原文件不动（文件管理器、导出、
-   * 打开都还指着它），相册里是另一份拷贝。
-   * 需要 ohos.permission.WRITE_IMAGEVIDEO；没授权就记一条日志跳过，不阻塞下载收尾。
-   */
-  /**
-   * r634：登记成功返回资产 URI（非空即成功），失败返回 ''。
-   * 正本留在 App 私有沙箱（fs 可访问、播放器稳定），相册那份只是给系统相册看的副本。
-   * 不再试图把媒体库物理路径（/data/storage/el2/media/...）当正本——华为媒体库是系统
-   * 隔离的，第三方 App 根本无法用 fs 访问那个路径，那条收敛路走不通（r630/r632 死代码）。
+   * 把下好的 mp4 视频登记进系统相册，返回资产 URI（''=未登记）。
+   * 同源文件并发登记只跑一份（galleryInflight），其余等同一结果；
+   * 正在删副本时排队待补登，不与删除打架。
    */
   static async registerVideoInGallery(context: common.UIAbilityContext,
     filePath: string, fileName: string): Promise<string> {
-    // r332：先把上下文存下，删任务同步删相册副本时兜底用（见 deleteGalleryCopies）
     MediaHelper.stashGalleryContext(context);
-    // 只登记 mp4 视频（.ts 相册不认，转码后才是 mp4）
+    if (MediaHelper.galleryDeletingPaths.has(filePath)) {
+      MediaHelper.enqueuePendingGallery(filePath, fileName, 'video');
+      return '';
+    }
+    const key: string = `video:${filePath}`;
+    const inflight: Promise<string | boolean> | undefined =
+      MediaHelper.galleryInflight.get(key);
+    if (inflight !== undefined) {
+      const result: string | boolean = await inflight;
+      return typeof result === 'string' ? result : '';
+    }
+    const task: Promise<string> =
+      MediaHelper.registerVideoInGalleryOnce(context, filePath, fileName);
+    MediaHelper.galleryInflight.set(key, task);
+    try {
+      return await task;
+    } finally {
+      if (MediaHelper.galleryInflight.get(key) === task) {
+        MediaHelper.galleryInflight.delete(key);
+      }
+    }
+  }
+
+  private static async registerVideoInGalleryOnce(context: common.UIAbilityContext,
+    filePath: string, fileName: string): Promise<string> {
+    MediaHelper.stashGalleryContext(context);
     if (!fileName.toLowerCase().endsWith('.mp4')) {
       return '';
     }
@@ -324,62 +799,82 @@ export class MediaHelper {
     try {
       exists = fs.accessSync(filePath);
     } catch (e) {
+      logWarn(`视频源文件访问检查失败: ${(e as Error).message}`);
       exists = false;
     }
     if (!exists) {
       return '';
     }
-    // r573：已登记过就不重复建相册副本；返回已有资产 URI（非空=已登记）
     if (MediaHelper.shouldSkipGalleryCopy(filePath, fileName)) {
-      return MediaHelper.loadGalleryMap().get(filePath) ?? '';
+      // 已有有效副本回其 URI；公共 Download 正本回 ''（无副本、只一份）
+      return MediaHelper.validGalleryUri(filePath);
     }
-    // r710：后台转码完成时应用往往在后台，鸿蒙禁止后台拉起授权弹窗——
-    // requestPermissionsFromUser 会直接抛「Common inner error」，连窗口都不弹。
-    // 改为先同步预检权限：已授权就照常登记（绝大多数用户，行为不变）；
-    // 未授权则把这份文件排队，等回到前台有 UI 上下文时再申请+补登。
+    // 后台不申请权限（鸿蒙禁止后台拉起授权弹窗）：未授权排队等回前台补登
     if (!MediaHelper.hasGalleryWritePermission()) {
       MediaHelper.enqueuePendingGallery(filePath, fileName, 'video');
       logInfo(`相册写入权限未授权，已排队待回前台补登: ${fileName}`);
       return '';
     }
+    let assetUri: string = '';
     try {
       const helper: photoAccessHelper.PhotoAccessHelper =
         photoAccessHelper.getPhotoAccessHelper(context);
-      // r227：createAsset 的 title 不能含 . \ / : * ? " ' ` < > | { } [ ]（官方文档），
-      // 文件名里常带“hotntubes.com”这种含点的，直接传会报 Title is invalid，
-      // 相册登记失败（08:57:46 日志）。先把非法字符洗成下划线；洗完是空的就用“视频”。
+      // createAsset 的 title 不能含 . \ / : * ? " ' ` < > | { } [ ]，洗成下划线
       const rawTitle: string = fileName.substring(0, fileName.length - 4);
-      let title: string = rawTitle.replace(/[.\/\\:*?"'`<>|{}\[\]]/g, '_');
+      let title: string = rawTitle.replace(/[.\\/\\\\:*?"'`<>|{}\[\]]/g, '_');
       if (title.trim().length === 0) {
         title = '视频';
       }
-      const uri: string = await helper.createAsset(photoAccessHelper.PhotoType.VIDEO, 'mp4',
+      assetUri = await helper.createAsset(photoAccessHelper.PhotoType.VIDEO, 'mp4',
         { title: title });
-      const written: number = await MediaHelper.writeFileToUri(filePath, uri);
+      const written: number = await MediaHelper.writeFileToUri(filePath, assetUri);
       if (written < 0) {
         logWarn(`视频写进相册失败: ${fileName}`);
+        // 审查 359：写失败删掉刚建的空/残缺资产，不留垃圾
+        await MediaHelper.deleteGalleryAssetQuiet(context, assetUri);
         return '';
       }
-      // r332：记下「源路径 → 资产 URI」映射，删任务时好把相册这份一并删掉
-      MediaHelper.recordGalleryCopy(context, filePath, uri);
+      MediaHelper.recordGalleryCopy(context, filePath, assetUri);
       logInfo(`视频已登记进相册: ${fileName}（${written} 字节）`);
-      return uri;
+      return assetUri;
     } catch (e) {
       logWarn(`视频登记进相册失败: ${(e as Error).message}`);
+      if (assetUri.length > 0) {
+        await MediaHelper.deleteGalleryAssetQuiet(context, assetUri);
+      }
       return '';
     }
   }
 
-  /**
-   * r330：把下好的图片登记进系统相册（与 registerVideoInGallery 同一套做法）。
-   * 背景同 r223：只写公共下载目录不会触发媒体库登记，相册里看不见图片。
-   * 图片走 PhotoType.IMAGE + 真实扩展名建资产再拷内容；下载目录原文件不动。
-   * 调用方（ImageExtensionFixer）已按文件头魔数确认过这是真图片且扩展名已纠正，
-   * 这里再按扩展名兜底校验一次。登记失败只记日志，不影响下载收尾。
-   */
+  /** 把下好的图片登记进系统相册（与视频同一套在途去重/排队口径） */
   static async registerImageInGallery(context: common.UIAbilityContext,
     filePath: string, fileName: string): Promise<boolean> {
-    // r332：先把上下文存下，删任务同步删相册副本时兜底用（见 deleteGalleryCopies）
+    MediaHelper.stashGalleryContext(context);
+    if (MediaHelper.galleryDeletingPaths.has(filePath)) {
+      MediaHelper.enqueuePendingGallery(filePath, fileName, 'image');
+      return false;
+    }
+    const key: string = `image:${filePath}`;
+    const inflight: Promise<string | boolean> | undefined =
+      MediaHelper.galleryInflight.get(key);
+    if (inflight !== undefined) {
+      const result: string | boolean = await inflight;
+      return result === true;
+    }
+    const task: Promise<boolean> =
+      MediaHelper.registerImageInGalleryOnce(context, filePath, fileName);
+    MediaHelper.galleryInflight.set(key, task);
+    try {
+      return await task;
+    } finally {
+      if (MediaHelper.galleryInflight.get(key) === task) {
+        MediaHelper.galleryInflight.delete(key);
+      }
+    }
+  }
+
+  private static async registerImageInGalleryOnce(context: common.UIAbilityContext,
+    filePath: string, fileName: string): Promise<boolean> {
     MediaHelper.stashGalleryContext(context);
     const IMAGE_EXTS: Array<string> = ['jpg', 'jpeg', 'png', 'webp', 'gif', 'avif', 'bmp'];
     const dot: number = fileName.lastIndexOf('.');
@@ -390,7 +885,6 @@ export class MediaHelper {
     if (!IMAGE_EXTS.includes(extRaw)) {
       return false;
     }
-    // createAsset 的扩展名口径与文件系统一致即可；jpeg 归一成 jpg（同一格式）
     const ext: string = extRaw === 'jpeg' ? 'jpg' : extRaw;
     let exists: boolean = false;
     try {
@@ -401,49 +895,54 @@ export class MediaHelper {
     if (!exists) {
       return false;
     }
-    // r573：单一正本去重（见 shouldSkipGalleryCopy）
     if (MediaHelper.shouldSkipGalleryCopy(filePath, fileName)) {
       return true;
     }
-    // r710：与视频同口径——后台不申请权限，未授权就排队等回前台补登
     if (!MediaHelper.hasGalleryWritePermission()) {
       MediaHelper.enqueuePendingGallery(filePath, fileName, 'image');
       logInfo(`相册写入权限未授权，图片已排队待回前台补登: ${fileName}`);
       return false;
     }
+    let assetUri: string = '';
     try {
       const helper: photoAccessHelper.PhotoAccessHelper =
         photoAccessHelper.getPhotoAccessHelper(context);
-      // title 非法字符口径与视频登记一致（r227），洗成下划线；空了用“图片”兜底
       const rawTitle: string = fileName.substring(0, dot);
-      let title: string = rawTitle.replace(/[.\/\\:*?"'`<>|{}\[\]]/g, '_');
+      let title: string = rawTitle.replace(/[.\\/\\\\:*?"'`<>|{}\[\]]/g, '_');
       if (title.trim().length === 0) {
         title = '图片';
       }
-      const uri: string = await helper.createAsset(photoAccessHelper.PhotoType.IMAGE, ext,
+      assetUri = await helper.createAsset(photoAccessHelper.PhotoType.IMAGE, ext,
         { title: title });
-      const written: number = await MediaHelper.writeFileToUri(filePath, uri);
+      const written: number = await MediaHelper.writeFileToUri(filePath, assetUri);
       if (written < 0) {
         logWarn(`图片写进相册失败: ${fileName}`);
+        await MediaHelper.deleteGalleryAssetQuiet(context, assetUri);
         return false;
       }
-      // r332：记下「源路径 → 资产 URI」映射，删任务时好把相册这份一并删掉
-      MediaHelper.recordGalleryCopy(context, filePath, uri);
+      MediaHelper.recordGalleryCopy(context, filePath, assetUri);
       logInfo(`图片已登记进相册: ${fileName}（${written} 字节）`);
       return true;
     } catch (e) {
       logWarn(`图片登记进相册失败: ${(e as Error).message}`);
+      if (assetUri.length > 0) {
+        await MediaHelper.deleteGalleryAssetQuiet(context, assetUri);
+      }
       return false;
     }
   }
 
-  // ---------------- r710：相册权限前台预检 + 待补登队列 ----------------
-  // 后台转码完成时申请相册权限会抛「Common inner error」且不弹窗（鸿蒙禁止
-  // 后台拉起授权弹窗）。改为：后台只用 checkAccessTokenSync 同步预检（不弹窗、
-  // 不抛异常），已授权照常登记；未授权则把文件落盘排队，等回到前台由
-  // EntryAbility.onForeground 调 flushPendingGallery 申请权限并批量补登。
+  /** 删一个残缺相册资产（best-effort） */
+  private static async deleteGalleryAssetQuiet(context: common.UIAbilityContext,
+    assetUri: string): Promise<void> {
+    try {
+      await photoAccessHelper.MediaAssetChangeRequest.deleteAssets(context, [assetUri]);
+    } catch (e) {
+      logWarn(`清理残缺相册资产失败: ${(e as Error).message}`);
+    }
+  }
 
-  /** r710：相册写入权限是否已授予（纯同步查询，绝不弹窗、绝不抛异常） */
+  /** 相册写入权限是否已授予（纯同步查询，绝不弹窗、绝不抛异常） */
   static hasGalleryWritePermission(): boolean {
     try {
       const info = bundleManager.getBundleInfoForSelfSync(
@@ -460,14 +959,18 @@ export class MediaHelper {
     }
   }
 
-  /** r710：把一份未登记的文件排进待补登队列（落盘，按 path 去重） */
-  private static enqueuePendingGallery(filePath: string, fileName: string, kind: string): void {
+  /** 把一份未登记的文件排进待补登队列（落盘，按 path 去重） */
+  private static enqueuePendingGallery(filePath: string, fileName: string,
+    kind: string): void {
     const ctx: common.UIAbilityContext | null = MediaHelper.galleryMapContext;
     if (ctx === null) {
       return;
     }
     try {
       const list: PendingGalleryItem[] = MediaHelper.loadPendingGallery();
+      if (MediaHelper.pendingGallery === null) {
+        return;
+      }
       if (list.some((it: PendingGalleryItem): boolean => it.path === filePath)) {
         return;
       }
@@ -480,7 +983,7 @@ export class MediaHelper {
     }
   }
 
-  /** r710：从待补登队列移除一份（补登成功或文件已不存在时调用） */
+  /** 从待补登队列移除一份（补登成功或文件已不存在时调用） */
   private static removePendingGallery(filePath: string): void {
     const ctx: common.UIAbilityContext | null = MediaHelper.galleryMapContext;
     if (ctx === null) {
@@ -488,6 +991,9 @@ export class MediaHelper {
     }
     try {
       const list: PendingGalleryItem[] = MediaHelper.loadPendingGallery();
+      if (MediaHelper.pendingGallery === null) {
+        return;
+      }
       const next: PendingGalleryItem[] = list.filter(
         (it: PendingGalleryItem): boolean => it.path !== filePath);
       if (next.length === list.length) {
@@ -500,14 +1006,57 @@ export class MediaHelper {
     }
   }
 
-  /** r710：回前台时批量补登。前台有 UI 上下文，可正常弹权限窗；带节流防骚扰。 */
+  /**
+   * 确保相册读写权限（r748）：都已授权直接 true；否则节流 5 分钟
+   * 申请一次 READ+WRITE_IMAGEVIDEO，两项都批才算成功。
+   */
+  static async ensureGalleryPermissions(
+    context: common.UIAbilityContext): Promise<boolean> {
+    MediaHelper.stashGalleryContext(context);
+    let granted: boolean = false;
+    try {
+      const info = bundleManager.getBundleInfoForSelfSync(
+        bundleManager.BundleFlag.GET_BUNDLE_INFO_WITH_APPLICATION);
+      const atm: abilityAccessCtrl.AtManager = abilityAccessCtrl.createAtManager();
+      granted = atm.checkAccessTokenSync(info.appInfo.accessTokenId,
+        'ohos.permission.READ_IMAGEVIDEO') ===
+        abilityAccessCtrl.GrantStatus.PERMISSION_GRANTED &&
+        atm.checkAccessTokenSync(info.appInfo.accessTokenId,
+          'ohos.permission.WRITE_IMAGEVIDEO') ===
+          abilityAccessCtrl.GrantStatus.PERMISSION_GRANTED;
+    } catch (e) {
+      granted = false;
+    }
+    if (granted) {
+      return true;
+    }
+    const now: number = Date.now();
+    if (now - MediaHelper.lastGalleryPromptAt < 5 * 60 * 1000) {
+      logInfo('[r748] 相册权限申请节流中，稍后重试');
+      return false;
+    }
+    MediaHelper.lastGalleryPromptAt = now;
+    try {
+      const atm: abilityAccessCtrl.AtManager = abilityAccessCtrl.createAtManager();
+      const res = await atm.requestPermissionsFromUser(context,
+        ['ohos.permission.READ_IMAGEVIDEO', 'ohos.permission.WRITE_IMAGEVIDEO']);
+      const ok: boolean = res.authResults.length >= 2 &&
+        res.authResults[0] === 0 && res.authResults[1] === 0;
+      logInfo(`[r748] 相册权限申请结果 granted=${ok} results=${res.authResults.join(',')}`);
+      return ok;
+    } catch (e) {
+      logWarn(`[r748] 相册权限申请失败: ${(e as Error).message}`);
+      return false;
+    }
+  }
+
+  /** 回前台时批量补登。前台有 UI 上下文，可正常弹权限窗；带节流防骚扰。 */
   static async flushPendingGallery(context: common.UIAbilityContext): Promise<void> {
     MediaHelper.stashGalleryContext(context);
     const list: PendingGalleryItem[] = MediaHelper.loadPendingGallery();
     if (list.length === 0) {
       return;
     }
-    // 未授权则申请一次（此时在前台，能弹窗）；5 分钟内拒绝过就不再反复骚扰
     if (!MediaHelper.hasGalleryWritePermission()) {
       const now: number = Date.now();
       if (now - MediaHelper.lastGalleryPromptAt < 5 * 60 * 1000) {
@@ -516,7 +1065,8 @@ export class MediaHelper {
       MediaHelper.lastGalleryPromptAt = now;
       try {
         const atm: abilityAccessCtrl.AtManager = abilityAccessCtrl.createAtManager();
-        const wr = await atm.requestPermissionsFromUser(context, ['ohos.permission.WRITE_IMAGEVIDEO']);
+        const wr = await atm.requestPermissionsFromUser(context,
+          ['ohos.permission.WRITE_IMAGEVIDEO']);
         if (wr.authResults.length === 0 || wr.authResults[0] !== 0) {
           logInfo('回前台补登：相册权限未授权，保留队列，稍后可再试');
           return;
@@ -526,16 +1076,25 @@ export class MediaHelper {
         return;
       }
     }
-    // 逐个补登：登记成功后出队；文件已被用户删除的也清掉，避免队列永久残留
     for (const item of list.slice()) {
+      if (MediaHelper.galleryDeletingPaths.has(item.path)) {
+        continue;
+      }
       let exists: boolean = false;
       try {
         exists = fs.accessSync(item.path);
       } catch (e) {
-        exists = false;
+        logWarn(`回前台补登：文件状态未知保留队列: ${item.name} (${(e as Error).message})`);
+        continue;
       }
       if (!exists) {
         MediaHelper.removePendingGallery(item.path);
+        continue;
+      }
+      if (MediaHelper.isInPublicDownloadDir(item.path)) {
+        // 成品只一份：正本已在公共 Download，不再补登复制，出队
+        MediaHelper.removePendingGallery(item.path);
+        logInfo(`回前台补登跳过（正本已在公共 Download，只一份）: ${item.name}`);
         continue;
       }
       try {
@@ -544,7 +1103,6 @@ export class MediaHelper {
         } else {
           await MediaHelper.registerVideoInGallery(context, item.path, item.name);
         }
-        // 登记方法内部已记映射并去重；能走到这里且映射里有它就视为成功出队
         if (MediaHelper.hasGalleryCopy(item.path)) {
           MediaHelper.removePendingGallery(item.path);
           logInfo(`回前台补登相册成功: ${item.name}`);
@@ -555,92 +1113,137 @@ export class MediaHelper {
     }
   }
 
-  // ---------------- r332：相册副本映射与同步删除 ----------------
-  // 登记进相册的是拷进媒体库的另一份文件：删任务时引擎只删下载目录那份，
-  // 相册副本不会跟着没（r331 真机实证：文件管理器里删干净了、相册里还在）。
-  // 登记的两个入口（视频由引擎调、图片由 ImageExtensionFixer 调）都经过上面
-  // 两个 register 方法，在那里把「源文件路径 → 资产 URI」记进 filesDir 下的
-  // JSON 即可全覆盖，不用碰引擎。映射进程内懒加载、改完即落盘、文件坏了重置。
+  // ---------------- 相册副本映射与同步删除 ----------------
+  // 登记进相册的是拷进媒体库的另一份文件：删任务时同步删副本。
+  // 映射值带源文件指纹（uri|size|mtime，认领资产 |adopted 不连删）；
+  // JSON 原子保存；读坏隔离到 .corrupt- 时间戳且不缓存空表覆盖
+  // （审查 715：无上下文/读失败时绝不缓存空表，后续保存会抹掉原记录）。
 
   /** 最近一次登记/删除用过的 Ability 上下文（映射文件要落在它的 filesDir 里） */
   private static galleryMapContext: common.UIAbilityContext | null = null;
-  /** 源路径 → 资产 URI 的映射（null = 还没加载） */
+  /** 源路径 → 资产 URI|指纹 的映射（null = 还没成功加载） */
   private static galleryMap: Map<string, string> | null = null;
   private static readonly GALLERY_MAP_NAME: string = 'gallery-copies.json';
-
-  // r333：「同步删除相册副本」开关——状态只存 MediaHelper 名下（SettingsStore
-  // 是红线、不加字段），与映射同一套 filesDir JSON 机制，另起一个小文件免
-  // 污染映射表。默认开（保持 r332 行为）；设置页开关经 getter/setter 读写，
-  // deleteGalleryCopies 入口单点查开关，全部删除路径（首页/文件页）一律覆盖。
   private static readonly GALLERY_SYNC_NAME: string = 'gallery-sync.json';
-  /** 开关缓存（null = 还没读盘；读不到 / 坏了按默认开） */
+  /** 同步删开关缓存（null = 还没成功读盘） */
   private static gallerySyncDelete: boolean | null = null;
-
-  // r710：待补登相册队列——落盘 JSON，与映射表共用 filesDir 机制
   private static readonly PENDING_GALLERY_NAME: string = 'gallery-pending.json';
   private static pendingGallery: PendingGalleryItem[] | null = null;
   /** 上次弹相册权限申请的时刻（节流，拒绝后 5 分钟内不再弹） */
   private static lastGalleryPromptAt: number = 0;
 
-  /** r710：懒加载待补登队列（读不到 / 坏了给空表） */
+  /** JSON 原子保存：写临时文件再 rename，失败清临时文件 */
+  private static saveJsonAtomic(path: string, text: string): boolean {
+    MediaHelper.exportSeq++;
+    const tmpPath: string = `${path}.tmp-${Date.now()}-${MediaHelper.exportSeq}`;
+    try {
+      const file: fs.File = fs.openSync(tmpPath,
+        fs.OpenMode.CREATE | fs.OpenMode.READ_WRITE | fs.OpenMode.TRUNC);
+      try {
+        writeTextFully(file.fd, text);
+      } finally {
+        fs.closeSync(file);
+      }
+      fs.renameSync(tmpPath, path);
+      return true;
+    } catch (e) {
+      logWarn(`JSON原子保存失败: ${path}, ${(e as Error).message}`);
+      try {
+        if (fs.accessSync(tmpPath)) {
+          fs.unlinkSync(tmpPath);
+        }
+      } catch (e2) {
+        logWarn(`JSON临时文件清理失败: ${tmpPath}, ${(e2 as Error).message}`);
+      }
+      return false;
+    }
+  }
+
+  /** 懒加载待补登队列（无上下文/读失败不缓存，损坏隔离） */
   private static loadPendingGallery(): PendingGalleryItem[] {
     if (MediaHelper.pendingGallery !== null) {
       return MediaHelper.pendingGallery;
     }
-    const list: PendingGalleryItem[] = [];
-    MediaHelper.pendingGallery = list;
     const ctx: common.UIAbilityContext | null = MediaHelper.galleryMapContext;
     if (ctx === null) {
-      return list;
+      return [];
+    }
+    const path: string = `${ctx.filesDir}/${MediaHelper.PENDING_GALLERY_NAME}`;
+    let exists: boolean = false;
+    try {
+      exists = fs.accessSync(path);
+    } catch (e) {
+      logWarn(`待补登队列存在性检查失败，不缓存: ${(e as Error).message}`);
+      return [];
+    }
+    if (!exists) {
+      const empty: PendingGalleryItem[] = [];
+      MediaHelper.pendingGallery = empty;
+      return empty;
     }
     try {
-      const path: string = `${ctx.filesDir}/${MediaHelper.PENDING_GALLERY_NAME}`;
       const stat: fs.Stat = fs.statSync(path);
-      if (stat.size > 0) {
-        const file: fs.File = fs.openSync(path, fs.OpenMode.READ_ONLY);
-        try {
-          const buf: ArrayBuffer = new ArrayBuffer(stat.size);
-          fs.readSync(file.fd, buf, { offset: 0, length: stat.size });
-          const text: string = new util.TextDecoder().decodeToString(new Uint8Array(buf));
-          const arr: PendingGalleryItem[] = JSON.parse(text) as PendingGalleryItem[];
-          for (const it of arr) {
-            if (it && typeof it.path === 'string' && typeof it.name === 'string' &&
-              it.path.length > 0 && it.name.length > 0) {
-              list.push(it);
-            }
-          }
-        } finally {
-          fs.closeSync(file);
+      if (!stat.isFile() || stat.size <= 0) {
+        throw new Error('待补登队列不是有效的非空文件');
+      }
+      const file: fs.File = fs.openSync(path, fs.OpenMode.READ_ONLY);
+      let text: string = '';
+      try {
+        const buf: ArrayBuffer = new ArrayBuffer(stat.size);
+        readFullyExact(file.fd, buf, stat.size, 0);
+        text = new util.TextDecoder().decodeToString(new Uint8Array(buf));
+      } finally {
+        fs.closeSync(file);
+      }
+      const parsed: Object = JSON.parse(text) as Object;
+      if (!Array.isArray(parsed)) {
+        throw new Error('待补登队列JSON根节点不是数组');
+      }
+      const list: PendingGalleryItem[] = [];
+      for (const it of parsed as PendingGalleryItem[]) {
+        if (it && typeof it.path === 'string' && typeof it.name === 'string' &&
+          typeof it.kind === 'string' && it.path.length > 0 && it.name.length > 0) {
+          list.push(it);
         }
       }
+      MediaHelper.pendingGallery = list;
+      return list;
     } catch (e) {
-      // 文件不存在或已损坏：空表重来
+      const msg: string = (e as Error).message;
+      const corruptPath: string = `${path}.corrupt-${Date.now()}`;
+      try {
+        fs.renameSync(path, corruptPath);
+        const empty: PendingGalleryItem[] = [];
+        MediaHelper.pendingGallery = empty;
+        logWarn(`待补登队列读取失败，已隔离至 ${corruptPath}: ${msg}`);
+        return empty;
+      } catch (e2) {
+        logWarn(`待补登队列读取失败且隔离失败，不缓存: ${msg}; ${(e2 as Error).message}`);
+        return [];
+      }
     }
-    return list;
   }
 
-  /** r710：待补登队列落盘（best-effort） */
+  /** 待补登队列落盘（未成功加载时拒绝保存，保护原记录） */
   private static savePendingGallery(): void {
     const ctx: common.UIAbilityContext | null = MediaHelper.galleryMapContext;
     const list: PendingGalleryItem[] | null = MediaHelper.pendingGallery;
-    if (ctx === null || list === null) {
+    if (list === null) {
+      logWarn('待补登队列尚未成功加载，拒绝保存以保护原记录');
+      return;
+    }
+    if (ctx === null) {
       return;
     }
     try {
       const path: string = `${ctx.filesDir}/${MediaHelper.PENDING_GALLERY_NAME}`;
-      const file: fs.File = fs.openSync(path,
-        fs.OpenMode.CREATE | fs.OpenMode.READ_WRITE | fs.OpenMode.TRUNC);
-      try {
-        fs.writeSync(file.fd, JSON.stringify(list));
-      } finally {
-        fs.closeSync(file);
-      }
+      MediaHelper.saveJsonAtomic(path, JSON.stringify(list));
     } catch (e) {
       logWarn(`待补登队列保存失败: ${(e as Error).message}`);
     }
   }
 
-  /** 读「同步删除相册副本」开关（默认 true） */
+  /** 读「同步删除相册副本」开关（默认 true；读失败不缓存） */
   static getGallerySyncDeleteEnabled(context?: common.UIAbilityContext): boolean {
     if (context) {
       MediaHelper.stashGalleryContext(context);
@@ -648,56 +1251,87 @@ export class MediaHelper {
     if (MediaHelper.gallerySyncDelete !== null) {
       return MediaHelper.gallerySyncDelete;
     }
-    let enabled: boolean = true;
-    const ctx: common.UIAbilityContext | null = MediaHelper.galleryMapContext;
-    if (ctx !== null) {
-      try {
-        const path: string = `${ctx.filesDir}/${MediaHelper.GALLERY_SYNC_NAME}`;
-        const stat: fs.Stat = fs.statSync(path);
-        if (stat.size > 0) {
-          const file: fs.File = fs.openSync(path, fs.OpenMode.READ_ONLY);
-          try {
-            const buf: ArrayBuffer = new ArrayBuffer(stat.size);
-            fs.readSync(file.fd, buf, { offset: 0, length: stat.size });
-            const text: string = new util.TextDecoder().decodeToString(new Uint8Array(buf));
-            const obj: Record<string, boolean> = JSON.parse(text) as Record<string, boolean>;
-            if (typeof obj['syncDelete'] === 'boolean') {
-              enabled = obj['syncDelete'];
-            }
-          } finally {
-            fs.closeSync(file);
-          }
-        }
-      } catch (e) {
-        // 文件不存在或已损坏：默认开
-      }
-    }
-    MediaHelper.gallerySyncDelete = enabled;
-    return enabled;
-  }
-
-  /** 写「同步删除相册副本」开关（改完即落盘，best-effort） */
-  static setGallerySyncDeleteEnabled(enabled: boolean, context?: common.UIAbilityContext): void {
-    if (context) {
-      MediaHelper.stashGalleryContext(context);
-    }
-    MediaHelper.gallerySyncDelete = enabled;
     const ctx: common.UIAbilityContext | null = MediaHelper.galleryMapContext;
     if (ctx === null) {
-      return;
+      return true;
+    }
+    const path: string = `${ctx.filesDir}/${MediaHelper.GALLERY_SYNC_NAME}`;
+    let exists: boolean = false;
+    try {
+      exists = fs.accessSync(path);
+    } catch (e) {
+      logWarn(`相册副本同步开关存在性检查失败，不缓存: ${(e as Error).message}`);
+      return true;
+    }
+    if (!exists) {
+      MediaHelper.gallerySyncDelete = true;
+      return true;
     }
     try {
-      const obj: Record<string, boolean> = { 'syncDelete': enabled };
-      const path: string = `${ctx.filesDir}/${MediaHelper.GALLERY_SYNC_NAME}`;
-      const file: fs.File = fs.openSync(path,
-        fs.OpenMode.CREATE | fs.OpenMode.READ_WRITE | fs.OpenMode.TRUNC);
+      const stat: fs.Stat = fs.statSync(path);
+      if (!stat.isFile() || stat.size <= 0) {
+        throw new Error('相册副本同步开关不是有效的非空文件');
+      }
+      const file: fs.File = fs.openSync(path, fs.OpenMode.READ_ONLY);
+      let text: string = '';
       try {
-        fs.writeSync(file.fd, JSON.stringify(obj));
+        const buf: ArrayBuffer = new ArrayBuffer(stat.size);
+        readFullyExact(file.fd, buf, stat.size, 0);
+        text = new util.TextDecoder().decodeToString(new Uint8Array(buf));
       } finally {
         fs.closeSync(file);
       }
+      const parsed: Object = JSON.parse(text) as Object;
+      if (parsed === null || typeof parsed !== 'object' || Array.isArray(parsed)) {
+        throw new Error('相册副本同步开关JSON格式无效');
+      }
+      const obj: Record<string, Object> = parsed as Record<string, Object>;
+      if (typeof obj['syncDelete'] !== 'boolean') {
+        throw new Error('相册副本同步开关JSON格式无效');
+      }
+      const enabled: boolean = obj['syncDelete'] as boolean;
+      MediaHelper.gallerySyncDelete = enabled;
+      return enabled;
     } catch (e) {
-      logWarn(`相册副本同步开关保存失败: ${(e as Error).message}`);
+      const msg: string = (e as Error).message;
+      const corruptPath: string = `${path}.corrupt-${Date.now()}`;
+      try {
+        fs.renameSync(path, corruptPath);
+        MediaHelper.gallerySyncDelete = true;
+        logWarn(`相册副本同步开关读取失败，已隔离至 ${corruptPath}: ${msg}`);
+        return true;
+      } catch (e2) {
+        logWarn(`相册副本同步开关读取失败且隔离失败，不缓存: ${msg}; ` +
+          `${(e2 as Error).message}`);
+        return true;
+      }
+    }
+  }
+
+  /** 写「同步删除相册副本」开关（未成功加载时拒绝保存，保护原记录） */
+  static setGallerySyncDeleteEnabled(enabled: boolean,
+    context?: common.UIAbilityContext): void {
+    if (context) {
+      MediaHelper.stashGalleryContext(context);
+    }
+    const ctx: common.UIAbilityContext | null = MediaHelper.galleryMapContext;
+    if (ctx === null) {
+      logWarn('相册副本同步开关缺少上下文，拒绝保存');
+      return;
+    }
+    if (MediaHelper.gallerySyncDelete === null) {
+      MediaHelper.getGallerySyncDeleteEnabled(ctx);
+    }
+    if (MediaHelper.gallerySyncDelete === null) {
+      logWarn('相册副本同步开关尚未成功加载，拒绝保存以保护原记录');
+      return;
+    }
+    const obj: Record<string, boolean> = { 'syncDelete': enabled };
+    const path: string = `${ctx.filesDir}/${MediaHelper.GALLERY_SYNC_NAME}`;
+    if (MediaHelper.saveJsonAtomic(path, JSON.stringify(obj))) {
+      MediaHelper.gallerySyncDelete = enabled;
+    } else {
+      logWarn(`相册副本同步开关保存失败: ${path}`);
     }
   }
 
@@ -706,48 +1340,81 @@ export class MediaHelper {
     MediaHelper.galleryMapContext = context;
   }
 
-  /** 懒加载映射（首次用到时读盘；读不到 / 坏了给空表，登记会重新记） */
+  /** 懒加载映射（无上下文/读失败不缓存，损坏隔离） */
   private static loadGalleryMap(): Map<string, string> {
     if (MediaHelper.galleryMap !== null) {
       return MediaHelper.galleryMap;
     }
-    const map: Map<string, string> = new Map<string, string>();
-    MediaHelper.galleryMap = map;
     const ctx: common.UIAbilityContext | null = MediaHelper.galleryMapContext;
     if (ctx === null) {
-      return map;
+      return new Map<string, string>();
+    }
+    const path: string = `${ctx.filesDir}/${MediaHelper.GALLERY_MAP_NAME}`;
+    let exists: boolean = false;
+    try {
+      exists = fs.accessSync(path);
+    } catch (e) {
+      logWarn(`相册副本映射存在性检查失败，不缓存: ${(e as Error).message}`);
+      return new Map<string, string>();
+    }
+    if (!exists) {
+      const empty: Map<string, string> = new Map<string, string>();
+      MediaHelper.galleryMap = empty;
+      return empty;
     }
     try {
-      const path: string = `${ctx.filesDir}/${MediaHelper.GALLERY_MAP_NAME}`;
       const stat: fs.Stat = fs.statSync(path);
-      if (stat.size > 0) {
-        const file: fs.File = fs.openSync(path, fs.OpenMode.READ_ONLY);
-        try {
-          const buf: ArrayBuffer = new ArrayBuffer(stat.size);
-          fs.readSync(file.fd, buf, { offset: 0, length: stat.size });
-          const text: string = new util.TextDecoder().decodeToString(new Uint8Array(buf));
-          const obj: Record<string, string> = JSON.parse(text) as Record<string, string>;
-          for (const k of Object.keys(obj)) {
-            const v: string = obj[k];
-            if (typeof v === 'string' && v.length > 0) {
-              map.set(k, v);
-            }
-          }
-        } finally {
-          fs.closeSync(file);
+      if (!stat.isFile() || stat.size <= 0) {
+        throw new Error('相册副本映射不是有效的非空文件');
+      }
+      const file: fs.File = fs.openSync(path, fs.OpenMode.READ_ONLY);
+      let text: string = '';
+      try {
+        const buf: ArrayBuffer = new ArrayBuffer(stat.size);
+        readFullyExact(file.fd, buf, stat.size, 0);
+        text = new util.TextDecoder().decodeToString(new Uint8Array(buf));
+      } finally {
+        fs.closeSync(file);
+      }
+      const parsed: Object = JSON.parse(text) as Object;
+      if (parsed === null || typeof parsed !== 'object' || Array.isArray(parsed)) {
+        throw new Error('相册副本映射JSON根节点不是对象');
+      }
+      const obj: Record<string, string> = parsed as Record<string, string>;
+      const map: Map<string, string> = new Map<string, string>();
+      for (const k of Object.keys(obj)) {
+        const v: string = obj[k];
+        if (typeof v === 'string' && v.length > 0) {
+          map.set(k, v);
         }
       }
+      MediaHelper.galleryMap = map;
+      return map;
     } catch (e) {
-      // 文件不存在或已损坏：空表重来
+      const msg: string = (e as Error).message;
+      const corruptPath: string = `${path}.corrupt-${Date.now()}`;
+      try {
+        fs.renameSync(path, corruptPath);
+        const empty: Map<string, string> = new Map<string, string>();
+        MediaHelper.galleryMap = empty;
+        logWarn(`相册副本映射读取失败，已隔离至 ${corruptPath}: ${msg}`);
+        return empty;
+      } catch (e2) {
+        logWarn(`相册副本映射读取失败且隔离失败，不缓存: ${msg}; ${(e2 as Error).message}`);
+        return new Map<string, string>();
+      }
     }
-    return map;
   }
 
-  /** 映射落盘（best-effort，失败只记日志） */
+  /** 映射落盘（未成功加载时拒绝保存，保护原记录） */
   private static saveGalleryMap(): void {
     const ctx: common.UIAbilityContext | null = MediaHelper.galleryMapContext;
     const map: Map<string, string> | null = MediaHelper.galleryMap;
-    if (ctx === null || map === null) {
+    if (map === null) {
+      logWarn('相册副本映射尚未成功加载，拒绝保存以保护原记录');
+      return;
+    }
+    if (ctx === null) {
       return;
     }
     try {
@@ -756,24 +1423,22 @@ export class MediaHelper {
         obj[k] = v;
       });
       const path: string = `${ctx.filesDir}/${MediaHelper.GALLERY_MAP_NAME}`;
-      const file: fs.File = fs.openSync(path,
-        fs.OpenMode.CREATE | fs.OpenMode.READ_WRITE | fs.OpenMode.TRUNC);
-      try {
-        fs.writeSync(file.fd, JSON.stringify(obj));
-      } finally {
-        fs.closeSync(file);
-      }
+      MediaHelper.saveJsonAtomic(path, JSON.stringify(obj));
     } catch (e) {
       logWarn(`相册副本映射保存失败: ${(e as Error).message}`);
     }
   }
 
-  /** 登记成功后记一笔映射（失败不影响登记结果本身） */
-  private static recordGalleryCopy(context: common.UIAbilityContext, sourcePath: string, assetUri: string): void {
+  /** 登记成功后记一笔映射（带源文件指纹） */
+  private static recordGalleryCopy(context: common.UIAbilityContext, sourcePath: string,
+    assetUri: string): void {
     try {
       MediaHelper.stashGalleryContext(context);
       const map: Map<string, string> = MediaHelper.loadGalleryMap();
-      map.set(sourcePath, assetUri);
+      if (MediaHelper.galleryMap === null) {
+        return;
+      }
+      map.set(sourcePath, MediaHelper.galleryMapValue(sourcePath, assetUri));
       MediaHelper.saveGalleryMap();
     } catch (e) {
       logWarn(`相册副本映射记录失败: ${(e as Error).message}`);
@@ -781,23 +1446,14 @@ export class MediaHelper {
   }
 
   /**
-   * r632：收敛后的隐藏播放兜底副本路径。放在 filesDir/.playback_backup（不是
-   * filesDir/downloads），FileLister 只扫公共下载目录与沙箱 downloads，不会列到它，
-   * 因此既能在媒体库路径播放失败时兜底，又不会在软件文件页/文件管理器里造成重复观感。
-   * 文件名以 .playback_backup 目录隔离，删任务时一并清理。
+   * r632：收敛后的隐藏播放兜底副本路径（filesDir/.playback_backup，
+   * 文件页不列它，不造成重复观感）。
    */
   static playbackBackupPath(context: common.Context, fileName: string): string {
     return `${context.filesDir}/.playback_backup/${fileName}`;
   }
 
-  /**
-   * r630：媒体库资产 URI → 第三方应用可访问的媒体沙箱路径。
-   * 华为官方文档《How to Properly Manage Media Assets》给出的对应关系：
-   *   URI  file://media/Photo/222/VID_1234567890_321/B.mp4
-   *   Path /data/storage/el2/media/Photo/222/VID_1234567890_321/B.mp4
-   * 即把 file://media/ 前缀换成 /data/storage/el2/media/，其余逐段一致。
-   * 转不出来（非媒体库 URI）返回 ''，调用方据此放弃收敛、保留原文件。
-   */
+  /** r630：媒体库资产 URI → 媒体沙箱路径（file://media/ 前缀替换） */
   static mediaUriToSandboxPath(uri: string): string {
     const prefix: string = 'file://media/';
     if (uri.startsWith(prefix)) {
@@ -806,80 +1462,282 @@ export class MediaHelper {
     return '';
   }
 
-  /**
-   * r634：判断某源路径是否已登记过相册（存量去重迁移用）。
-   * 只读，不建资产、不改映射。
-   */
+  /** 某源路径是否已登记过相册（只读映射） */
   static hasGalleryCopy(sourcePath: string): boolean {
     return MediaHelper.loadGalleryMap().has(sourcePath);
   }
 
   /**
-   * r634：把「源路径 → 资产 URI」映射的键从一个路径换成另一个。
-   * 存量迁移把公共目录正本搬回沙箱后，task.filePath 变了，删任务时 UI 传的是新路径；
-   * 不改键的话 deleteGalleryCopies 会找不到资产，相册那份就删不掉了。
+   * 按大小+显示名在相册里查资产（映射丢失时认领/核对用）。
+   * 查询失败返回 ok=false（未知，不删不重登）。
+   */
+  static async queryGalleryAssets(context: common.UIAbilityContext, size: number,
+    fileName: string): Promise<GalleryAssetQuery> {
+    MediaHelper.stashGalleryContext(context);
+    try {
+      const helper: photoAccessHelper.PhotoAccessHelper =
+        photoAccessHelper.getPhotoAccessHelper(context);
+      const predicates: dataSharePredicates.DataSharePredicates =
+        new dataSharePredicates.DataSharePredicates();
+      predicates.equalTo(photoAccessHelper.PhotoKeys.SIZE, size);
+      const fetchResult: photoAccessHelper.FetchResult<photoAccessHelper.PhotoAsset> =
+        await helper.getAssets({
+          fetchColumns: [
+            photoAccessHelper.PhotoKeys.URI,
+            photoAccessHelper.PhotoKeys.DISPLAY_NAME,
+            photoAccessHelper.PhotoKeys.SIZE
+          ],
+          predicates: predicates
+        });
+      const uris: string[] = [];
+      try {
+        const assets: Array<photoAccessHelper.PhotoAsset> =
+          await fetchResult.getAllObjects();
+        const dot: number = fileName.lastIndexOf('.');
+        const rawTitle: string = dot > 0 ? fileName.substring(0, dot) : fileName;
+        const sanitized: string =
+          rawTitle.replace(/[.\\/\\\\:*?"'`<>|{}\[\]]/g, '_');
+        const ext: string = dot > 0 ? fileName.substring(dot) : '';
+        for (const asset of assets) {
+          const displayName: string =
+            `${asset.get(photoAccessHelper.PhotoKeys.DISPLAY_NAME)}`;
+          if (displayName === fileName || displayName === `${sanitized}${ext}`) {
+            uris.push(`${asset.get(photoAccessHelper.PhotoKeys.URI)}`);
+          }
+        }
+      } finally {
+        fetchResult.close();
+      }
+      return { ok: true, uris: uris };
+    } catch (e) {
+      logWarn(`相册资产查询失败（未知，不删不重登）: ${(e as Error).message}`);
+      return { ok: false, uris: [] };
+    }
+  }
+
+  /** 认领一个已存在的相册资产为副本映射（|adopted 标记：删任务不连删） */
+  static adoptGalleryCopy(context: common.UIAbilityContext, sourcePath: string,
+    assetUri: string): void {
+    MediaHelper.stashGalleryContext(context);
+    const map: Map<string, string> = MediaHelper.loadGalleryMap();
+    if (MediaHelper.galleryMap === null) {
+      return;
+    }
+    map.set(sourcePath, `${MediaHelper.galleryMapValue(sourcePath, assetUri)}|adopted`);
+    MediaHelper.saveGalleryMap();
+    logInfo(`相册映射已重建: ${sourcePath}`);
+  }
+
+  /** 待补登队列随源文件路径迁移（新路径已有条目则删旧条目去重） */
+  private static remapPendingGallery(oldPath: string, newPath: string): void {
+    if (MediaHelper.galleryMapContext === null) {
+      return;
+    }
+    const list: PendingGalleryItem[] = MediaHelper.loadPendingGallery();
+    if (MediaHelper.pendingGallery === null) {
+      return;
+    }
+    const item: PendingGalleryItem | undefined =
+      list.find((it: PendingGalleryItem): boolean => it.path === oldPath);
+    if (!item) {
+      return;
+    }
+    const slash: number = newPath.lastIndexOf('/');
+    const newName: string = slash >= 0 ? newPath.substring(slash + 1) : newPath;
+    if (list.some((it: PendingGalleryItem): boolean => it.path === newPath)) {
+      MediaHelper.pendingGallery = list.filter(
+        (it: PendingGalleryItem): boolean => it.path !== oldPath);
+    } else {
+      item.path = newPath;
+      item.name = newName;
+    }
+    MediaHelper.savePendingGallery();
+    logInfo(`待补登相册队列已随路径迁移: ${oldPath} -> ${newPath}`);
+  }
+
+  /**
+   * 把「源路径 → 资产 URI」映射的键换成新路径（文件迁移后删任务仍能
+   * 找到副本）；新路径已有不同资产时保留两条不覆盖。
    */
   static remapGalleryCopy(oldPath: string, newPath: string): void {
     try {
       if (oldPath.length === 0 || newPath.length === 0 || oldPath === newPath) {
         return;
       }
+      MediaHelper.remapPendingGallery(oldPath, newPath);
       const map: Map<string, string> = MediaHelper.loadGalleryMap();
-      const uri: string | undefined = map.get(oldPath);
-      if (uri !== undefined && uri.length > 0) {
-        map.delete(oldPath);
-        map.set(newPath, uri);
-        MediaHelper.saveGalleryMap();
-        logInfo(`相册副本映射已切换: ${oldPath} -> ${newPath}`);
+      const value: string = map.get(oldPath) ?? '';
+      const uri: string = MediaHelper.galleryUriOf(value);
+      if (uri.length === 0) {
+        return;
       }
+      const existingUri: string =
+        MediaHelper.galleryUriOf(map.get(newPath) ?? '');
+      if (existingUri.length > 0 && existingUri !== uri) {
+        logWarn(`相册副本映射冲突，保留两条不覆盖: ${oldPath} -> ${newPath}`);
+        return;
+      }
+      const adopted: boolean = value.endsWith('|adopted');
+      map.delete(oldPath);
+      map.set(newPath,
+        MediaHelper.galleryMapValue(newPath, uri) + (adopted ? '|adopted' : ''));
+      MediaHelper.saveGalleryMap();
+      logInfo(`相册副本映射已切换: ${oldPath} -> ${newPath}`);
     } catch (e) {
       logWarn(`相册副本映射切换失败: ${(e as Error).message}`);
     }
   }
 
   /**
-   * r332：删任务时同步删相册副本。UI 层在 engine.deleteTask 之后把被删文件的
-   * 路径批量传进来；有映射的资产经 MediaAssetChangeRequest.deleteAssets 删除
-   * （SDK 文档口径：删掉的资产移入回收站；该 API 本身不弹系统确认框）。
-   * best-effort：无映射直接跳过、任何失败只记日志、绝不抛回删除流程。
-   * 整批删失败时退到逐个删：成功或资产已不存在（14000002）的摘掉映射，
-   * 其余保留映射、下次删除时再试。单次调用上限 300 个，按 300 分片。
+   * r730 存量相册副本清理：认领资产（|adopted）只摘映射不连删；
+   * 正本还在且指纹有效的旧副本走同步删除；正本缺失/指纹不符保留。
    */
-  static async deleteGalleryCopies(paths: string[], context?: common.UIAbilityContext): Promise<GalleryDeleteResult> {
+  static async cleanupLegacyGalleryCopies(
+    context: common.UIAbilityContext): Promise<number> {
+    MediaHelper.stashGalleryContext(context);
+    const map: Map<string, string> = MediaHelper.loadGalleryMap();
+    if (MediaHelper.galleryMap === null || map.size === 0) {
+      return 0;
+    }
+    const paths: string[] = [];
+    const adoptedKeys: string[] = [];
+    map.forEach((value: string, key: string): void => {
+      if (value.endsWith('|adopted')) {
+        adoptedKeys.push(key);
+        return;
+      }
+      let sourceOk: boolean = false;
+      try {
+        const stat: fs.Stat = fs.statSync(key);
+        sourceOk = stat.isFile() && stat.size > 0;
+      } catch (e) {
+        sourceOk = false;
+      }
+      if (sourceOk && MediaHelper.validGalleryUri(key).length > 0) {
+        paths.push(key);
+      } else {
+        logInfo(`r730 存量相册副本保留（正本缺失/指纹不符，不删）: ${key}`);
+      }
+    });
+    for (const key of adoptedKeys) {
+      map.delete(key);
+    }
+    if (adoptedKeys.length > 0) {
+      MediaHelper.saveGalleryMap();
+      logInfo(`r730 认领相册资产不连删，已摘映射: ${adoptedKeys.length} 条`);
+    }
+    if (paths.length === 0) {
+      return 0;
+    }
+    const result: GalleryDeleteResult =
+      await MediaHelper.deleteGalleryCopies(paths, context);
+    logInfo(`r730 存量相册副本清理完成: 删除 ${result.removedCount} 个，` +
+      `未删 ${result.failedPaths.length} 个（保留映射下次重试）`);
+    return result.removedCount;
+  }
+
+  /**
+   * 删任务时同步删相册副本：先标记 deleting 防登记相撞，等在途登记
+   * 落定（最多 10 轮），摘待补登队列，再走 Inner 真删。
+   * 开关口径由调用方查 getGallerySyncDeleteEnabled 后决定是否调用。
+   */
+  static async deleteGalleryCopies(paths: string[],
+    context?: common.UIAbilityContext): Promise<GalleryDeleteResult> {
+    if (!paths || paths.length === 0) {
+      return { failedPaths: [], removedCount: 0 };
+    }
+    for (const p of paths) {
+      MediaHelper.galleryDeletingPaths.set(p,
+        (MediaHelper.galleryDeletingPaths.get(p) ?? 0) + 1);
+    }
+    try {
+      for (let round: number = 0; round < 10; round++) {
+        const inflight: Array<Promise<string | boolean>> = [];
+        for (const p of paths) {
+          const video: Promise<string | boolean> | undefined =
+            MediaHelper.galleryInflight.get(`video:${p}`);
+          if (video !== undefined) {
+            inflight.push(video);
+          }
+          const image: Promise<string | boolean> | undefined =
+            MediaHelper.galleryInflight.get(`image:${p}`);
+          if (image !== undefined) {
+            inflight.push(image);
+          }
+        }
+        if (inflight.length === 0) {
+          break;
+        }
+        for (const task of inflight) {
+          try {
+            await task;
+          } catch (e) {
+            // 登记失败不阻塞删除
+          }
+        }
+        if (round === 9) {
+          logWarn('删除相册副本失败: 登记任务迟迟未落定，保留待重试');
+          return { failedPaths: paths.slice(), removedCount: 0 };
+        }
+      }
+      for (const p of paths) {
+        MediaHelper.removePendingGallery(p);
+      }
+      return await MediaHelper.deleteGalleryCopiesInner(paths, context);
+    } finally {
+      for (const p of paths) {
+        const count: number = (MediaHelper.galleryDeletingPaths.get(p) ?? 1) - 1;
+        if (count <= 0) {
+          MediaHelper.galleryDeletingPaths.delete(p);
+        } else {
+          MediaHelper.galleryDeletingPaths.set(p, count);
+        }
+      }
+    }
+  }
+
+  private static async deleteGalleryCopiesInner(paths: string[],
+    context?: common.UIAbilityContext): Promise<GalleryDeleteResult> {
     try {
       if (!paths || paths.length === 0) {
-        return { failedPaths: [], removedCount: 0 };
-      }
-      // r333：开关单点收口——关了就整批跳过，调用点（首页/文件页）不感知
-      if (!MediaHelper.getGallerySyncDeleteEnabled(context)) {
-        logInfo('同步删相册副本已关闭，跳过');
         return { failedPaths: [], removedCount: 0 };
       }
       if (context) {
         MediaHelper.stashGalleryContext(context);
       }
+      const ctx: common.UIAbilityContext | null = MediaHelper.galleryMapContext;
+      if (ctx === null) {
+        logWarn('删除相册副本失败: 无可用上下文，映射未处理');
+        return { failedPaths: paths.slice(), removedCount: 0 };
+      }
       const map: Map<string, string> = MediaHelper.loadGalleryMap();
+      if (MediaHelper.galleryMap === null) {
+        logWarn('删除相册副本失败: 映射加载未成功，保留待重试');
+        return { failedPaths: paths.slice(), removedCount: 0 };
+      }
       const hitPaths: string[] = [];
       const hitUris: string[] = [];
       for (const p of paths) {
-        const u: string | undefined = map.get(p);
-        if (u !== undefined && u.length > 0) {
+        const value: string = map.get(p) ?? '';
+        if (value.endsWith('|adopted')) {
+          // 认领资产不是本应用建的副本：只摘映射，不连删
+          map.delete(p);
+          MediaHelper.saveGalleryMap();
+          continue;
+        }
+        const uri: string = MediaHelper.galleryUriOf(value);
+        if (uri.length > 0) {
           hitPaths.push(p);
-          hitUris.push(u);
+          hitUris.push(uri);
         }
       }
       if (hitUris.length === 0) {
         return { failedPaths: [], removedCount: 0 };
       }
-      const ctx: common.UIAbilityContext | null = MediaHelper.galleryMapContext;
-      if (ctx === null) {
-        logWarn('删除相册副本失败: 无可用上下文');
-        return { failedPaths: hitPaths.slice(), removedCount: 0 };
-      }
-      // 与登记同一道权限（已授权不再弹窗）
       try {
         const atm: abilityAccessCtrl.AtManager = abilityAccessCtrl.createAtManager();
-        const res = await atm.requestPermissionsFromUser(ctx, ['ohos.permission.WRITE_IMAGEVIDEO']);
+        const res = await atm.requestPermissionsFromUser(ctx,
+          ['ohos.permission.WRITE_IMAGEVIDEO']);
         if (res.authResults.length === 0 || res.authResults[0] !== 0) {
           logWarn('删除相册副本失败: 相册写入权限未授权');
           return { failedPaths: hitPaths.slice(), removedCount: 0 };
@@ -888,7 +1746,7 @@ export class MediaHelper {
         logWarn(`删除相册副本失败: 申请权限出错 ${(e as Error).message}`);
         return { failedPaths: hitPaths.slice(), removedCount: 0 };
       }
-      const removed: Set<string> = new Set<string>();
+      const removedUris: Set<string> = new Set<string>();
       const failedPaths: string[] = [];
       let failed: number = 0;
       for (let start: number = 0; start < hitUris.length; start += 300) {
@@ -896,18 +1754,29 @@ export class MediaHelper {
         const chunkPaths: string[] = hitPaths.slice(start, start + 300);
         try {
           await photoAccessHelper.MediaAssetChangeRequest.deleteAssets(ctx, chunkUris);
-          for (const p of chunkPaths) {
-            removed.add(p);
+          for (const uri of chunkUris) {
+            removedUris.add(uri);
           }
         } catch (e) {
+          const err: BusinessError = e as BusinessError;
+          const msg: string = (err.message ?? '').toLowerCase();
+          if (err.code === 14000002 || msg.indexOf('cancel') >= 0) {
+            // 资产已不存在或用户取消系统确认：整批不逐项重试，保留映射
+            logWarn(`批量删除相册副本失败（不逐项重试）: code=${err.code} ${err.message}`);
+            for (const p of chunkPaths) {
+              failed++;
+              failedPaths.push(p);
+            }
+            continue;
+          }
           for (let i: number = 0; i < chunkUris.length; i++) {
             try {
-              await photoAccessHelper.MediaAssetChangeRequest.deleteAssets(ctx, [chunkUris[i]]);
-              removed.add(chunkPaths[i]);
+              await photoAccessHelper.MediaAssetChangeRequest.deleteAssets(
+                ctx, [chunkUris[i]]);
+              removedUris.add(chunkUris[i]);
             } catch (e2) {
               if ((e2 as BusinessError).code === 14000002) {
-                // 资产已不存在：目的已达，摘掉映射
-                removed.add(chunkPaths[i]);
+                removedUris.add(chunkUris[i]);
               } else {
                 failed++;
                 failedPaths.push(chunkPaths[i]);
@@ -916,34 +1785,50 @@ export class MediaHelper {
           }
         }
       }
-      if (removed.size > 0) {
-        removed.forEach((p: string): void => {
-          map.delete(p);
+      if (removedUris.size > 0) {
+        const staleKeys: string[] = [];
+        map.forEach((value: string, key: string): void => {
+          if (removedUris.has(MediaHelper.galleryUriOf(value))) {
+            staleKeys.push(key);
+          }
         });
+        for (const key of staleKeys) {
+          map.delete(key);
+        }
         MediaHelper.saveGalleryMap();
-        logInfo(`已同步删除相册副本: ${removed.size} 个`);
+        logInfo(`已同步删除相册副本: ${removedUris.size} 个`);
       }
       if (failed > 0) {
         logWarn(`删除相册副本失败: ${failed} 个未删掉`);
       }
-      return { failedPaths: failedPaths, removedCount: removed.size };
+      return { failedPaths: failedPaths, removedCount: removedUris.size };
     } catch (e) {
       logWarn(`删除相册副本失败: ${(e as Error).message}`);
-      // r618：异常时保守全报失败，调用方中止任务删除保一致
       return { failedPaths: paths.slice(), removedCount: 0 };
     }
   }
 
-  /** 导出文件到沙箱内的 files/Download（文件管理器看不到，仅作兜底） */
+  /** 导出文件到沙箱内的 files/Download（同名改名，不截断已有） */
   static exportToSandboxDir(context: Context, filePath: string, fileName: string): string {
     const sandboxDir: string = `${context.filesDir}/../files/Download`;
-    try {
-      fs.mkdirSync(sandboxDir);
-    } catch (e) {
-      // 已存在
+    if (!MediaHelper.ensureDirectory(sandboxDir)) {
+      logWarn(`创建沙箱目录失败或路径不是目录: ${sandboxDir}`);
+      return '';
     }
-    const dest: string = `${sandboxDir}/${fileName}`;
+    const exportName: string = MediaHelper.uniqueExportName(fileName,
+      (name: string): boolean => {
+        const dest: string = `${sandboxDir}/${name}`;
+        return MediaHelper.pathTaken(dest) && !MediaHelper.isSameFile(filePath, dest);
+      });
+    const dest: string = `${sandboxDir}/${exportName}`;
     try {
+      if (MediaHelper.isSameFile(filePath, dest)) {
+        if (!MediaHelper.isRegularFile(filePath)) {
+          logWarn(`导出到沙箱目录失败：源文件不存在或不是普通文件: ${filePath}`);
+          return '';
+        }
+        return dest;
+      }
       fs.copyFileSync(filePath, dest);
       logInfo(`已导出到沙箱目录: ${dest}`);
       return dest;
@@ -953,34 +1838,73 @@ export class MediaHelper {
     }
   }
 
-  /** 文件是否存在 */
+  /** 文件是否存在（看 accessSync 返回值，审查 959） */
   static fileExists(path: string): boolean {
     try {
-      fs.accessSync(path);
-      return true;
+      return fs.accessSync(path);
     } catch (e) {
       return false;
     }
   }
 
-  /** 清理临时文件：下载目录里的 .tmp / .part / 未完成的残片，返回清理掉的文件数 */
+  /**
+   * 清理临时文件，返回清理数。残余 979 口径：只清本应用登记过的
+   * 临时文件与应用专属命名（.hls_/.dash_ spool、.onedm-export-/
+   * .onedm-backup- 残留），且须超过 24 小时；_resume_ 可恢复断点
+   * 文件与正在导出/登记的目标一律不碰，绝不按扩展名扫公共 Download。
+   */
   static cleanTempFiles(context: Context): number {
-    // r164：下载目录就是系统“下载”目录（不再是沙箱子目录）；未确立就不清。
     const dir: string = MediaHelper.downloadDir(context);
     if (dir.length === 0) {
       return 0;
     }
-    let cleaned = 0;
+    const prefixes: string[] = [
+      '.hls_spool_', '.hls_sniff_', '.hls_seg_', '.hls_utls_seg_',
+      '.hls_aria2_seg_', '.hls_init_', '.hls_aria2_init_', '.hls_key_',
+      '.hls_aria2_key_', '.hls_playlist_', '.hls_utls_playlist_',
+      '.hls_aria2_playlist_', '.hls_audio_', '.dash_'
+    ];
+    const nowSec: number = Date.now() / 1000;
+    const maxAgeSec: number = 24 * 60 * 60;
+    let cleaned: number = 0;
     try {
       const names: string[] = fs.listFileSync(dir);
       for (const name of names) {
-        if (name.endsWith('.tmp') || name.endsWith('.part') || name.endsWith('.crdownload')) {
-          try {
-            fs.unlinkSync(`${dir}/${name}`);
-            cleaned++;
-          } catch (e) {
-            // 删不掉就跳过
+        const path: string = `${dir}/${name}`;
+        const normalized: string = MediaHelper.normalizePath(path);
+        if (MediaHelper.reservedExportPaths.has(normalized) ||
+          MediaHelper.registeredTempPaths.has(normalized)) {
+          continue;
+        }
+        if (name.includes('_resume_')) {
+          continue;
+        }
+        let appOwned: boolean = name.includes('.onedm-export-') ||
+          name.includes('.onedm-backup-');
+        if (!appOwned) {
+          for (const prefix of prefixes) {
+            if (name.startsWith(prefix)) {
+              appOwned = true;
+              break;
+            }
           }
+        }
+        if (!appOwned) {
+          continue;
+        }
+        try {
+          const stat: fs.Stat = fs.statSync(path);
+          if (!stat.isFile()) {
+            continue;
+          }
+          if (!Number.isFinite(stat.mtime) || stat.mtime <= 0 ||
+            nowSec - stat.mtime <= maxAgeSec) {
+            continue;
+          }
+          fs.unlinkSync(path);
+          cleaned++;
+        } catch (e) {
+          logWarn(`临时文件检查或清理失败，已跳过: ${path}, ${(e as Error).message}`);
         }
       }
     } catch (e) {
@@ -990,97 +1914,91 @@ export class MediaHelper {
     return cleaned;
   }
 
-  /** 取下载目录总大小（字节） */
+  /** 取下载目录总大小（字节，递归子目录） */
   static downloadDirSize(context: Context): number {
     const dir: string = MediaHelper.downloadDir(context);
     if (dir.length === 0) {
       return 0;
     }
-    let total = 0;
+    return MediaHelper.dirSizeRecursive(dir, 0);
+  }
+
+  private static dirSizeRecursive(dir: string, depth: number): number {
+    if (depth > 8) {
+      return 0;
+    }
+    let names: string[] = [];
     try {
-      const names: string[] = fs.listFileSync(dir);
-      for (const name of names) {
-        try {
-          const stat: fs.Stat = fs.statSync(`${dir}/${name}`);
-          total += stat.size;
-        } catch (e) {
-          // 忽略
-        }
-      }
+      names = fs.listFileSync(dir);
     } catch (e) {
-      // 目录不存在
+      return 0;
+    }
+    let total: number = 0;
+    for (const name of names) {
+      const path: string = `${dir}/${name}`;
+      try {
+        const stat: fs.Stat = fs.statSync(path);
+        if (stat.isDirectory()) {
+          total += MediaHelper.dirSizeRecursive(path, depth + 1);
+        } else if (stat.isFile()) {
+          total += stat.size;
+        }
+      } catch (e) {
+        // 忽略单个文件
+      }
     }
     return total;
   }
 
-  /**
-   * 下载目录路径（r165）：直接就是系统“下载”公共目录本身（手机上是
-   * Download/com.example.onedm.lite，文件管理器“下载”里直接可见），
-   * 由 PublicDownloadDir 确立（手机走选择器 DOWNLOAD 模式取目录 URI 直接用，
-   * 平板走 Environment + 权限）。
-   * 不再往下面拼子文件夹（r164 还拼了 store.downloadDir，下载落在
-   * Download/com.example.onedm.lite/downloads，与导出位置不一致）。
-   * 未确立返回 ''，调用方处理；不再回落到应用专属目录（沙箱里的文件管理器看不到、
-   * 系统播放器也读不到，静默回落只会让文件“消失”）。
-   */
+  /** 下载目录路径：系统“下载”公共目录本身，未确立/不可用返回 '' */
   static downloadDir(context: Context): string {
     const pub: string = PublicDownloadDir.resolveDir();
     if (pub.length === 0) {
-      // r604：启动扫描期公共目录尚未确立属正常初始化顺序（新下载
-      // 入队时 ensurePublicDirPath 会确立），降 info 免误报
       logInfo('系统下载目录尚未确立（启动期正常，入队下载时自动确立）');
       return '';
     }
-    try {
-      fs.mkdirSync(pub);
-    } catch (e) {
-      // 已存在
+    if (!MediaHelper.ensureDirectory(pub)) {
+      logWarn(`公共下载目录不可用（创建失败或不是目录）: ${pub}`);
+      return '';
     }
     return pub;
   }
 
-  /**
-   * 应用专属下载目录（沙箱 filesDir/downloads，r167 保底用）。
-   * 公共目录授权在部分手机上立不起来时，下载先落这里，保证下载能用；
-   * 完成后点“导出”可移到系统下载目录。
-   */
+  /** 应用专属下载目录（沙箱 filesDir/downloads，保底用；不可用换备用目录） */
   static sandboxDownloadDir(context: Context): string {
     const dir: string = `${context.filesDir}/downloads`;
-    try {
-      fs.mkdirSync(dir);
-    } catch (e) {
-      // 已存在
+    if (MediaHelper.ensureDirectory(dir)) {
+      return dir;
     }
-    return dir;
+    const alt: string = `${context.filesDir}/downloads_alt`;
+    logWarn(`沙箱下载目录不可用，改用备用目录: ${dir} -> ${alt}`);
+    if (MediaHelper.ensureDirectory(alt)) {
+      return alt;
+    }
+    return context.filesDir;
   }
 
-  /**
-   * 下载实际用的目录（r167）：公共目录已确立就用它（Download/com.example.onedm.lite）；
-   * 未确立走应用专属目录保底，不再返回 '' 拦下载。
-   */
+  /** 下载实际用的目录：公共目录可用就用它，否则落沙箱保底 */
   static downloadDirForDownload(context: Context): string {
     const pub: string = PublicDownloadDir.resolveDir();
-    if (pub.length > 0) {
-      try {
-        fs.mkdirSync(pub);
-      } catch (e) {
-        // 已存在
-      }
+    if (pub.length > 0 && MediaHelper.ensureDirectory(pub)) {
       return pub;
+    }
+    if (pub.length > 0) {
+      logWarn(`公共下载目录不可用，下载改落沙箱: ${pub}`);
     }
     return MediaHelper.sandboxDownloadDir(context);
   }
 
-  /** 写一个文本文件到应用专属下载目录（沙箱），返回完整路径；专给“先写临时文件再导出到公共目录”的流程用。
-   * r218：日志导出曾直接写公共目录，再调 exportToPublicDir 拷到同一位置——源和目标是同一个文件，
-   * writeFileToUri 用 TRUNC 打开目标时先把源文件清成 0 字节，导出的日志就是空白的。临时文件必须落沙箱，
-   * 导出时源（沙箱）和目标（公共目录）才是两个不同的文件。 */
-  static writeTextFileToSandbox(context: Context, fileName: string, content: string): string {
+  /** 写文本文件到沙箱下载目录，返回完整路径（先写临时文件再导出的流程用） */
+  static writeTextFileToSandbox(context: Context, fileName: string,
+    content: string): string {
     const dir: string = MediaHelper.sandboxDownloadDir(context);
     const path: string = `${dir}/${fileName}`;
-    const file: fs.File = fs.openSync(path, fs.OpenMode.CREATE | fs.OpenMode.READ_WRITE | fs.OpenMode.TRUNC);
+    const file: fs.File = fs.openSync(path,
+      fs.OpenMode.CREATE | fs.OpenMode.READ_WRITE | fs.OpenMode.TRUNC);
     try {
-      fs.writeSync(file.fd, content);
+      writeTextFully(file.fd, content);
     } finally {
       fs.closeSync(file);
     }
@@ -1088,16 +2006,17 @@ export class MediaHelper {
     return path;
   }
 
-  /** 写一个文本文件到下载目录，返回完整路径；下载目录未确立时抛错（调用方弹提示） */
+  /** 写文本文件到下载目录，返回完整路径；下载目录未确立时抛错 */
   static writeTextFile(context: Context, fileName: string, content: string): string {
     const dir: string = MediaHelper.downloadDir(context);
     if (dir.length === 0) {
       throw new Error('系统下载目录未确立，无法保存文件');
     }
     const path: string = `${dir}/${fileName}`;
-    const file: fs.File = fs.openSync(path, fs.OpenMode.CREATE | fs.OpenMode.READ_WRITE | fs.OpenMode.TRUNC);
+    const file: fs.File = fs.openSync(path,
+      fs.OpenMode.CREATE | fs.OpenMode.READ_WRITE | fs.OpenMode.TRUNC);
     try {
-      fs.writeSync(file.fd, content);
+      writeTextFully(file.fd, content);
     } finally {
       fs.closeSync(file);
     }
@@ -1105,7 +2024,7 @@ export class MediaHelper {
     return path;
   }
 
-  /** 从下载目录读一个文本文件（不存在返回空串） */
+  /** 从下载目录读文本文件（不存在返回空串） */
   static readTextFile(context: Context, fileName: string): string {
     const dir: string = MediaHelper.downloadDir(context);
     if (dir.length === 0) {
@@ -1113,11 +2032,11 @@ export class MediaHelper {
     }
     const path: string = `${dir}/${fileName}`;
     try {
+      const stat: fs.Stat = fs.statSync(path);
       const file: fs.File = fs.openSync(path, fs.OpenMode.READ_ONLY);
       try {
-        const stat: fs.Stat = fs.statSync(path);
         const buf: ArrayBuffer = new ArrayBuffer(stat.size);
-        fs.readSync(file.fd, buf, { offset: 0, length: stat.size });
+        readFullyExact(file.fd, buf, stat.size, 0);
         return new util.TextDecoder().decodeToString(new Uint8Array(buf));
       } finally {
         fs.closeSync(file);
@@ -1308,12 +2227,39 @@ export class MediaHelper {
     return `file://${encoded}`;
   }
 
+  /** 路径转分享 URI：已是 URI 原样；沙箱路径走 getUriFromPath；其余文档 URI */
+  static toShareUri(path: string): string {
+    if (path.startsWith('file://')) {
+      return path;
+    }
+    if (path.startsWith('/data/storage/')) {
+      try {
+        return fileUri.getUriFromPath(path);
+      } catch (e) {
+        logWarn(`分享URI转换失败: ${(e as Error).message}`);
+      }
+    }
+    return MediaHelper.toDocumentUri(path);
+  }
+
+  /** 分享 UTD 类型：图片 general.image，其余（含视频/音频）general.file。
+   * 微信鸿蒙版未声明接收 general.video 及具体视频 UTD（如 mpeg-4），按视频
+   * 分享面板里没有微信；按通用文件分享可匹配微信/QQ/云盘等文件接收方，
+   * 文件名与扩展名在 title/uri 里保留，接收方仍按原文件处理。 */
+  static shareUtdOfFileName(fileName: string): string {
+    const dot: number = fileName.lastIndexOf('.');
+    const ext: string = dot >= 0 ? fileName.substring(dot + 1).toLowerCase() : '';
+    const image: string[] = ['jpg', 'jpeg', 'png', 'gif', 'webp', 'bmp', 'heic',
+      'heif', 'avif'];
+    if (image.indexOf(ext) >= 0) {
+      return 'general.image';
+    }
+    return 'general.file';
+  }
+
   /**
-   * r175：公共目录副本是否完整——与源文件比大小。源文件还在时，必须大小完全
-   * 相等才算完整；r176：偏小是写了一半的残留，偏大是写循环失控写坏的（如 152 MB
-   * 被写成 10.19 GB），两种都不能直接打开（播放器会报格式不支持/文件受损），
-   * 应重新导出。源文件已不在（删了）时无法比对，信任已存在的副本（findPublicCopy
-   * 只认大小 > 0）。
+   * 公共目录副本是否完整：两边都是普通文件、大小相等且抽样内容一致
+   * 才算副本；源文件不在/比对失败一律不算（重新导出，不打开坏文件）。
    */
   static isPublicCopyComplete(publicPath: string, srcPath: string): boolean {
     try {
@@ -1322,16 +2268,67 @@ export class MediaHelper {
       try {
         srcStat = fs.statSync(srcPath);
       } catch (e) {
-        // 源文件已不在，无法比对：信任已存在的副本
-        return true;
+        return false;
       }
-      if (pubStat.size === srcStat.size) {
-        return true;
+      if (!pubStat.isFile() || !srcStat.isFile() || pubStat.size <= 0) {
+        return false;
       }
-      logWarn(`公共目录副本大小不一致: ${publicPath} ${pubStat.size} 字节 ≠ 源文件 ${srcStat.size} 字节，重新导出`);
-      return false;
+      if (pubStat.size !== srcStat.size) {
+        logWarn(`公共目录副本大小不一致: ${publicPath} ${pubStat.size} 字节 ≠ ` +
+          `源文件 ${srcStat.size} 字节，重新导出`);
+        return false;
+      }
+      if (!MediaHelper.sameContentSample(publicPath, srcPath, pubStat.size)) {
+        logWarn(`公共目录同名文件内容与源文件不一致，不当副本打开: ${publicPath}`);
+        return false;
+      }
+      return true;
     } catch (e) {
       return false;
+    }
+  }
+
+  /** 抽样比对两文件内容：头/中/尾各 64KB（小文件整比） */
+  private static sameContentSample(pathA: string, pathB: string, size: number): boolean {
+    const SAMPLE: number = 64 * 1024;
+    const offsets: number[] = [];
+    if (size <= SAMPLE * 3) {
+      offsets.push(0);
+    } else {
+      offsets.push(0);
+      offsets.push(Math.floor((size - SAMPLE) / 2));
+      offsets.push(size - SAMPLE);
+    }
+    const length: number = size <= SAMPLE * 3 ? size : SAMPLE;
+    let fileA: fs.File | null = null;
+    let fileB: fs.File | null = null;
+    try {
+      fileA = fs.openSync(pathA, fs.OpenMode.READ_ONLY);
+      fileB = fs.openSync(pathB, fs.OpenMode.READ_ONLY);
+      for (const offset of offsets) {
+        const bufA: ArrayBuffer = new ArrayBuffer(length);
+        const bufB: ArrayBuffer = new ArrayBuffer(length);
+        readFullyExact(fileA.fd, bufA, length, offset);
+        readFullyExact(fileB.fd, bufB, length, offset);
+        const bytesA: Uint8Array = new Uint8Array(bufA);
+        const bytesB: Uint8Array = new Uint8Array(bufB);
+        for (let i: number = 0; i < length; i++) {
+          if (bytesA[i] !== bytesB[i]) {
+            return false;
+          }
+        }
+      }
+      return true;
+    } catch (e) {
+      logWarn(`公共目录副本内容比对失败: ${(e as Error).message}`);
+      return false;
+    } finally {
+      if (fileA !== null) {
+        try { fs.closeSync(fileA); } catch (e) { /* 忽略 */ }
+      }
+      if (fileB !== null) {
+        try { fs.closeSync(fileB); } catch (e) { /* 忽略 */ }
+      }
     }
   }
 
@@ -1346,20 +2343,16 @@ export class MediaHelper {
   }
 
   /**
-   * 用系统“保存”选择器把文件存到用户选的位置（r167：公共下载目录授权在部分手机上
-   * 立不起来，导出/打开不能再只靠它；r168：改成按 URI 写）。须在用户点“导出/打开”的
-   * 操作时机调用；不要在后台定时任务里调。返回保存后的文件 URI；用户取消或失败返回 ''。
-   * 不对返回的 URI 调 persist/activate。
-   * 写法注意：选择器的授权只认 URI 本身。fs.copyFileSync 只认文件系统路径，传 URI
-   * 会报 Operation not permitted；把 URI 转成原始路径再拷也不行（应用没有那条原始
-   * 路径的写权限）。正确写法是 fs.open(URI) 打开它（fs.open 接受 URI，会走选择器
-   * 的授权），再把源文件内容分块写进去。r169：必须用异步版 fs.open/read/write/
-   * close（await），同步版在主线程上拷大文件会堵住 UI、报 APP_FREEZE。
-   * r173：写循环抽到 writeFileToUri（与 tryExportPreset 共用）。
+   * 用系统“保存”选择器把文件存到用户选的位置。返回保存后的文件 URI；
+   * 用户取消或失败返回 ''。写失败按目标原大小恢复/清理残片。
    */
   static async exportViaSavePicker(context: common.UIAbilityContext, filePath: string,
     fileName: string): Promise<string> {
     try {
+      if (!MediaHelper.isRegularFile(filePath)) {
+        logWarn(`保存选择器导出失败：源文件不存在或不是普通文件: ${filePath}`);
+        return '';
+      }
       const opts: picker.DocumentSaveOptions = new picker.DocumentSaveOptions();
       opts.newFileNames = [fileName];
       const vp: picker.DocumentViewPicker = new picker.DocumentViewPicker(context);
@@ -1369,12 +2362,14 @@ export class MediaHelper {
         return '';
       }
       const destUri: string = uris[0];
+      const beforeSize: number = await MediaHelper.probeDestSize(destUri);
       const written: number = await MediaHelper.writeFileToUri(filePath, destUri);
       if (written < 0) {
+        await MediaHelper.cleanupFailedPickerExport(destUri, beforeSize);
+        logWarn(`保存选择器导出失败：文件写入或收尾失败: ${destUri}`);
         return '';
       }
-      const savedPath: string = MediaHelper.fileUriToPath(destUri);
-      logInfo(`已通过保存选择器导出到: ${savedPath.length > 0 ? savedPath : destUri}（${written} 字节）`);
+      logInfo(`保存选择器导出成功: ${destUri}，已写 ${written} 字节`);
       return destUri;
     } catch (e) {
       logWarn(`保存选择器导出失败: ${(e as Error).message}`);
@@ -1382,7 +2377,7 @@ export class MediaHelper {
     }
   }
 
-  /** 按扩展名猜 MIME 类型（r175：音视频改成具体类型，让播放器直接选对解封装器；其余保持原样） */
+  /** 按扩展名猜 MIME 类型（音视频给具体类型，让播放器选对解封装器） */
   static mimeOf(fileName: string): string {
     const lower: string = fileName.toLowerCase();
     if (lower.endsWith('.mp4')) {
@@ -1395,7 +2390,6 @@ export class MediaHelper {
       return 'video/webm';
     }
     if (lower.endsWith('.ts') || lower.endsWith('.m2ts')) {
-      // r568：此前 .ts 落通配 */*，系统打开必报无关联应用
       return 'video/mp2t';
     }
     if (lower.endsWith('.mov')) {
@@ -1413,20 +2407,46 @@ export class MediaHelper {
     if (lower.endsWith('.wav')) {
       return 'audio/wav';
     }
-    if (lower.endsWith('.jpg') || lower.endsWith('.jpeg') || lower.endsWith('.png') || lower.endsWith('.gif') || lower.endsWith('.webp')) {
+    if (lower.endsWith('.aac')) {
+      return 'audio/aac';
+    }
+    if (lower.endsWith('.ogg') || lower.endsWith('.oga') || lower.endsWith('.opus')) {
+      return 'audio/ogg';
+    }
+    if (lower.endsWith('.weba')) {
+      return 'audio/webm';
+    }
+    if (lower.endsWith('.wma')) {
+      return 'audio/x-ms-wma';
+    }
+    if (lower.endsWith('.amr')) {
+      return 'audio/amr';
+    }
+    if (lower.endsWith('.m4b')) {
+      return 'audio/mp4';
+    }
+    if (lower.endsWith('.jpg') || lower.endsWith('.jpeg') || lower.endsWith('.png') ||
+      lower.endsWith('.gif') || lower.endsWith('.webp')) {
       return 'image/*';
     }
     if (lower.endsWith('.pdf')) {
       return 'application/pdf';
     }
-    if (lower.endsWith('.txt') || lower.endsWith('.srt') || lower.endsWith('.vtt') || lower.endsWith('.log')) {
+    if (lower.endsWith('.txt') || lower.endsWith('.srt') || lower.endsWith('.vtt') ||
+      lower.endsWith('.log')) {
       return 'text/plain';
     }
     if (lower.endsWith('.html') || lower.endsWith('.htm')) {
       return 'text/html';
     }
-    if (lower.endsWith('.zip') || lower.endsWith('.rar') || lower.endsWith('.7z')) {
+    if (lower.endsWith('.zip')) {
       return 'application/zip';
+    }
+    if (lower.endsWith('.rar')) {
+      return 'application/vnd.rar';
+    }
+    if (lower.endsWith('.7z')) {
+      return 'application/x-7z-compressed';
     }
     if (lower.endsWith('.apk')) {
       return 'application/vnd.android.package-archive';
@@ -1434,10 +2454,7 @@ export class MediaHelper {
     return '*/*';
   }
 
-  /**
-   * r295：是否为视频文件（内置播放器分流用）。mimeOf 能给出 video 类型之外，
-   * 再补 mimeOf 只给通配类型的常见视频扩展名（.ts/.mov/.avi 等）。
-   */
+  /** 是否为视频文件（内置播放器分流用） */
   static isVideoFile(fileName: string): boolean {
     if (MediaHelper.mimeOf(fileName).startsWith('video/')) {
       return true;
@@ -1453,10 +2470,21 @@ export class MediaHelper {
     return false;
   }
 
-  /**
-   * r344：是否为图片文件（内置图片查看器分流用，与 isVideoFile 同位）。
-   * 只认查看器能直接解码显示的常见位图扩展名，大小写不敏感。
-   */
+  /** 是否为音频文件（内置播放器分流用） */
+  static isAudioFile(fileName: string): boolean {
+    const lower: string = fileName.toLowerCase();
+    const exts: string[] = ['.mp3', '.m4a', '.aac', '.flac', '.wav', '.ogg', '.opus',
+      '.weba', '.wma', '.ape', '.mid', '.midi', '.amr', '.m4b', '.oga', '.aiff',
+      '.aif', '.caf', '.ac3', '.dts', '.mka'];
+    for (const ext of exts) {
+      if (lower.endsWith(ext)) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  /** 是否为图片文件（内置图片查看器分流用） */
   static isImageFile(fileName: string): boolean {
     const lower: string = fileName.toLowerCase();
     const exts: string[] = ['.jpg', '.jpeg', '.png', '.webp', '.gif', '.bmp'];

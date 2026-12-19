@@ -33,8 +33,7 @@
  */
 import fs from '@ohos.file.fs';
 import {
-  BODY_BLOCK_CHARS, decodeBase64Block, encodeCp1252Block, extractBool,
-  findBodyRange, unescapeBlock, writeBodyBlock
+  extractBool, findBodyRange, writeBase64BodyBlocks, writeTextBodyBlocks
 } from './SniffBodyCodec';
 
 /** worker 回传结果：ok=落盘成功；bytes=落盘字节数；err=失败原因（口径见文件头） */
@@ -48,13 +47,18 @@ export interface SniffBodyResult {
  * 把一条 getResponseBody 的 CDP 响应原文落盘成临时分片文件。
  * @param msg CDP 响应 JSON 原文（含 result.body / result.base64Encoded）
  * @param tmpPath 目标临时文件路径（与主线程原落盘同一路径口径）
+ * @param charsetHint 响应字符集/content-type（可选；确认 utf-8/cp1252 时文本支按确认编码落盘）
  */
 @Concurrent
-export function sniffBodyToFile(msg: string, tmpPath: string): SniffBodyResult {
+export function sniffBodyToFile(msg: string, tmpPath: string,
+  charsetHint: string = ''): SniffBodyResult {
   const base64: boolean = extractBool(msg, 'base64Encoded');
   const range: number[] = findBodyRange(msg);
   const start: number = range[0];
   const end: number = range[1];
+  if (!(start >= 0 && end > start)) {
+    return { ok: false, bytes: 0, err: '正文缺失、为空或已截断' };
+  }
   let file: fs.File | null = null;
   let bytes: number = 0;
   try {
@@ -62,49 +66,15 @@ export function sniffBodyToFile(msg: string, tmpPath: string): SniffBodyResult {
       file = fs.openSync(tmpPath,
         fs.OpenMode.READ_WRITE | fs.OpenMode.CREATE | fs.OpenMode.TRUNC);
     } catch (e) {
-      throw new Error(`落盘失败: ${(e as Error).message}`);
+      return { ok: false, bytes: 0, err: `落盘失败: ${(e as Error).message}` };
     }
     const fd: number = file.fd;
-    if (start >= 0 && end > start) {
-      if (base64) {
-        // base64 正文无转义，区间即纯 base64 串；块长 BODY_BLOCK_CHARS
-        // 是 4 的倍数，中间块恒对齐、padding 只落在最后一块
-        let pos: number = start;
-        while (pos < end) {
-          const blockEnd: number = Math.min(pos + BODY_BLOCK_CHARS, end);
-          const buf: ArrayBuffer = decodeBase64Block(msg.substring(pos, blockEnd));
-          writeBodyBlock(fd, buf);
-          bytes += buf.byteLength;
-          pos = blockEnd;
-        }
-      } else {
-        // 文本正文：逐块 unescape（尾部残缺转义结转下一块）→ 逐块逆映射
-        // 写盘。r569：base64Encoded=false 时正文是浏览器按 windows-1252
-        // 解码原始字节得到的字符串，必须逐字逆映射回原始字节；旧口径
-        // UTF-8 编码使高位字节全部膨胀变形（0xff→c3bf、0x80→e282ac），
-        // 旁听抄取的分片整片损坏（2026-12-11 FC2 文件头定性）。
-        let pos: number = start;
-        let rawCarry: string = '';
-        while (true) {
-          const hasRaw: boolean = pos < end;
-          const blockEnd: number = hasRaw ? Math.min(pos + BODY_BLOCK_CHARS, end) : pos;
-          const rawBlock: string = rawCarry +
-            (hasRaw ? msg.substring(pos, blockEnd) : '');
-          const isFinal: boolean = blockEnd >= end;
-          const parts: string[] = unescapeBlock(rawBlock, isFinal);
-          rawCarry = parts[1];
-          const text: string = parts[0];
-          if (text.length > 0) {
-            const buf: ArrayBuffer = encodeCp1252Block(text);
-            writeBodyBlock(fd, buf);
-            bytes += buf.byteLength;
-          }
-          pos = blockEnd;
-          if (isFinal) {
-            break;
-          }
-        }
-      }
+    // 分块解码写盘在 Codec（base64 对齐/文本两遍编码判定/短写补齐）；
+    // charsetHint 为响应字符集或 content-type，确认时不再靠启发式猜编码
+    bytes += base64 ? writeBase64BodyBlocks(msg, start, end, fd) :
+      writeTextBodyBlocks(msg, start, end, fd, charsetHint);
+    if (bytes === 0) {
+      throw new Error('落盘失败: 正文写入字节数为零');
     }
     try {
       fs.closeSync(file);

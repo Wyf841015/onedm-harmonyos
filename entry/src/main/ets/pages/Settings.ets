@@ -20,6 +20,7 @@ import { NotificationOptOutStore, NotificationType } from '../services/Notificat
 import { GlassDialog } from '../components/GlassDialog';
 import { TabScrollers, TabBarScrollHideTracker } from '../services/TabScrollers';
 import { DownloadEngine } from '../services/DownloadEngine';
+import { StrongSniffStore } from '../services/StrongSniff';
 import { logInfo, logWarn } from '../utils/Logger';
 
 const ACCENT_PRESETS: string[] = ['#007DFF', '#E91E63', '#4CAF50', '#FF9800', '#9C27B0', '#009688'];
@@ -60,6 +61,8 @@ export struct Settings {
   @State sniffProbeOnEnqueue: boolean = true;
   @State sniffAdSourceBlock: boolean = false;
   @State sniffMseHint: boolean = true;
+  /** r751：强力嗅探（原在油猴页，油猴删除后入口移到设置；状态存 StrongSniffStore） */
+  @State strongSniff: boolean = false;
   @State cloudflareFix: boolean = false;
   @State browserRealUa: boolean = false;
   /** 安全 DNS（DoH）：绕开域名被拦/DNS 污染导致的 ERR_CONNECTION_REFUSED */
@@ -81,7 +84,11 @@ export struct Settings {
   private pageWidthVp: number = 0;
   private pageHeightVp: number = 0;
   /** r254：子菜单（存 AppStorage，主入口 MainTabs 的 onBackPress 读它：子菜单开着时先回主菜单） */
-  @StorageLink('settingsSubMenu') subMenu: string = '';
+  @Watch('onSubMenuChanged') @StorageLink('settingsSubMenu') subMenu: string = '';
+  /** 子菜单切换转场（滑入+淡入，返回反向；此前瞬间叠现无动画） */
+  @State subAnimX: number = 0;
+  @State subAnimOpacity: number = 1;
+  private subAnimTimer: number = -1;
   /** 顶部安全区高度（vp）：沉浸式下标题行避让状态栏用，照抄 BrowserLite 同款写法 */
   @StorageProp('topInsetVp') topInsetVp: number = 48;
   /** r254：嵌入主入口页签时底部留出悬浮页签栏的高度；独立打开时为 0 */
@@ -99,14 +106,29 @@ export struct Settings {
    * suppressed；压栈形态无页签栏、不喂。结果经 'tabBarScrollHidden'
    * 桥由 MainTabs 消费 */
   private barScrollHide: TabBarScrollHideTracker = new TabBarScrollHideTracker();
+  /** r751：增量保存基线——aboutToAppear 载入时拍快照，保存只回写变更字段，
+   * 页签/压栈两实例互不覆盖对方刚保存的设置 */
+  private baseline: Map<string, string> = new Map();
+  private baselineReady: boolean = false;
+  /** r751：压栈实例进来时记下页签实例的子菜单，退出时恢复（实例隔离） */
+  private localSubMenuStart: string = '';
+  /** r751：副作用待办（保存失败/并发时保留，下次保存补做）与代次守卫 */
+  private immersivePending: boolean = false;
+  private lightSensorPending: boolean = false;
+  private themePending: boolean = false;
+  private adblockSavePending: boolean = false;
+  private effectGeneration: number = 0;
+  /** r751：下载目录大小进下载子菜单才统计（不在首次渲染同步扫盘） */
+  private downloadDirSizeLoaded: boolean = false;
+  /** r751：保存失败提示节流（间隔内只记日志） */
+  private lastSaveFailureToastAt: number = 0;
+  private saveFailureToastInterval: number = 5000;
   @State wifiOnly: boolean = false;
   @State speedLimitKBps: number = 0;
   @State speedLimitText: string = '0';
   @State autoResumeOnStart: boolean = true;
   @State backgroundKeepAlive: boolean = true;
   @State autoTranscodeMp4: boolean = true;
-  /** r333：同步删除相册副本开关（状态存 MediaHelper 名下，不进 SettingsStore） */
-  @State gallerySyncDelete: boolean = true;
   /** r185 M-41：保持文件夹结构下载 */
   @State keepFolderStructure: boolean = false;
   /** r187 M-43：高级下载方式 */
@@ -222,8 +244,16 @@ export struct Settings {
   /** 边缘右滑返回：触摸起点 X（-1 = 未按下） */
 
   aboutToAppear(): void {
-    // r254：每次进设置页都回到分组主菜单（子菜单状态不跨次保留）
-    this.subMenu = '';
+    // r751：重进时先把本实例未落盘的变更增量回写，再重新载入拍基线
+    if (this.baselineReady) {
+      this.applyChanged(this.currentValues());
+    }
+    // r751：只有压栈实例重置子菜单（进来记下页签实例的子菜单、退出恢复）；
+    // 页签实例子菜单跨页签切换保留
+    if (!this.tabHosted) {
+      this.localSubMenuStart = this.subMenu;
+      this.subMenu = '';
+    }
     const s: SettingsStore = SettingsStore.getInstance();
     this.customUa = s.customUserAgent;
     this.desktopModeDefault = s.desktopModeDefault;
@@ -235,6 +265,12 @@ export struct Settings {
     this.sniffProbeOnEnqueue = s.sniffProbeOnEnqueue;
     this.sniffAdSourceBlock = s.sniffAdSourceBlock;
     this.sniffMseHint = s.sniffMseHint;
+    this.strongSniff = StrongSniffStore.getInstance().strongSniff;
+    StrongSniffStore.getInstance().init(getContext(this) as common.UIAbilityContext).then(() => {
+      this.strongSniff = StrongSniffStore.getInstance().strongSniff;
+    }).catch(() => {
+      // 初始化失败保持当前显示，拨动时会明确报错
+    });
     this.cloudflareFix = s.cloudflareFix;
     this.browserRealUa = s.browserRealUa;
     this.secureDns = s.secureDns;
@@ -248,7 +284,6 @@ export struct Settings {
     this.autoResumeOnStart = s.autoResumeOnStart;
     this.backgroundKeepAlive = s.backgroundKeepAlive;
     this.autoTranscodeMp4 = s.autoTranscodeMp4;
-    this.gallerySyncDelete = MediaHelper.getGallerySyncDeleteEnabled(getContext(this) as common.UIAbilityContext);
     this.keepFolderStructure = s.keepFolderStructure;
     this.advanceDownloadMethod = s.advanceDownloadMethod;
     this.autoMoveOnComplete = s.autoMoveOnComplete;
@@ -323,21 +358,36 @@ export struct Settings {
     this.optOutComplete = NotificationOptOutStore.getInstance().isOptedOut(NotificationType.DOWNLOAD_COMPLETE);
     this.optOutFailed = NotificationOptOutStore.getInstance().isOptedOut(NotificationType.DOWNLOAD_FAILED);
     this.hostsDomains = FilterSourceStore.getInstance().getHostsDomains();
+    // r751：载入完成拍基线；下载目录大小等进下载子菜单再统计
+    this.baseline = this.currentValues();
+    this.baselineReady = true;
+    this.ensureDownloadDirSize();
+  }
+
+  /** r751：进下载子菜单时才统计目录大小（只统计一次，清理后刷新） */
+  private ensureDownloadDirSize(): void {
+    if (this.downloadDirSizeLoaded || this.subMenu !== 'download') {
+      return;
+    }
     try {
       const ctx = getContext(this) as common.UIAbilityContext;
       const size: number = MediaHelper.downloadDirSize(ctx);
       this.downloadDirSizeText = Settings.formatSizeText(size);
+      this.downloadDirSizeLoaded = true;
     } catch (e) {
-      // 忽略
+      // 统计失败下次进子菜单再试
     }
   }
 
   aboutToDisappear(): void {
+    if (!this.tabHosted) {
+      this.subMenu = this.localSubMenuStart;
+    }
     Theme.offThemeChanged(this.themeListener);
     // 任何退出方式（系统返回手势、侧滑、跳别的页面）都先安静保存一次兜底，
     // 文本框这类没接自动保存的改动就靠这一下（3.1.19 的教训：切了系统下载目录再回来又跳回应用专属）
-    this.saveSettings(true).catch(() => {
-      // 退出时保存失败就忽略
+    this.saveSettings(true).catch((e: Error) => {
+      this.reportSaveFailure('退出时保存设置', e);
     });
   }
 
@@ -345,6 +395,29 @@ export struct Settings {
    * r214 的 onTouch 侧滑之所以在二级菜单里直接跳回下载列表，是因为系统返回手势
    * 本来就会弹页：onTouch 把 subMenu 置空后，系统照样 router.back()。只有 onBackPress
    * 返回 true 才能把这次返回消费掉、阻止弹页。二级菜单里回主菜单，主菜单里放行默认返回。 */
+  /** 子菜单变化统一转场：进子页自右滑入、回主菜单自左滑入，260ms EaseOut；
+   * 同时滚动回顶，避免沿用主菜单滚动偏移导致子页从半屏叠现 */
+  private onSubMenuChanged(): void {
+    const direction: number = this.subMenu === '' ? -1 : 1;
+    this.subAnimX = 40 * direction;
+    this.subAnimOpacity = 0.2;
+    if (this.tabHosted) {
+      TabScrollers.settings.scrollTo({ xOffset: 0, yOffset: 0, animation: false });
+    } else {
+      this.localScroller.scrollTo({ xOffset: 0, yOffset: 0, animation: false });
+    }
+    if (this.subAnimTimer >= 0) {
+      clearTimeout(this.subAnimTimer);
+    }
+    this.subAnimTimer = setTimeout(() => {
+      this.subAnimTimer = -1;
+      animateTo({ duration: 260, curve: Curve.EaseOut }, () => {
+        this.subAnimX = 0;
+        this.subAnimOpacity = 1;
+      });
+    }, 16);
+  }
+
   onBackPress(): boolean {
     if (this.subMenu !== '') {
       this.subMenu = '';
@@ -383,8 +456,15 @@ export struct Settings {
             this.groupNavRow('清空任务数据', '', () => {
               this.confirmClearTasks();
             })
+            this.groupNavRow('定时下载', '', () => {
+              NavStore.push('SchedulerPage');
+            })
+            this.groupNavRow('Google Drive', '', () => {
+              NavStore.push('DriveBrowser');
+            })
             this.groupNavRow('更多下载设置', '', () => {
               this.subMenu = 'download';
+              this.ensureDownloadDirSize();
             })
           }.padding({ left: 16, right: 16, top: 8, bottom: 8 })
           .backgroundColor(Theme.surface()).borderRadius(12)
@@ -422,8 +502,24 @@ export struct Settings {
               }.padding({ top: 6, bottom: 6 })
               Divider().strokeWidth(0.5).color('rgba(128,128,128,0.18)')
             }
+            this.groupNavRow('密码管理', '', () => {
+              NavStore.push('Passwords');
+            })
+            this.groupNavRow('按站点设置', '', () => {
+              NavStore.push('SiteSettingsList');
+            })
+            this.groupNavRow('域名→App 映射', '', () => {
+              NavStore.push('UrlAppMapping');
+            })
             this.groupNavRow('更多浏览器设置', '', () => {
               this.subMenu = 'browser';
+              // r751：规则源懒加载——进浏览器设置才触发加载，回来刷新列表
+              FilterSourceStore.getInstance().ensureLoaded('browser-settings').then(() => {
+                this.filterSources = FilterSourceStore.getInstance().getSources();
+                this.hostsDomains = FilterSourceStore.getInstance().getHostsDomains();
+              }).catch(() => {
+                // 加载失败列表保持现状，添加/更新时会再报错
+              });
             })
           }.padding({ left: 16, right: 16, top: 8, bottom: 8 })
           .backgroundColor(Theme.surface()).borderRadius(12)
@@ -501,12 +597,9 @@ export struct Settings {
           })
           Text('下载位置').fontSize(15).fontColor(Theme.text())
           Text('系统“下载”目录（文件管理器“下载”里直接可见）').fontSize(15).fontColor(Theme.text())
+          Text('下载文件保存在系统 Download/OneDM（文件管理只显示一份），视频和图片同时登记到系统相册').fontSize(12).fontColor(Theme.muted())
           this.toggleRow('下载完成后自动转 MP4', this.autoTranscodeMp4, (v: boolean) => {
             this.autoTranscodeMp4 = v;
-          })
-          this.toggleRow('同步删除相册副本', this.gallerySyncDelete, (v: boolean) => {
-            this.gallerySyncDelete = v;
-            MediaHelper.setGallerySyncDeleteEnabled(v, getContext(this) as common.UIAbilityContext);
           })
           // r185 M-41：保持文件夹结构下载
           this.toggleRow('保持文件夹结构下载（按链接路径建子文件夹）', this.keepFolderStructure, (v: boolean) => {
@@ -517,7 +610,7 @@ export struct Settings {
             this.advanceDownloadMethod = v;
           })
           // r192 M-52：下载完成自动移动文件
-          this.toggleRow('下载完成自动移动到系统下载目录（沙箱里的文件下完自动移过去）', this.autoMoveOnComplete, (v: boolean) => {
+          this.toggleRow('下载完成自动移动到系统下载目录（统一保存在 Download/OneDM）', this.autoMoveOnComplete, (v: boolean) => {
             this.autoMoveOnComplete = v;
           })
           // r192 M-53：字幕自动随片下载
@@ -568,7 +661,7 @@ export struct Settings {
 
         Text('重试与清理').fontSize(16).fontWeight(FontWeight.Bold).fontColor(Theme.text())
           .width('100%').textAlign(TextAlign.Center).padding({ top: 20, bottom: 8 })
-        Column() {
+        Column({ space: 12 }) {
           this.toggleRow('下载失败自动重试', this.autoRetry, (v: boolean) => {
             this.autoRetry = v;
           })
@@ -579,29 +672,41 @@ export struct Settings {
           TextInput({ text: this.retryCountText, placeholder: '3' }).height(44).borderRadius(22).padding({ left: 16, right: 16 })
             .onChange((value: string) => {
               this.retryCountText = value;
-              const n: number = parseInt(value, 10);
-              this.retryCount = isNaN(n) ? 3 : n;
+            })
+            .onSubmit(() => {
+              this.retryCount = this.normalizeInteger(this.retryCountText, -1, 100, 3);
+              this.retryCountText = this.retryCount.toString();
+              this.autoSave();
             })
           Text('重试间隔（秒）').fontSize(15).fontColor(Theme.text())
           TextInput({ text: this.retryIntervalText, placeholder: '5' }).height(44).borderRadius(22).padding({ left: 16, right: 16 })
             .onChange((value: string) => {
               this.retryIntervalText = value;
-              const n: number = parseInt(value, 10);
-              this.retryIntervalSec = isNaN(n) ? 5 : n;
+            })
+            .onSubmit(() => {
+              this.retryIntervalSec = this.normalizeInteger(this.retryIntervalText, 0, 3600, 5);
+              this.retryIntervalText = this.retryIntervalSec.toString();
+              this.autoSave();
             })
           Text('下载超时（秒）').fontSize(15).fontColor(Theme.text())
           TextInput({ text: this.timeoutText, placeholder: '30' }).height(44).borderRadius(22).padding({ left: 16, right: 16 })
             .onChange((value: string) => {
               this.timeoutText = value;
-              const n: number = parseInt(value, 10);
-              this.downloadTimeoutSec = isNaN(n) ? 30 : n;
+            })
+            .onSubmit(() => {
+              this.downloadTimeoutSec = this.normalizeInteger(this.timeoutText, 1, 3600, 30);
+              this.timeoutText = this.downloadTimeoutSec.toString();
+              this.autoSave();
             })
           Text('N 天后自动删除旧下载记录（0 = 不删）').fontSize(15).fontColor(Theme.text())
           TextInput({ text: this.deleteDaysText, placeholder: '0' }).height(44).borderRadius(22).padding({ left: 16, right: 16 })
             .onChange((value: string) => {
               this.deleteDaysText = value;
-              const n: number = parseInt(value, 10);
-              this.deleteLinksAfterDays = isNaN(n) ? 0 : n;
+            })
+            .onSubmit(() => {
+              this.deleteLinksAfterDays = this.normalizeInteger(this.deleteDaysText, 0, 3650, 0);
+              this.deleteDaysText = this.deleteLinksAfterDays.toString();
+              this.autoSave();
             })
           this.toggleRow('只删除已完成的旧记录', this.deleteOnlyFinished, (v: boolean) => {
             this.deleteOnlyFinished = v;
@@ -659,6 +764,9 @@ export struct Settings {
           TextInput({ text: this.sniffExtraTypes, placeholder: 'mp3,flac,zip' }).height(44).borderRadius(22).padding({ left: 16, right: 16 })
             .onChange((value: string) => {
               this.sniffExtraTypes = value;
+            })
+            .onSubmit(() => {
+              this.autoSave();
             })
           this.toggleRow('抓取链接后关闭标签页', this.closeTabAfterCapture, (v: boolean) => {
             this.closeTabAfterCapture = v;
@@ -769,6 +877,7 @@ export struct Settings {
               if (d.length > 0 && !this.customCosmeticRules.includes(d)) {
                 this.customCosmeticRules = [...this.customCosmeticRules, d];
                 this.customCosmeticInput = '';
+                this.autoSave();
               }
             }).systemMaterial(Theme.material()).backgroundColor(Theme.glass()).fontColor(Theme.text()).backgroundBlurStyle(BlurStyle.Thin)}
           ForEach(this.customCosmeticRules, (rule: string) => {
@@ -776,6 +885,7 @@ export struct Settings {
               Text(rule).layoutWeight(1).fontColor(Theme.text())
               Button('删除').border({ width: 1, color: Theme.controlBorder() }).padding({ left: 18, right: 18 }).height(40).borderRadius(20).onClick(() => {
                 this.customCosmeticRules = this.customCosmeticRules.filter((x) => x !== rule);
+                this.autoSave();
               }).systemMaterial(Theme.material()).backgroundColor(Theme.glass()).fontColor(Theme.text()).backgroundBlurStyle(BlurStyle.Thin)}.padding({ top: 4 })
           })
           Text(`本次启动已拦截 ${this.blockedCount} 个广告请求`).fontSize(13).fontColor(Theme.muted())
@@ -792,6 +902,7 @@ export struct Settings {
               if (d.length > 0 && !this.whitelist.includes(d)) {
                 this.whitelist = [...this.whitelist, d];
                 this.whitelistDomain = '';
+                this.autoSave();
               }
             }).systemMaterial(Theme.material()).backgroundColor(Theme.glass()).fontColor(Theme.text()).backgroundBlurStyle(BlurStyle.Thin)}
           ForEach(this.whitelist, (domain: string) => {
@@ -799,6 +910,7 @@ export struct Settings {
               Text(domain).layoutWeight(1).fontColor(Theme.text())
               Button('删除').border({ width: 1, color: Theme.controlBorder() }).padding({ left: 18, right: 18 }).height(40).borderRadius(20).onClick(() => {
                 this.whitelist = this.whitelist.filter((x) => x !== domain);
+                this.autoSave();
               }).systemMaterial(Theme.material()).backgroundColor(Theme.glass()).fontColor(Theme.text()).backgroundBlurStyle(BlurStyle.Thin)}.padding({ top: 4 })
           })
           Text('自定义拦截域名').fontSize(15).fontColor(Theme.text())
@@ -814,6 +926,7 @@ export struct Settings {
               if (d.length > 0 && !this.customBlocked.includes(d)) {
                 this.customBlocked = [...this.customBlocked, d];
                 this.customBlockDomain = '';
+                this.autoSave();
               }
             }).systemMaterial(Theme.material()).backgroundColor(Theme.glass()).fontColor(Theme.text()).backgroundBlurStyle(BlurStyle.Thin)}
           ForEach(this.customBlocked, (domain: string) => {
@@ -821,6 +934,7 @@ export struct Settings {
               Text(domain).layoutWeight(1).fontColor(Theme.text())
               Button('删除').border({ width: 1, color: Theme.controlBorder() }).padding({ left: 18, right: 18 }).height(40).borderRadius(20).onClick(() => {
                 this.customBlocked = this.customBlocked.filter((x) => x !== domain);
+                this.autoSave();
               }).systemMaterial(Theme.material())
             }.padding({ top: 4 })
           })
@@ -842,10 +956,18 @@ export struct Settings {
               if (url.length === 0) {
                 return;
               }
-              const count: number = await FilterSourceStore.getInstance().addSource(url);
-              this.filterSources = FilterSourceStore.getInstance().getSources();
-              this.filterSourceUrl = '';
-              promptAction.showToast({ message: count > 0 ? `已添加规则源，新增 ${count} 条规则` : '添加失败或无新规则' });
+              try {
+                const count: number = await FilterSourceStore.getInstance().addSource(url);
+                this.filterSources = FilterSourceStore.getInstance().getSources();
+                // r751：成功且输入未被改动才清空，等待期间输入的新地址不丢
+                if (this.filterSourceUrl.trim() === url) {
+                  this.filterSourceUrl = '';
+                }
+                promptAction.showToast({ message: count > 0 ? `已添加规则源，新增 ${count} 条规则` : '添加失败或无新规则' });
+              } catch (e) {
+                this.filterSources = FilterSourceStore.getInstance().getSources();
+                promptAction.showToast({ message: `添加规则源失败: ${(e as Error).message || ''}` });
+              }
             }).systemMaterial(Theme.material()).backgroundColor(Theme.glass()).fontColor(Theme.text()).backgroundBlurStyle(BlurStyle.Thin)}
           ForEach(this.filterSources, (src: FilterSource) => {
             Row() {
@@ -873,7 +995,7 @@ export struct Settings {
               NavStore.push('ManualFilters');
             }).systemMaterial(Theme.material()).backgroundColor(Theme.glass()).fontColor(Theme.text()).backgroundBlurStyle(BlurStyle.Thin)}.margin({ top: 8 })
           Text('Hosts 拦截（自己维护的拦截域名）').fontSize(15).fontColor(Theme.text())
-          Row() {
+          Row({ space: 8 }) {
             TextInput({ placeholder: '域名，如 ads.example.com', text: this.hostsDomain }).height(44).borderRadius(22).padding({ left: 16, right: 16 })
               .layoutWeight(1)
               .onChange((value: string) => {
@@ -929,6 +1051,26 @@ export struct Settings {
           this.toggleRow('MSE 加密流提示（没嗅到明文清单时提示会话旁听）', this.sniffMseHint, (v: boolean) => {
             this.sniffMseHint = v;
           })
+          // r751：强力嗅探入口（原在油猴页）——保存成功才提示，失败回滚开关并报错
+          Column() {
+            Row() {
+              Column() {
+                Text('强力嗅探模式').fontColor(Theme.text())
+                Text('主文档经代发剥离 CSP/X-Frame-Options，刷新页面生效').fontSize(12).fontColor(Theme.muted())
+              }.alignItems(HorizontalAlign.Start).layoutWeight(1)
+              Toggle({ type: ToggleType.Switch, isOn: this.strongSniff })
+                .onChange((on: boolean) => {
+                  this.strongSniff = on;
+                  StrongSniffStore.getInstance().setStrongSniff(on).then(() => {
+                    promptAction.showToast({ message: on ? '强力嗅探已开，刷新页面生效' : '强力嗅探已关' });
+                  }).catch((e: Error) => {
+                    this.strongSniff = StrongSniffStore.getInstance().strongSniff;
+                    promptAction.showToast({ message: `强力嗅探设置保存失败：${e.message || ''}` });
+                  });
+                })
+            }.padding({ top: 6, bottom: 6 })
+            Divider().strokeWidth(0.5).color('rgba(128,128,128,0.18)')
+          }
           this.toggleRow('浏览器使用系统 UA（默认关；Cloudflare 验证页会自动开）', this.browserRealUa, (v: boolean) => {
             this.browserRealUa = v;
           })
@@ -952,7 +1094,7 @@ export struct Settings {
 
         Text('搜索引擎与主页').fontSize(16).fontWeight(FontWeight.Bold).fontColor(Theme.text())
           .width('100%').textAlign(TextAlign.Center).padding({ top: 20, bottom: 8 })
-        Column() {
+        Column({ space: 12 }) {
           // 搜索引擎的切换挪到浏览器顶部输入框旁的按钮里（r115），这里不再放一排引擎按钮
           this.toggleRow('搜索建议', this.searchSuggestions, (v: boolean) => {
             this.searchSuggestions = v;
@@ -961,6 +1103,9 @@ export struct Settings {
           TextInput({ text: this.homepageUrl }).height(44).borderRadius(22).padding({ left: 16, right: 16 })
             .onChange((value: string) => {
               this.homepageUrl = value;
+            })
+            .onSubmit(() => {
+              this.autoSave();
             })
         }.padding(12).backgroundColor(Theme.surface()).borderRadius(8).alignItems(HorizontalAlign.Start)
 
@@ -1097,6 +1242,8 @@ export struct Settings {
         }
 
       }.padding({ left: 16, right: 16, top: Immersive.statusBarHeightVp, bottom: Immersive.navBarHeightVp + this.bottomPadding }).backgroundColor(Theme.background())
+      .translate({ x: this.subAnimX })
+      .opacity(this.subAnimOpacity)
     }
     // r451：页签栏滚动隐藏——页签形态下把根 Scroll 的当前 offset 喂
     // 跟踪器（判定见 barScrollHide 字段注与 TabBarScrollHideTracker 注）
@@ -1204,15 +1351,25 @@ export struct Settings {
           .onClick(async () => {
             this.confirmController?.close();
             const engine: DownloadEngine = DownloadEngine.getInstance();
+            // r751：逐条统计成败，全部成功才提示已清空
+            let deleted: number = 0;
+            let failed: number = 0;
             for (const t of engine.getAllTasks()) {
-              await engine.deleteTask(t.id).catch(() => {
-                // 忽略
-              });
+              try {
+                await engine.deleteTask(t.id);
+                deleted++;
+              } catch (e) {
+                failed++;
+              }
             }
-            promptAction.showToast({ message: '任务数据已清空' });
+            if (failed === 0) {
+              promptAction.showToast({ message: '任务数据已清空' });
+            } else {
+              promptAction.showToast({ message: `已删除 ${deleted} 个，${failed} 个删除失败` });
+            }
           })
       }.width('100%').justifyContent(FlexAlign.SpaceAround)
-    }.padding(20).width('84%')
+    }.padding(16).width('100%')
   }
 
   /** r254：清空任务数据（删全部任务记录，文件也一起删） */
@@ -1227,10 +1384,15 @@ export struct Settings {
         }
       }),
       alignment: DialogAlignment.Center,
+      // 弹窗位置固定：不随键盘起落避让位移（开始嗅探收键盘后不跳变）
+      keyboardAvoidMode: KeyboardAvoidMode.NONE,
+      openAnimation: { duration: 0 },
+      closeAnimation: { duration: 0 },
       autoCancel: true,
       customStyle: false,
       backgroundColor: Color.Transparent,
       cornerRadius: 24,
+      width: '92%',
       maskColor: 'rgba(0, 0, 0, 0.22)',
       systemMaterial: Theme.materialOrFallback()
     });
@@ -1251,7 +1413,7 @@ export struct Settings {
             promptAction.showToast({ message: '使用记录已清空' });
           })
       }.width('100%').justifyContent(FlexAlign.SpaceAround)
-    }.padding(20).width('84%')
+    }.padding(16).width('100%')
   }
 
   /** r253：下拉菜单改真 CustomDialog（沉浸光感磨砂玻璃）。
@@ -1284,7 +1446,7 @@ export struct Settings {
     this.menuController?.close();
     this.menuController = new CustomDialogController({
       builder: GlassDialog({
-        alignStart: true,
+        alignStart: false,
         contentBuilder: () => {
           this.menuContent(items, current, (item: string) => {
             this.menuController?.close();
@@ -1295,8 +1457,10 @@ export struct Settings {
           // 点外面 autoCancel 关闭，无状态要同步
         }
       }),
-      alignment: DialogAlignment.TopStart,
-      offset: { dx: dx, dy: dy },
+      alignment: DialogAlignment.Center,
+      keyboardAvoidMode: KeyboardAvoidMode.NONE,
+      openAnimation: { duration: 0 },
+      closeAnimation: { duration: 0 },
       autoCancel: true,
       // r278：显式给窗口宽 180（= 内容卡宽）。SDK 文档：customStyle:false 且未设
       // 宽高时，窗口宽按栅格系统自适应（实测约 334）；设了宽就按设定的宽渲染。
@@ -1384,6 +1548,7 @@ export struct Settings {
       const count: number = MediaHelper.cleanTempFiles(ctx);
       const size: number = MediaHelper.downloadDirSize(ctx);
       this.downloadDirSizeText = Settings.formatSizeText(size);
+      this.downloadDirSizeLoaded = true;
       promptAction.showToast({ message: `已清理 ${count} 个临时文件` });
     } catch (e) {
       promptAction.showToast({ message: `清理失败: ${(e as Error).message}` });
@@ -1422,123 +1587,450 @@ export struct Settings {
    * 替代原来顶栏的“返回”按钮。
    */
 
-  /** 改完就悄悄落盘一次（r52 自动保存：不再要点“保存设置”；退出时 aboutToDisappear 还会再存一次兜底） */
+  /** r751：保存失败提示（节流：间隔内只记日志，不连环弹 toast） */
+  private reportSaveFailure(action: string, e: Error): void {
+    const message: string = `${action}失败: ${e.message || ''}`;
+    const now: number = Date.now();
+    if (this.lastSaveFailureToastAt <= 0 ||
+      now - this.lastSaveFailureToastAt >= this.saveFailureToastInterval) {
+      promptAction.showToast({ message: message });
+      this.lastSaveFailureToastAt = now;
+    } else {
+      logWarn(`设置保存失败提示未显示: ${e.message || ''}`);
+    }
+  }
+
+  /** r751：严格整数校验+范围夹紧，非法输入回退默认值 */
+  private normalizeInteger(text: string, min: number, max: number, fallback: number): number {
+    const trimmed: string = text.trim();
+    if (!/^-?[0-9]+$/.test(trimmed)) {
+      return fallback;
+    }
+    return Math.min(max, Math.max(min, parseInt(trimmed, 10)));
+  }
+
+  /** r751：全局限速规范值——关=0；开时须为正安全整数，非法按 0（不限） */
+  private normalizedGlobalLimit(): number {
+    if (!this.globalLimitOn) {
+      return 0;
+    }
+    const trimmed: string = this.globalLimitText.trim();
+    if (!/^[0-9]+$/.test(trimmed)) {
+      return 0;
+    }
+    const value: number = parseInt(trimmed, 10);
+    return value > 0 && value <= 9007199254740991 ? value : 0;
+  }
+
+  /** r751：保存前把限速开关与实际值对齐（开着但值非法/为 0 时自动关开关，
+   * 界面显示与实际行为一致） */
+  private normalizeGlobalLimitBeforeSave(): void {
+    if (this.globalLimitOn && this.normalizedGlobalLimit() <= 0) {
+      this.globalLimitOn = false;
+    }
+  }
+
+  /** r751：当前全部设置值的快照（JSON 串比对用） */
+  private currentValues(): Map<string, string> {
+    const values: Map<string, string> = new Map();
+    values.set('customUserAgent', JSON.stringify(this.customUa.trim().length > 0 ? this.customUa.trim() : DEFAULT_USER_AGENT));
+    values.set('desktopModeDefault', JSON.stringify(this.desktopModeDefault));
+    values.set('incognitoDefault', JSON.stringify(this.incognitoDefault));
+    values.set('savePasswords', JSON.stringify(this.savePasswords));
+    values.set('sniffEnabled', JSON.stringify(this.sniffEnabled));
+    values.set('sniffEarlyInject', JSON.stringify(this.sniffEarlyInject));
+    values.set('sniffBodyMine', JSON.stringify(this.sniffBodyMine));
+    values.set('sniffProbeOnEnqueue', JSON.stringify(this.sniffProbeOnEnqueue));
+    values.set('sniffAdSourceBlock', JSON.stringify(this.sniffAdSourceBlock));
+    values.set('sniffMseHint', JSON.stringify(this.sniffMseHint));
+    values.set('cloudflareFix', JSON.stringify(this.cloudflareFix));
+    values.set('browserRealUa', JSON.stringify(this.browserRealUa));
+    values.set('secureDns', JSON.stringify(this.secureDns));
+    values.set('browserReturnChain', JSON.stringify(this.browserReturnChain));
+    values.set('maxThreads', JSON.stringify(this.maxThreads));
+    values.set('maxParallelTasks', JSON.stringify(this.maxParallelTasks));
+    values.set('takeoverConcurrency', JSON.stringify(this.takeoverConcurrency));
+    values.set('wifiOnly', JSON.stringify(this.wifiOnly));
+    const siteList: SiteLimit[] = this.siteLimits.slice()
+      .sort((a: SiteLimit, b: SiteLimit) => a.domain < b.domain ? -1 : (a.domain > b.domain ? 1 : 0));
+    values.set('siteSpeedLimits', JSON.stringify(siteList));
+    values.set('autoResumeOnStart', JSON.stringify(this.autoResumeOnStart));
+    values.set('backgroundKeepAlive', JSON.stringify(this.backgroundKeepAlive));
+    values.set('autoTranscodeMp4', JSON.stringify(this.autoTranscodeMp4));
+    values.set('keepFolderStructure', JSON.stringify(this.keepFolderStructure));
+    values.set('advanceDownloadMethod', JSON.stringify(this.advanceDownloadMethod));
+    values.set('autoMoveOnComplete', JSON.stringify(this.autoMoveOnComplete));
+    values.set('autoDownloadSubtitles', JSON.stringify(this.autoDownloadSubtitles));
+    values.set('aria2MaxOverallDownloadLimitKBps', JSON.stringify(this.normalizedGlobalLimit()));
+    values.set('categorizeByType', JSON.stringify(this.categorizeByType));
+    values.set('autoUnzipZip', JSON.stringify(this.autoUnzipZip));
+    values.set('downloadLocation', JSON.stringify(this.downloadLocation));
+    values.set('adblockEnabled', JSON.stringify(this.adblockEnabled));
+    values.set('blockPopups', JSON.stringify(this.blockPopups));
+    values.set('adblockWhitelist', JSON.stringify(this.whitelist.slice()));
+    values.set('cosmeticFilterEnabled', JSON.stringify(this.cosmeticFilterEnabled));
+    values.set('customCosmeticRules', JSON.stringify(this.customCosmeticRules.slice()));
+    values.set('dataSaver', JSON.stringify(this.dataSaver));
+    values.set('previewVideo', JSON.stringify(this.previewVideo));
+    values.set('playVideoLandscape', JSON.stringify(this.playVideoLandscape));
+    values.set('themeMode', JSON.stringify(this.themeMode));
+    values.set('immersive', JSON.stringify(this.immersive));
+    values.set('followLightSensor', JSON.stringify(this.followLightSensor));
+    values.set('accentColor', JSON.stringify(this.accentColor));
+    values.set('materialStrength', JSON.stringify(this.materialStrength));
+    values.set('clipboardCheck', JSON.stringify(this.clipboardCheck));
+    values.set('searchEngineName', JSON.stringify(this.searchEngineName));
+    values.set('homepageUrl', JSON.stringify(this.homepageUrl.trim().length > 0 ? this.homepageUrl.trim() : 'about:blank'));
+    values.set('searchSuggestions', JSON.stringify(this.searchSuggestions));
+    values.set('javascriptEnabled', JSON.stringify(this.javascriptEnabled));
+    values.set('imagesEnabled', JSON.stringify(this.imagesEnabled));
+    values.set('cookiesEnabled', JSON.stringify(this.cookiesEnabled));
+    values.set('allowSelectionCopyPaste', JSON.stringify(this.allowSelectionCopyPaste));
+    values.set('textReflow', JSON.stringify(this.textReflow));
+    values.set('allowNewWindow', JSON.stringify(this.allowNewWindow));
+    values.set('textSizePercent', JSON.stringify(this.textSizePercent));
+    values.set('forceZoom', JSON.stringify(this.forceZoom));
+    values.set('webDarkMode', JSON.stringify(this.webDarkMode));
+    values.set('doNotTrack', JSON.stringify(this.doNotTrack));
+    values.set('restoreTabsOnStart', JSON.stringify(this.restoreTabsOnStart));
+    values.set('bottomAddressBar', JSON.stringify(this.bottomAddressBar));
+    values.set('clearCookiesOnExit', JSON.stringify(this.clearCookiesOnExit));
+    values.set('clearHistoryOnExit', JSON.stringify(this.clearHistoryOnExit));
+    values.set('clearWebStorageOnExit', JSON.stringify(this.clearWebStorageOnExit));
+    values.set('clearCacheOnExit', JSON.stringify(this.clearCacheOnExit));
+    values.set('autoRetry', JSON.stringify(this.autoRetry));
+    values.set('retryCount', JSON.stringify(this.retryCount));
+    values.set('retryIntervalSec', JSON.stringify(this.retryIntervalSec));
+    values.set('networkSwitchReconnect', JSON.stringify(this.networkSwitchReconnect));
+    values.set('downloadTimeoutSec', JSON.stringify(this.downloadTimeoutSec));
+    values.set('deleteLinksAfterDays', JSON.stringify(this.deleteLinksAfterDays));
+    values.set('deleteOnlyFinished', JSON.stringify(this.deleteOnlyFinished));
+    values.set('notificationsEnabled', JSON.stringify(this.notificationsEnabled));
+    values.set('showPersistentNotification', JSON.stringify(this.showPersistentNotification));
+    values.set('playSoundOnComplete', JSON.stringify(this.playSoundOnComplete));
+    values.set('vibrateOnComplete', JSON.stringify(this.vibrateOnComplete));
+    values.set('sniffExtraTypes', JSON.stringify(this.sniffExtraTypes));
+    values.set('closeTabAfterCapture', JSON.stringify(this.closeTabAfterCapture));
+    values.set('capturePageTitle', JSON.stringify(this.capturePageTitle));
+    values.set('smartDownload', JSON.stringify(this.smartDownload));
+    values.set('customBlocked', JSON.stringify(this.customBlocked.slice()));
+    return values;
+  }
+
+  private isChanged(values: Map<string, string>, key: string): boolean {
+    return !this.baselineReady || this.baseline.get(key) !== values.get(key);
+  }
+
+  /** r751：只把相对基线变更的字段回写存储（两实例互不覆盖） */
+  private applyChanged(values: Map<string, string>): void {
+    const s: SettingsStore = SettingsStore.getInstance();
+    if (this.isChanged(values, 'customUserAgent')) {
+      s.customUserAgent = this.customUa.trim().length > 0 ? this.customUa.trim() : DEFAULT_USER_AGENT;
+    }
+    if (this.isChanged(values, 'desktopModeDefault')) {
+      s.desktopModeDefault = this.desktopModeDefault;
+    }
+    if (this.isChanged(values, 'incognitoDefault')) {
+      s.incognitoDefault = this.incognitoDefault;
+    }
+    if (this.isChanged(values, 'savePasswords')) {
+      s.savePasswords = this.savePasswords;
+    }
+    if (this.isChanged(values, 'sniffEnabled')) {
+      s.sniffEnabled = this.sniffEnabled;
+    }
+    if (this.isChanged(values, 'sniffEarlyInject')) {
+      s.sniffEarlyInject = this.sniffEarlyInject;
+    }
+    if (this.isChanged(values, 'sniffBodyMine')) {
+      s.sniffBodyMine = this.sniffBodyMine;
+    }
+    if (this.isChanged(values, 'sniffProbeOnEnqueue')) {
+      s.sniffProbeOnEnqueue = this.sniffProbeOnEnqueue;
+    }
+    if (this.isChanged(values, 'sniffAdSourceBlock')) {
+      s.sniffAdSourceBlock = this.sniffAdSourceBlock;
+    }
+    if (this.isChanged(values, 'sniffMseHint')) {
+      s.sniffMseHint = this.sniffMseHint;
+    }
+    if (this.isChanged(values, 'cloudflareFix')) {
+      s.cloudflareFix = this.cloudflareFix;
+    }
+    if (this.isChanged(values, 'browserRealUa')) {
+      s.browserRealUa = this.browserRealUa;
+    }
+    if (this.isChanged(values, 'secureDns')) {
+      s.secureDns = this.secureDns;
+    }
+    if (this.isChanged(values, 'browserReturnChain')) {
+      s.browserReturnChain = this.browserReturnChain;
+    }
+    if (this.isChanged(values, 'maxThreads')) {
+      s.maxThreads = this.maxThreads;
+    }
+    if (this.isChanged(values, 'maxParallelTasks')) {
+      s.maxParallelTasks = this.maxParallelTasks;
+    }
+    if (this.isChanged(values, 'takeoverConcurrency')) {
+      s.takeoverConcurrency = this.takeoverConcurrency;
+    }
+    if (this.isChanged(values, 'wifiOnly')) {
+      s.wifiOnly = this.wifiOnly;
+    }
+    if (this.isChanged(values, 'siteSpeedLimits')) {
+      const siteMap: Record<string, number> = {};
+      for (const item of this.siteLimits) {
+        siteMap[item.domain] = item.limit;
+      }
+      s.siteSpeedLimits = siteMap;
+    }
+    if (this.isChanged(values, 'autoResumeOnStart')) {
+      s.autoResumeOnStart = this.autoResumeOnStart;
+    }
+    if (this.isChanged(values, 'backgroundKeepAlive')) {
+      s.backgroundKeepAlive = this.backgroundKeepAlive;
+    }
+    if (this.isChanged(values, 'autoTranscodeMp4')) {
+      s.autoTranscodeMp4 = this.autoTranscodeMp4;
+    }
+    if (this.isChanged(values, 'keepFolderStructure')) {
+      s.keepFolderStructure = this.keepFolderStructure;
+    }
+    if (this.isChanged(values, 'advanceDownloadMethod')) {
+      s.advanceDownloadMethod = this.advanceDownloadMethod;
+    }
+    if (this.isChanged(values, 'autoMoveOnComplete')) {
+      s.autoMoveOnComplete = this.autoMoveOnComplete;
+    }
+    if (this.isChanged(values, 'autoDownloadSubtitles')) {
+      s.autoDownloadSubtitles = this.autoDownloadSubtitles;
+    }
+    if (this.isChanged(values, 'aria2MaxOverallDownloadLimitKBps')) {
+      s.aria2MaxOverallDownloadLimitKBps = this.normalizedGlobalLimit();
+      s.speedLimitKBps = s.aria2MaxOverallDownloadLimitKBps;
+    }
+    if (this.isChanged(values, 'categorizeByType')) {
+      s.categorizeByType = this.categorizeByType;
+    }
+    if (this.isChanged(values, 'autoUnzipZip')) {
+      s.autoUnzipZip = this.autoUnzipZip;
+    }
+    if (this.isChanged(values, 'downloadLocation')) {
+      s.downloadLocation = this.downloadLocation;
+    }
+    if (this.isChanged(values, 'adblockEnabled')) {
+      s.adblockEnabled = this.adblockEnabled;
+    }
+    if (this.isChanged(values, 'blockPopups')) {
+      s.blockPopups = this.blockPopups;
+    }
+    if (this.isChanged(values, 'adblockWhitelist')) {
+      s.adblockWhitelist = this.whitelist.slice();
+    }
+    if (this.isChanged(values, 'cosmeticFilterEnabled')) {
+      s.cosmeticFilterEnabled = this.cosmeticFilterEnabled;
+    }
+    if (this.isChanged(values, 'customCosmeticRules')) {
+      s.customCosmeticRules = this.customCosmeticRules.slice();
+    }
+    if (this.isChanged(values, 'dataSaver')) {
+      s.dataSaver = this.dataSaver;
+    }
+    if (this.isChanged(values, 'previewVideo')) {
+      s.previewVideo = this.previewVideo;
+    }
+    if (this.isChanged(values, 'playVideoLandscape')) {
+      s.playVideoLandscape = this.playVideoLandscape;
+    }
+    if (this.isChanged(values, 'themeMode')) {
+      s.themeMode = this.themeMode;
+    }
+    if (this.isChanged(values, 'immersive')) {
+      s.immersive = this.immersive;
+    }
+    if (this.isChanged(values, 'followLightSensor')) {
+      s.followLightSensor = this.followLightSensor;
+    }
+    if (this.isChanged(values, 'accentColor')) {
+      s.accentColor = this.accentColor;
+    }
+    if (this.isChanged(values, 'materialStrength')) {
+      s.materialStrength = this.materialStrength;
+    }
+    if (this.isChanged(values, 'clipboardCheck')) {
+      s.clipboardCheck = this.clipboardCheck;
+    }
+    if (this.isChanged(values, 'searchEngineName')) {
+      s.searchEngineName = this.searchEngineName;
+    }
+    if (this.isChanged(values, 'homepageUrl')) {
+      s.homepageUrl = this.homepageUrl.trim().length > 0 ? this.homepageUrl.trim() : 'about:blank';
+    }
+    if (this.isChanged(values, 'searchSuggestions')) {
+      s.searchSuggestions = this.searchSuggestions;
+    }
+    if (this.isChanged(values, 'javascriptEnabled')) {
+      s.javascriptEnabled = this.javascriptEnabled;
+    }
+    if (this.isChanged(values, 'imagesEnabled')) {
+      s.imagesEnabled = this.imagesEnabled;
+    }
+    if (this.isChanged(values, 'cookiesEnabled')) {
+      s.cookiesEnabled = this.cookiesEnabled;
+    }
+    if (this.isChanged(values, 'allowSelectionCopyPaste')) {
+      s.allowSelectionCopyPaste = this.allowSelectionCopyPaste;
+    }
+    if (this.isChanged(values, 'textReflow')) {
+      s.textReflow = this.textReflow;
+    }
+    if (this.isChanged(values, 'allowNewWindow')) {
+      s.allowNewWindow = this.allowNewWindow;
+    }
+    if (this.isChanged(values, 'textSizePercent')) {
+      s.textSizePercent = this.textSizePercent;
+    }
+    if (this.isChanged(values, 'forceZoom')) {
+      s.forceZoom = this.forceZoom;
+    }
+    if (this.isChanged(values, 'webDarkMode')) {
+      s.webDarkMode = this.webDarkMode;
+    }
+    if (this.isChanged(values, 'doNotTrack')) {
+      s.doNotTrack = this.doNotTrack;
+    }
+    if (this.isChanged(values, 'restoreTabsOnStart')) {
+      s.restoreTabsOnStart = this.restoreTabsOnStart;
+    }
+    if (this.isChanged(values, 'bottomAddressBar')) {
+      s.bottomAddressBar = this.bottomAddressBar;
+    }
+    if (this.isChanged(values, 'clearCookiesOnExit')) {
+      s.clearCookiesOnExit = this.clearCookiesOnExit;
+    }
+    if (this.isChanged(values, 'clearHistoryOnExit')) {
+      s.clearHistoryOnExit = this.clearHistoryOnExit;
+    }
+    if (this.isChanged(values, 'clearWebStorageOnExit')) {
+      s.clearWebStorageOnExit = this.clearWebStorageOnExit;
+    }
+    if (this.isChanged(values, 'clearCacheOnExit')) {
+      s.clearCacheOnExit = this.clearCacheOnExit;
+    }
+    if (this.isChanged(values, 'autoRetry')) {
+      s.autoRetry = this.autoRetry;
+    }
+    if (this.isChanged(values, 'retryCount')) {
+      s.retryCount = this.retryCount;
+    }
+    if (this.isChanged(values, 'retryIntervalSec')) {
+      s.retryIntervalSec = this.retryIntervalSec;
+    }
+    if (this.isChanged(values, 'networkSwitchReconnect')) {
+      s.networkSwitchReconnect = this.networkSwitchReconnect;
+    }
+    if (this.isChanged(values, 'downloadTimeoutSec')) {
+      s.downloadTimeoutSec = this.downloadTimeoutSec;
+    }
+    if (this.isChanged(values, 'deleteLinksAfterDays')) {
+      s.deleteLinksAfterDays = this.deleteLinksAfterDays;
+    }
+    if (this.isChanged(values, 'deleteOnlyFinished')) {
+      s.deleteOnlyFinished = this.deleteOnlyFinished;
+    }
+    if (this.isChanged(values, 'notificationsEnabled')) {
+      s.notificationsEnabled = this.notificationsEnabled;
+    }
+    if (this.isChanged(values, 'showPersistentNotification')) {
+      s.showPersistentNotification = this.showPersistentNotification;
+    }
+    if (this.isChanged(values, 'playSoundOnComplete')) {
+      s.playSoundOnComplete = this.playSoundOnComplete;
+    }
+    if (this.isChanged(values, 'vibrateOnComplete')) {
+      s.vibrateOnComplete = this.vibrateOnComplete;
+    }
+    if (this.isChanged(values, 'sniffExtraTypes')) {
+      s.sniffExtraTypes = this.sniffExtraTypes;
+    }
+    if (this.isChanged(values, 'closeTabAfterCapture')) {
+      s.closeTabAfterCapture = this.closeTabAfterCapture;
+    }
+    if (this.isChanged(values, 'capturePageTitle')) {
+      s.capturePageTitle = this.capturePageTitle;
+    }
+    if (this.isChanged(values, 'smartDownload')) {
+      s.smartDownload = this.smartDownload;
+    }
+    if (this.isChanged(values, 'customBlocked')) {
+      AdBlocker.getInstance().customBlockedDomains = this.customBlocked.slice();
+      this.adblockSavePending = true;
+    }
+  }
+
+  /** 改完就落盘一次；失败明确提示（节流），不再静默吞掉 */
   private autoSave(): void {
-    this.saveSettings(true).catch(() => {
-      // 自动保存失败就忽略，下次退出时还会再存一次
+    this.saveSettings(true).catch((e: Error) => {
+      this.reportSaveFailure('自动保存设置', e);
     });
   }
 
   private async saveSettings(quiet: boolean = false): Promise<void> {
-    const s: SettingsStore = SettingsStore.getInstance();
-    s.customUserAgent = this.customUa.trim().length > 0 ? this.customUa.trim() : DEFAULT_USER_AGENT;
-    s.desktopModeDefault = this.desktopModeDefault;
-    s.incognitoDefault = this.incognitoDefault;
-    s.savePasswords = this.savePasswords;
-    s.sniffEnabled = this.sniffEnabled;
-    s.sniffEarlyInject = this.sniffEarlyInject;
-    s.sniffBodyMine = this.sniffBodyMine;
-    s.sniffProbeOnEnqueue = this.sniffProbeOnEnqueue;
-    s.sniffAdSourceBlock = this.sniffAdSourceBlock;
-    s.sniffMseHint = this.sniffMseHint;
-    s.cloudflareFix = this.cloudflareFix;
-    s.browserRealUa = this.browserRealUa;
-    s.secureDns = this.secureDns;
-    s.browserReturnChain = this.browserReturnChain;
-    s.maxThreads = this.maxThreads;
-    s.maxParallelTasks = this.maxParallelTasks;
-    s.takeoverConcurrency = this.takeoverConcurrency;
-    s.wifiOnly = this.wifiOnly;
-    s.speedLimitKBps = this.speedLimitKBps;
-    const siteMap: Record<string, number> = {};
-    for (const item of this.siteLimits) {
-      siteMap[item.domain] = item.limit;
-    }
-    s.siteSpeedLimits = siteMap;
-    s.autoResumeOnStart = this.autoResumeOnStart;
-    s.backgroundKeepAlive = this.backgroundKeepAlive;
-    s.autoTranscodeMp4 = this.autoTranscodeMp4;
-    s.keepFolderStructure = this.keepFolderStructure;
-    s.advanceDownloadMethod = this.advanceDownloadMethod;
-    s.autoMoveOnComplete = this.autoMoveOnComplete;
-    s.autoDownloadSubtitles = this.autoDownloadSubtitles;
-    s.aria2MaxOverallDownloadLimitKBps = this.globalLimitOn
-      ? Math.max(0, parseInt(this.globalLimitText, 10) || 0) : 0;
-    // r491 追记：同一数值同步给 SpeedLimiter 的全局限速字段——非 aria2 的
-    // ArkTS 分段/单次下载与 HLS 兜底路径读的是它；一个开关管全部下载路径，
-    // 两条通道各自只被对应路径读，不会叠加
-    s.speedLimitKBps = s.aria2MaxOverallDownloadLimitKBps;
-    s.categorizeByType = this.categorizeByType;
-    s.autoUnzipZip = this.autoUnzipZip;
-    s.downloadLocation = this.downloadLocation;
-    s.adblockEnabled = this.adblockEnabled;
-    s.blockPopups = this.blockPopups;
-    s.adblockWhitelist = this.whitelist.slice();
-    s.cosmeticFilterEnabled = this.cosmeticFilterEnabled;
-    s.customCosmeticRules = this.customCosmeticRules.slice();
-    s.dataSaver = this.dataSaver;
-    s.previewVideo = this.previewVideo;
-    s.playVideoLandscape = this.playVideoLandscape;
-    s.themeMode = this.themeMode;
-    s.immersive = this.immersive;
-    s.followLightSensor = this.followLightSensor;
-    s.accentColor = this.accentColor;
-    s.materialStrength = this.materialStrength;
-    s.clipboardCheck = this.clipboardCheck;
-    s.searchEngineName = this.searchEngineName;
-    s.homepageUrl = this.homepageUrl.trim().length > 0 ? this.homepageUrl.trim() : 'about:blank';
-    s.searchSuggestions = this.searchSuggestions;
-    s.javascriptEnabled = this.javascriptEnabled;
-    s.imagesEnabled = this.imagesEnabled;
-    s.cookiesEnabled = this.cookiesEnabled;
-    s.allowSelectionCopyPaste = this.allowSelectionCopyPaste;
-    s.textReflow = this.textReflow;
-    s.allowNewWindow = this.allowNewWindow;
-    s.textSizePercent = this.textSizePercent;
-    s.forceZoom = this.forceZoom;
-    s.webDarkMode = this.webDarkMode;
-    s.doNotTrack = this.doNotTrack;
-    s.restoreTabsOnStart = this.restoreTabsOnStart;
-    s.bottomAddressBar = this.bottomAddressBar;
-    s.clearCookiesOnExit = this.clearCookiesOnExit;
-    s.clearHistoryOnExit = this.clearHistoryOnExit;
-    s.clearWebStorageOnExit = this.clearWebStorageOnExit;
-    s.clearCacheOnExit = this.clearCacheOnExit;
-    s.autoRetry = this.autoRetry;
-    s.retryCount = this.retryCount;
-    s.retryIntervalSec = this.retryIntervalSec;
-    s.networkSwitchReconnect = this.networkSwitchReconnect;
-    s.downloadTimeoutSec = this.downloadTimeoutSec;
-    s.deleteLinksAfterDays = this.deleteLinksAfterDays;
-    s.deleteOnlyFinished = this.deleteOnlyFinished;
-    s.notificationsEnabled = this.notificationsEnabled;
-    s.showPersistentNotification = this.showPersistentNotification;
-    s.playSoundOnComplete = this.playSoundOnComplete;
-    s.vibrateOnComplete = this.vibrateOnComplete;
-    s.sniffExtraTypes = this.sniffExtraTypes;
-    s.closeTabAfterCapture = this.closeTabAfterCapture;
-    s.capturePageTitle = this.capturePageTitle;
-    s.smartDownload = this.smartDownload;
-    await s.save();
-    // 以下这些是“设置生效”，安静保存也要做（只是不弹 toast、不刷新本页显示）：
-    // 否则用户改了沉浸/光感/悬浮开关、用系统返回手势退出设置，安静保存只落盘不生效，
-    // 开关存上了但窗口还是非全屏，用户就觉得“开了没用”（3.1.22 的教训）。
-    const ctx = getContext(this) as common.UIAbilityContext;
-    await Immersive.applyCurrent(ctx);
-    if (this.followLightSensor) {
-      LightSensor.start(ctx);
-    } else {
-      LightSensor.stop();
-    }
-    Theme.notifyThemeChanged();
-    AdBlocker.getInstance().customBlockedDomains = this.customBlocked.slice();
-    await AdBlocker.getInstance().save();
-    if (quiet) {
-      // 安静保存：只不弹 toast、不刷新本页的下载路径显示（页面马上就退了）
+    if (!this.baselineReady) {
       return;
     }
-    // 保存后立即生效：沉浸式、光感、悬浮按钮
-    this.refreshDownloadDirPath();
-    promptAction.showToast({ message: '设置已保存' });
+    this.normalizeGlobalLimitBeforeSave();
+    const values: Map<string, string> = this.currentValues();
+    const generation: number = ++this.effectGeneration;
+    // 副作用按变更字段分类触发（无关改动不刷沉浸/光感/主题）
+    if (this.isChanged(values, 'immersive')) {
+      this.immersivePending = true;
+    }
+    if (this.isChanged(values, 'followLightSensor')) {
+      this.lightSensorPending = true;
+    }
+    if (this.isChanged(values, 'themeMode') || this.isChanged(values, 'accentColor') ||
+      this.isChanged(values, 'materialStrength')) {
+      this.themePending = true;
+    }
+    this.applyChanged(values);
+    const s: SettingsStore = SettingsStore.getInstance();
+    await s.save();
+    this.baseline = values;
+    // 自定义拦截域名独立持久化，失败不被界面副作用挡住、成功才清待办
+    if (this.adblockSavePending) {
+      await AdBlocker.getInstance().save();
+      if (generation === this.effectGeneration) {
+        this.adblockSavePending = false;
+      }
+    }
+    const ctx = getContext(this) as common.UIAbilityContext;
+    if (this.immersivePending) {
+      await Immersive.applyCurrent(ctx);
+      if (generation === this.effectGeneration) {
+        this.immersivePending = false;
+      }
+    }
+    if (this.lightSensorPending) {
+      if (this.followLightSensor) {
+        LightSensor.start(ctx);
+      } else {
+        LightSensor.stop();
+      }
+      if (generation === this.effectGeneration) {
+        this.lightSensorPending = false;
+      }
+    }
+    if (this.themePending) {
+      Theme.notifyThemeChanged();
+      if (generation === this.effectGeneration) {
+        this.themePending = false;
+      }
+    }
+    if (!quiet) {
+      this.refreshDownloadDirPath();
+      promptAction.showToast({ message: '设置已保存' });
+    }
   }
 }

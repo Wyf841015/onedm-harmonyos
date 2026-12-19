@@ -65,7 +65,9 @@ import common from '@ohos.app.ability.common';
 import { SymbolGlyphModifier, SegmentButton, SegmentButtonOptions, Chip, uiMaterial } from '@kit.ArkUI';
 import { LengthMetrics } from '@ohos.arkui.node';
 import { HdsTabs, HdsTabsController, HdsNavigation, HdsNavDestination, ScrollEffectType, BottomBuilderShowType, HdsTabsFloatingStyle, HdsAnimationMode, BlurStrategy } from '@kit.UIDesignKit';
-import { logInfo } from '../utils/Logger';
+import { logInfo, redactUrlForLog } from '../utils/Logger';
+import { FileLister, FileKind, ListedFile } from '../utils/FileLister';
+import { ThumbnailService, ThumbKind, ThumbPrewarmItem } from '../services/ThumbnailService';
 import EntryAbility from '../entryability/EntryAbility';
 import { Theme } from '../services/Theme';
 import { TabScrollers, FILES_BAR_BOTTOM_HEIGHT, HOME_BAR_BOTTOM_HEIGHT } from '../services/TabScrollers';
@@ -90,7 +92,6 @@ import { FileDetails } from '../pages/FileDetails';
 import { BrowserLite } from '../pages/BrowserLite';
 import { Bookmarks } from '../pages/Bookmarks';
 import { CapturedLinks } from '../pages/CapturedLinks';
-import { Userscripts } from '../pages/Userscripts';
 import { DriveBrowser } from '../pages/DriveBrowser';
 import { ManualFilters } from '../pages/ManualFilters';
 import { Passwords } from '../pages/Passwords';
@@ -100,6 +101,8 @@ import { UrlAppMappingPage } from '../pages/UrlAppMapping';
 import { TextViewer } from '../pages/TextViewer';
 import { VideoPlayer } from '../pages/VideoPlayer';
 import { ImageViewer } from '../pages/ImageViewer';
+import { AudioPlayer } from '../pages/AudioPlayer';
+import { FolderView } from '../pages/FolderView';
 
 @Entry
 @Component
@@ -107,6 +110,12 @@ struct MainTabs {
   /** 底部避让高度（vp）：EntryAbility 启动时写入，avoidAreaChange 监听更新 */
   @StorageProp('bottomInsetVp') bottomInsetVp: number = 20;
   @State selectedTab: number = 0;
+  @State visitedTabs: boolean[] = [true, false, false, false];
+  @State hostMounted: boolean = false;
+  private tabBuildTimers: number[] = [-1, -1, -1, -1];
+  private hostMountTimer: number = -1;
+  private filePreloadTimer: number = -1;
+  private filePreloadDone: boolean = false;
   /** r364：首页标题栏桥的渲染侧订阅（状态本体归 HomeTab，本页只读渲染；
    * 'homeMultiSelect' 与 onBackPress 读的同一键。计数两键带 Watch 改分段字，
    * 分段下标键带 Watch 对齐选中态——守卫见各 Watch 方法） */
@@ -265,6 +274,80 @@ struct MainTabs {
     }
   }
 
+  private markTabVisited(index: number): void {
+    if (index < 0 || index >= this.visitedTabs.length || this.visitedTabs[index] ||
+      this.tabBuildTimers[index] >= 0) {
+      return;
+    }
+    if (index === 1) {
+      const next: boolean[] = this.visitedTabs.slice();
+      next[index] = true;
+      this.visitedTabs = next;
+      return;
+    }
+    this.tabBuildTimers[index] = setTimeout(() => {
+      this.tabBuildTimers[index] = -1;
+      const next: boolean[] = this.visitedTabs.slice();
+      next[index] = true;
+      this.visitedTabs = next;
+    }, 320);
+  }
+
+  private requestBarSearchFocus(tabIndex: number, armedKey: string, inputId: string): void {
+    const canRequestFocus = (): boolean => this.selectedTab === tabIndex &&
+      (AppStorage.get<boolean>(armedKey) ?? false);
+    setTimeout(() => {
+      if (canRequestFocus()) {
+        focusControl.requestFocus(inputId);
+      }
+    }, 50);
+    setTimeout(() => {
+      if (canRequestFocus()) {
+        focusControl.requestFocus(inputId);
+      }
+    }, 150);
+  }
+
+  private preloadFilesAndThumbs(): void {
+    if (this.filePreloadDone) {
+      return;
+    }
+    this.filePreloadDone = true;
+    try {
+      const ctx: common.UIAbilityContext = getContext(this) as common.UIAbilityContext;
+      ThumbnailService.init(ctx.filesDir);
+      FileLister.listDownloadDir(ctx).then((files: ListedFile[]) => {
+        logInfo(`[文件预扫] 完成 files=${files.length}`);
+        const items: ThumbPrewarmItem[] = [];
+        for (const f of files) {
+          if (items.length >= 24) {
+            break;
+          }
+          if (f.kind === FileKind.VIDEO || f.kind === FileKind.PHOTO) {
+            const item: ThumbPrewarmItem = new ThumbPrewarmItem();
+            item.path = f.path;
+            item.size = f.size;
+            item.mtime = f.mtime;
+            item.kind = f.kind === FileKind.VIDEO ? ThumbKind.VIDEO : ThumbKind.PHOTO;
+            items.push(item);
+          }
+        }
+        setTimeout(() => {
+          ThumbnailService.prewarm(items);
+        }, 4000);
+        if (!this.visitedTabs[1]) {
+          const next: boolean[] = this.visitedTabs.slice();
+          next[1] = true;
+          this.visitedTabs = next;
+        }
+      }).catch(() => {
+        // 预扫失败不影响首帧与文件页签自身加载
+      });
+    } catch (e) {
+      // 预扫失败不影响首帧
+    }
+  }
+
   aboutToAppear(): void {
     // r366 兜底：NavStore 初始栈在类加载时已带 'Home' 初始路径，栈为空只可能是
     // 初始路径被意外清掉——补推一次，保证四页签宿主目标页恒在栈底
@@ -274,6 +357,23 @@ struct MainTabs {
     // r369：主题监听（HomeTab / BrowserLite 同款注册式），切主题时 bump
     // themeTick 让本页的 Theme.background() 绑定重算
     Theme.onThemeChanged(this.themeListener);
+    logInfo(`[启动耗时] MainTabs aboutToAppear t=${Date.now()}`);
+    // 旁听宿主/文件预扫延后：首帧后 1.2s 挂宿主、3s 再扫下载目录+
+    // 缩略图预热，避免与首帧渲染和后台 store 初始化抢主线程。
+    // （此前定时器误放在 themeListener 里，靠主题通知触发。）
+    if (!this.hostMounted && this.hostMountTimer < 0) {
+      this.hostMountTimer = setTimeout(() => {
+        this.hostMountTimer = -1;
+        this.hostMounted = true;
+        logInfo(`[启动耗时] 旁听宿主延后挂载 t=${Date.now()}`);
+      }, 1200);
+    }
+    if (!this.filePreloadDone && this.filePreloadTimer < 0) {
+      this.filePreloadTimer = setTimeout(() => {
+        this.filePreloadTimer = -1;
+        this.preloadFilesAndThumbs();
+      }, 3000);
+    }
     // r371：首帧前先把分段选中配色按当前主题对齐一次（字段初值是浅色钉法，
     // 深色启动时靠这一下在挂载前纠正，之后靠 themeListener 跟随）
     this.syncHomeSegmentColors();
@@ -281,6 +381,20 @@ struct MainTabs {
 
   aboutToDisappear(): void {
     Theme.offThemeChanged(this.themeListener);
+    if (this.hostMountTimer >= 0) {
+      clearTimeout(this.hostMountTimer);
+      this.hostMountTimer = -1;
+    }
+    if (this.filePreloadTimer >= 0) {
+      clearTimeout(this.filePreloadTimer);
+      this.filePreloadTimer = -1;
+    }
+    for (let i: number = 0; i < this.tabBuildTimers.length; i++) {
+      if (this.tabBuildTimers[i] >= 0) {
+        clearTimeout(this.tabBuildTimers[i]);
+        this.tabBuildTimers[i] = -1;
+      }
+    }
   }
 
   onBackPress(): boolean {
@@ -350,6 +464,7 @@ struct MainTabs {
       const n: number = AppStorage.get<number>('multiSelectExitSignal') ?? 0;
       AppStorage.setOrCreate<number>('multiSelectExitSignal', n + 1);
       this.lastSignalTabTarget = 0;
+      this.markTabVisited(0);
       this.selectedTab = 0;
       this.tabsController.changeIndex(0);
       logInfo(`GoHome onShown consume sig=${sig}`);
@@ -400,7 +515,7 @@ struct MainTabs {
           // r470：不切页签，恢复页直接压在首页之上（见上方注）。压栈后
           // Home 目标页 onHidden 的作废段面对的已是消费完的状态，无副作用
           NavStore.push('BrowserLite', { url: backUrl, scrollY: `${backScrollY}`, chain: backChain });
-          logInfo(`GoHome return page restore: ${backUrl} @${backScrollY}`);
+          logInfo(`GoHome return page restore: ${redactUrlForLog(backUrl)} @${backScrollY}`);
           return true;
         }
         // 无交接兜底（r468 口径）：切浏览页签。切法与点按页签同款：先自增
@@ -411,6 +526,7 @@ struct MainTabs {
         const n: number = AppStorage.get<number>('multiSelectExitSignal') ?? 0;
         AppStorage.setOrCreate<number>('multiSelectExitSignal', n + 1);
         this.lastSignalTabTarget = 2;
+        this.markTabVisited(2);
         this.selectedTab = 2;
         this.tabsController.changeIndex(2);
         return true;
@@ -921,9 +1037,7 @@ struct MainTabs {
         .systemMaterial(Theme.material()).borderRadius(20)
         .onClick(() => {
           AppStorage.setOrCreate<boolean>('homeSearchArmed', true);
-          setTimeout(() => {
-            focusControl.requestFocus('homeBarSearchInput');
-          }, 50);
+          this.requestBarSearchFocus(0, 'homeSearchArmed', 'homeBarSearchInput');
           logInfo('首页搜索框已点按激活（标题栏）');
         })
       }
@@ -984,9 +1098,7 @@ struct MainTabs {
           .systemMaterial(Theme.material())
           .onClick(() => {
             AppStorage.setOrCreate<boolean>('filesSearchArmed', true);
-            setTimeout(() => {
-              focusControl.requestFocus('filesBarSearchInput');
-            }, 50);
+            this.requestBarSearchFocus(1, 'filesSearchArmed', 'filesBarSearchInput');
             logInfo('文件页搜索框已点按激活（标题栏）');
           })
         }
@@ -1049,21 +1161,37 @@ struct MainTabs {
   private homeTabsContent() {
     HdsTabs({ barPosition: BarPosition.End, index: this.selectedTab, controller: this.tabsController }) {
       TabContent() {
-        HomeTab()
+        if (this.visitedTabs[0]) {
+          HomeTab()
+        } else {
+          Column() {}.width('100%').height('100%')
+        }
       }.tabBar(this.tabBarStyle($r('sys.symbol.house_fill'), '首页'))
 
       TabContent() {
-        FilesTab()
+        if (this.visitedTabs[1]) {
+          FilesTab()
+        } else {
+          Column() {}.width('100%').height('100%')
+        }
       }.tabBar(this.tabBarStyle($r('sys.symbol.folder_fill'), '文件'))
 
       TabContent() {
-        BrowseTab()
+        if (this.visitedTabs[2]) {
+          BrowseTab()
+        } else {
+          Column() {}.width('100%').height('100%')
+        }
       }.tabBar(this.tabBarStyle($r('sys.symbol.discover_fill'), '浏览'))
 
       TabContent() {
         // r424：页签形态传 tabHosted（标题改由宿主标题栏承载、根 Scroll
         // 绑 TabScrollers.settings）；压栈 'Settings' 目标页不传、保持原样
-        Settings({ bottomPadding: 96, tabHosted: true })
+        if (this.visitedTabs[3]) {
+          Settings({ bottomPadding: 96, tabHosted: true })
+        } else {
+          Column() {}.width('100%').height('100%')
+        }
       }.tabBar(this.tabBarStyle($r('sys.symbol.gearshape_fill'), '设置'))
     }
     // 悬浮形态：盖在内容区之上（与 r279 几何一致，底部补偿不用收）
@@ -1097,6 +1225,7 @@ struct MainTabs {
       if (index === 0 && index !== this.selectedTab) {
         this.bumpHomeSignal('homeShownTick');
       }
+      this.markTabVisited(index);
       this.selectedTab = index;
       // r451：切页签复位滚动隐藏——新页签的栏恒从显示态起步，隐藏只由
       // 该页签自己的后续滚动产生
@@ -1385,11 +1514,13 @@ struct MainTabs {
       HdsNavDestination() {
         TaskDetails({ taskIdParam: (param as Record<string, string> | undefined)?.taskId ?? '' })
       }.hideTitleBar(true)
+      .backgroundColor(this.themeTick >= 0 ? Theme.background() : Theme.background())
     } else if (name === 'History') {
       // 页眉带多选/清空按钮（复合形态）：同上
       HdsNavDestination() {
         History()
       }.hideTitleBar(true)
+      .backgroundColor(this.themeTick >= 0 ? Theme.background() : Theme.background())
     } else if (name === 'FileDetails') {
       // 页眉带删除/多选按钮（复合形态）：同上；宿主只用 filter 参数（fileName 旧版也没用）
       // r291：多选开着时按返回先退出多选、不直接弹页——与下方 Settings 目标页同一条
@@ -1397,6 +1528,7 @@ struct MainTabs {
       HdsNavDestination() {
         FileDetails({ filterParam: (param as Record<string, string> | undefined)?.filter ?? '' })
       }.hideTitleBar(true)
+      .backgroundColor(this.themeTick >= 0 ? Theme.background() : Theme.background())
       .onBackPressed(() => {
         const ms: boolean = AppStorage.get<boolean>('fileDetailsMultiSelect') ?? false;
         if (ms) {
@@ -1420,16 +1552,13 @@ struct MainTabs {
       HdsNavDestination() {
         Bookmarks()
       }.hideTitleBar(true)
+      .backgroundColor(this.themeTick >= 0 ? Theme.background() : Theme.background())
     } else if (name === 'CapturedLinks') {
       // 页眉带全部下载/清空按钮（复合形态）：同上
       HdsNavDestination() {
         CapturedLinks()
       }.hideTitleBar(true)
-    } else if (name === 'Userscripts') {
-      // r632：脚本管理（页眉带导入按钮，复合形态）
-      HdsNavDestination() {
-        Userscripts()
-      }.hideTitleBar(true)
+      .backgroundColor(this.themeTick >= 0 ? Theme.background() : Theme.background())
     } else if (name === 'DriveBrowser') {
       HdsNavDestination() {
         DriveBrowser()
@@ -1453,6 +1582,7 @@ struct MainTabs {
       HdsNavDestination() {
         ManualFilters()
       }.hideTitleBar(true)
+      .backgroundColor(this.themeTick >= 0 ? Theme.background() : Theme.background())
     } else if (name === 'Passwords') {
       HdsNavDestination() {
         Passwords()
@@ -1530,6 +1660,7 @@ struct MainTabs {
       HdsNavDestination() {
         TextViewer({ filePathParam: (param as Record<string, string> | undefined)?.filePath ?? '' })
       }.hideTitleBar(true)
+      .backgroundColor(this.themeTick >= 0 ? Theme.background() : Theme.background())
     } else if (name === 'VideoPlayer') {
       // r295：内置播放器自带完整 chrome（黑色沉浸页）：隐藏原生标题栏。
       // 全屏时按返回先退全屏、不直接弹页——与上方 FileDetails 目标页同一条规则
@@ -1540,7 +1671,13 @@ struct MainTabs {
           fileNameParam: (param as Record<string, string> | undefined)?.fileName ?? ''
         })
       }.hideTitleBar(true)
+      .backgroundColor(Color.Black)
       .onBackPressed(() => {
+        // r751：播放器关闭流程进行中（closePlayer 已置标志、正在退栈）时
+        // 消费返回，防双重退栈把下层页面也弹掉
+        if (AppStorage.get<boolean>('videoPlayerClosing') ?? false) {
+          return true;
+        }
         const fs: boolean = AppStorage.get<boolean>('videoPlayerFullscreen') ?? false;
         if (fs) {
           const n: number = AppStorage.get<number>('videoPlayerExitFs') ?? 0;
@@ -1558,6 +1695,26 @@ struct MainTabs {
           fileNameParam: (param as Record<string, string> | undefined)?.fileName ?? ''
         })
       }.hideTitleBar(true)
+      .backgroundColor(Color.Black)
+    } else if (name === 'AudioPlayer') {
+      // r751：内置音频播放器自带顶栏（沉浸页）：隐藏原生标题栏
+      HdsNavDestination() {
+        AudioPlayer({
+          filePathParam: (param as Record<string, string> | undefined)?.filePath ?? '',
+          fileNameParam: (param as Record<string, string> | undefined)?.fileName ?? ''
+        })
+      }.hideTitleBar(true)
+      .backgroundColor(Color.Black)
+    } else if (name === 'FolderView') {
+      // r751：app 内目录页（文件定位回退），自带页眉：隐藏原生标题栏
+      HdsNavDestination() {
+        FolderView({
+          dirPathParam: (param as Record<string, string> | undefined)?.dirPath ?? '',
+          targetPathParam: (param as Record<string, string> | undefined)?.targetPath ?? '',
+          dirLabelParam: (param as Record<string, string> | undefined)?.dirLabel ?? ''
+        })
+      }.hideTitleBar(true)
+      .backgroundColor(this.themeTick >= 0 ? Theme.background() : Theme.background())
     } else if (name === 'Settings') {
       // 设置页自带动态页眉（标题随子菜单变、子菜单有页内返回箭头）：隐藏原生标题栏。
       // 子菜单开着时按返回先关子菜单、不直接弹页——与页签形态下 MainTabs.onBackPress
@@ -1565,6 +1722,7 @@ struct MainTabs {
       HdsNavDestination() {
         Settings()
       }.hideTitleBar(true)
+      .backgroundColor(this.themeTick >= 0 ? Theme.background() : Theme.background())
       .onBackPressed(() => {
         const sub: string = AppStorage.get<string>('settingsSubMenu') ?? '';
         if (sub.length > 0) {
@@ -1582,7 +1740,9 @@ struct MainTabs {
     // 回首页/切页签时不死。隐藏手法（366x400 真尺寸 + opacity 0 +
     // HitTestMode.None）在组件内，与 NavWebFetcher 取流 Web 同款。
     Stack() {
-      SniffHostWeb()
+      if (this.hostMounted) {
+        SniffHostWeb()
+      }
       // r288 A6：HdsNavigation 宿主（栈模式），打开的页面都是 HdsNavDestination。
       // r366：四页签宿主本身是栈底目标页 'Home'（NavStore 初始路径，内容见
       // destinationBuilder 的 Home 分支与 homeTabsContent），根内容只剩占位
@@ -1647,6 +1807,7 @@ struct BrowserDestination {
       })
     }
     .hideTitleBar(true)
+    .backgroundColor(Theme.background())
     .onShown(() => {
       // r523：同步点亮「浏览器页在场」信号——HlsDownloader 的清单独链
       // 场景分流先看它再看探针（页面刚被弹出时探针会回阳性，见

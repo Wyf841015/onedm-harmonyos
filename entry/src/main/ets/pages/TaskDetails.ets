@@ -7,6 +7,7 @@
  * 顶部右侧：下载中显示暂停+删除，已完成显示打开+导出+删除（暂停/继续/重试按状态切换）。
  */
 import promptAction from '@ohos.promptAction';
+import fs from '@ohos.file.fs';
 import { HdsListItemCard, SuffixText } from '@kit.UIDesignKit';
 import common from '@ohos.app.ability.common';
 import { DownloadEngine } from '../services/DownloadEngine';
@@ -34,6 +35,14 @@ function formatScheduleTime(atMs: number): string {
   const hh: string = `${d.getHours()}`.padStart(2, '0');
   const mm: string = `${d.getMinutes()}`.padStart(2, '0');
   return `${d.getMonth() + 1}/${d.getDate()} ${hh}:${mm}`;
+}
+
+/** r751：任务产物记录（artifactPathsJson 元素，与 DownloadEngine 同口径） */
+interface ArtifactRecord {
+  path: string;
+  size: number;
+  mtime: number;
+  kind: string;
 }
 
 function statusText(status: TaskStatus): string {
@@ -97,6 +106,9 @@ export struct TaskDetails {
   private regrabFn: RegrabFn | null = null;
   /** r401：本页已有重抓在跑（宿主同时只跑一次，这里先挡住并发点按） */
   private regrabBusy: boolean = false;
+  /** r751：删除进行中/已退栈标记——删除只执行一次、退栈只发生一次 */
+  private deleteBusy: boolean = false;
+  private deleteExitDone: boolean = false;
 
   private progressListener: (e: ProgressEvent) => void = (e: ProgressEvent) => {
     if (!this.task || e.taskId !== this.task.id) {
@@ -117,10 +129,93 @@ export struct TaskDetails {
   };
   private removeListener: (taskId: string) => void = (taskId: string) => {
     if (this.task && taskId === this.task.id) {
-      promptAction.showToast({ message: '任务已删除' });
-      NavStore.pop();
+      this.exitAfterDelete();
     }
   };
+
+  /** r751：删除成功后统一退栈（删除监听与 deleteWithGallery 共用，一次性） */
+  private exitAfterDelete(): void {
+    if (this.deleteExitDone) {
+      return;
+    }
+    this.deleteExitDone = true;
+    promptAction.showToast({ message: '任务已删除' });
+    NavStore.pop();
+  }
+
+  /** r751：该路径是否有指纹（大小+mtime）一致的产物记录 */
+  private hasValidArtifact(task: DownloadTaskInfo, path: string): boolean {
+    for (const rec of this.artifactsOf(task)) {
+      if (rec.path !== path) {
+        continue;
+      }
+      try {
+        const stat: fs.Stat = fs.statSync(path);
+        return stat.isFile() && stat.size === rec.size && stat.mtime === rec.mtime;
+      } catch (e) {
+        return false;
+      }
+    }
+    return false;
+  }
+
+  /** r751：取某类产物中指纹仍有效的路径，无则空串（不按同名猜产物） */
+  private validArtifactPath(task: DownloadTaskInfo, kind: string): string {
+    for (const rec of this.artifactsOf(task)) {
+      if (rec.kind === kind && this.hasValidArtifact(task, rec.path)) {
+        return rec.path;
+      }
+    }
+    return '';
+  }
+
+  private artifactsOf(task: DownloadTaskInfo): ArtifactRecord[] {
+    try {
+      const parsed: Object = JSON.parse(task.artifactPathsJson) as Object;
+      if (!Array.isArray(parsed)) {
+        return [];
+      }
+      const out: ArtifactRecord[] = [];
+      for (const item of parsed as Object[]) {
+        const rec: ArtifactRecord = item as ArtifactRecord;
+        if (typeof rec.path === 'string' && rec.path.length > 0 &&
+          typeof rec.size === 'number' && typeof rec.mtime === 'number' &&
+          typeof rec.kind === 'string') {
+          out.push({ path: rec.path, size: rec.size, mtime: rec.mtime, kind: rec.kind });
+        }
+      }
+      return out;
+    } catch (e) {
+      return [];
+    }
+  }
+
+  /** r751：换扩展名（无扩展名则追加） */
+  private artifactDstPath(path: string, ext: string): string {
+    const dot: number = path.lastIndexOf('.');
+    const slash: number = path.lastIndexOf('/');
+    return dot > slash + 1 ? path.substring(0, dot) + ext : path + ext;
+  }
+
+  /** r751：产物目标路径——与源同名或已被他人文件占用时编号避让，
+   * 本任务自己登记过的产物可覆盖；999 个都占满返回空串 */
+  private uniqueArtifactDst(task: DownloadTaskInfo, dst: string): string {
+    if (dst !== task.filePath &&
+      (!MediaHelper.fileExists(dst) || this.hasValidArtifact(task, dst))) {
+      return dst;
+    }
+    const dot: number = dst.lastIndexOf('.');
+    const slash: number = dst.lastIndexOf('/');
+    const stem: string = dot > slash + 1 ? dst.substring(0, dot) : dst;
+    const ext: string = dot > slash + 1 ? dst.substring(dot) : '';
+    for (let i = 1; i <= 999; i++) {
+      const candidate: string = `${stem} (${i})${ext}`;
+      if (candidate !== task.filePath && !MediaHelper.fileExists(candidate)) {
+        return candidate;
+      }
+    }
+    return '';
+  }
 
   aboutToAppear(): void {
     if (this.taskIdParam.length > 0) {
@@ -243,12 +338,9 @@ export struct TaskDetails {
       return 0;
     }
     if (task.isM3u8 && task.status === TaskStatus.PAUSED) {
+      // r751：暂停态直接返回落盘字节（尚无完整分片时为 0，不回退含在途的 downloadedSize）
       const live: DownloadTaskInfo | undefined = this.engine.getTask(task.id);
-      const written: number = live ? live.hlsBytesDone : task.hlsBytesDone;
-      const doneSegs: number = live ? live.hlsDoneSegments : task.hlsDoneSegments;
-      if (written > 0 || doneSegs > 0) {
-        return written;
-      }
+      return live ? live.hlsBytesDone : task.hlsBytesDone;
     }
     return task.downloadedSize;
   }
@@ -413,7 +505,9 @@ export struct TaskDetails {
 
   /** 刻度标签：最多 2 位小数，去掉末尾的 0 和小数点（如 0、0.25、0.5、2） */
   private formatChartTick(v: number): string {
-    let s: string = v.toFixed(2);
+    // r751：小数位随刻度量级走，低速时不同刻度不显示成同一个数
+    const decimals: number = Math.abs(v) < 0.01 ? 4 : (Math.abs(v) < 0.1 ? 3 : 2);
+    let s: string = v.toFixed(decimals);
     if (s.indexOf('.') >= 0) {
       s = s.replace(/0+$/, '');
       if (s.endsWith('.')) {
@@ -591,7 +685,6 @@ export struct TaskDetails {
     this.engine.setRecoveryText(task.id, '正在重新拉取（刷新链接）'); // r626
     logInfo(`Regrab 刷链接，正在重新拉取: ${task.fileName}`);
     fn(task.referer, task.url).then(async (r: RegrabResult) => {
-      this.regrabBusy = false;
       if (r.ok) {
         await this.engine.updateTaskUrl(task.id, r.newUrl);
         logInfo(`重试前已刷新直链: ${task.fileName} ${maskUrlPassword(r.newUrl)}`);
@@ -604,10 +697,12 @@ export struct TaskDetails {
         promptAction.showToast({ message: `拿不到新鲜链接：${r.reason}，已停止重试` });
       }
     }).catch((e: Error) => {
-      this.regrabBusy = false;
       this.engine.notifyRegrabFailed(task.id, '刷新出错'); // r627
       logWarn(`拿不到新鲜链接: ${task.fileName}，${e.message}，已停止重试`);
       promptAction.showToast({ message: '拿不到新鲜链接：刷新出错，已停止重试' });
+    }).finally(() => {
+      // r751：updateTaskUrl 与 retryTask 都落定后才释放互斥
+      this.regrabBusy = false;
     });
   }
 
@@ -661,7 +756,6 @@ export struct TaskDetails {
       // catch，不误发（此前外层 catch 罩全程）。
       try {
         const cap: CapturedPlaylist | null = await CdpFetcher.capturePlaylistViaHost(task.referer);
-        this.regrabBusy = false;
         if (cap) {
           await this.engine.updateTaskPlaylist(task.id, cap.url, cap.text);
           logInfo(`重试前已刷新清单: ${task.fileName} ${maskUrlPassword(cap.url)}`);
@@ -674,11 +768,12 @@ export struct TaskDetails {
           promptAction.showToast({ message: '拿不到新鲜链接：宿主嗅探未捕获到清单，已停止重试' });
         }
       } catch (e) {
-        // r627：宿主嗅探/落账抛异常清恢复态回红字+失败通知（与非 HLS
-        // 一致），regrabBusy 一并复位，防蓝字永久残留、后续重试被挡
-        this.regrabBusy = false;
+        // r627：宿主嗅探/落账抛异常清恢复态回红字+失败通知（与非 HLS 一致）
         this.engine.notifyRegrabFailed(task.id, `刷新清单出错：${(e as Error).message}`);
         logWarn(`重试失败: ${(e as Error).message}`);
+      } finally {
+        // r751：刷新清单、落账、重试都落定后才释放互斥
+        this.regrabBusy = false;
       }
     }).catch((e: Error) => {
       // r628：读存量清单正文阶段抛错——尚未进入刷新，不发「刷新清单
@@ -693,17 +788,15 @@ export struct TaskDetails {
       return;
     }
     const context: common.UIAbilityContext = getContext(this) as common.UIAbilityContext;
-    let path: string = task.filePath;
-    let name: string = task.fileName;
-    const mp4Path: string = task.filePath.replace(/\.[^.]+$/, '.mp4');
-    const m4aPath: string = task.filePath.replace(/\.[^.]+$/, '.m4a');
-    if (MediaHelper.fileExists(mp4Path)) {
-      path = mp4Path;
-      name = mp4Path.substring(mp4Path.lastIndexOf('/') + 1);
-    } else if (MediaHelper.fileExists(m4aPath)) {
-      path = m4aPath;
-      name = m4aPath.substring(m4aPath.lastIndexOf('/') + 1);
+    // r751：只认本任务登记且指纹有效的转码/音频产物，不按同名猜（防打开别人文件）
+    let path: string = this.validArtifactPath(task, 'converted');
+    if (path.length === 0) {
+      path = this.validArtifactPath(task, 'audio');
     }
+    if (path.length === 0) {
+      path = task.filePath;
+    }
+    const name: string = path.substring(path.lastIndexOf('/') + 1);
     const lower: string = name.toLowerCase();
     const hardToOpen: boolean = lower.endsWith('.flv') ||
       lower.endsWith('.rmvb') || lower.endsWith('.vob');
@@ -742,13 +835,16 @@ export struct TaskDetails {
       return;
     }
     const context: common.UIAbilityContext = getContext(this) as common.UIAbilityContext;
-    let src: string = task.filePath;
-    const mp4: string = task.filePath.replace(/\.[^.]+$/, '.mp4');
-    const m4a: string = task.filePath.replace(/\.[^.]+$/, '.m4a');
-    if (MediaHelper.fileExists(mp4)) {
-      src = mp4;
-    } else if (MediaHelper.fileExists(m4a)) {
-      src = m4a;
+    // r751：同 openFile，只导出本任务登记的产物；种类决定导出后登记方式
+    let src: string = this.validArtifactPath(task, 'converted');
+    let kind: string = 'converted';
+    if (src.length === 0) {
+      src = this.validArtifactPath(task, 'audio');
+      kind = 'audio';
+    }
+    if (src.length === 0) {
+      src = task.filePath;
+      kind = 'primary';
     }
     const fileName: string = src.substring(src.lastIndexOf('/') + 1);
     const base: string = await PublicDownloadDir.ensurePublicDirPath(context);
@@ -764,7 +860,11 @@ export struct TaskDetails {
       cancelled = res.cancelled;
     }
     if (path.length > 0) {
-      await this.engine.repointTaskFile(task.id, path);
+      if (kind === 'primary') {
+        await this.engine.repointTaskFile(task.id, path);
+      } else {
+        await this.engine.recordTaskArtifact(task.id, path, kind);
+      }
       promptAction.showToast({ message: `已导出到 ${path}` });
       return;
     }
@@ -776,7 +876,11 @@ export struct TaskDetails {
     if (savedUri.length > 0) {
       const savedPath: string = MediaHelper.fileUriToPath(savedUri);
       const finalPath: string = savedPath.length > 0 ? savedPath : savedUri;
-      await this.engine.repointTaskFile(task.id, finalPath);
+      if (kind === 'primary') {
+        await this.engine.repointTaskFile(task.id, finalPath);
+      } else {
+        await this.engine.recordTaskArtifact(task.id, finalPath, kind);
+      }
       promptAction.showToast({ message: `已导出到 ${finalPath}` });
       return;
     }
@@ -785,15 +889,22 @@ export struct TaskDetails {
 
   private async convertToMp4(): Promise<void> {
     const task: DownloadTaskInfo | null = this.task;
-    if (!task) {
+    if (!task || this.converting) {
       return;
     }
-    const context: common.UIAbilityContext = getContext(this) as common.UIAbilityContext;
+    if (task.filePath.toLowerCase().endsWith('.mp4')) {
+      promptAction.showToast({ message: '源文件已是 MP4，无需转码' });
+      return;
+    }
+    const dst: string = this.uniqueArtifactDst(task, this.artifactDstPath(task.filePath, '.mp4'));
+    if (dst.length === 0) {
+      promptAction.showToast({ message: '同名文件太多，无法生成 MP4 文件' });
+      return;
+    }
     this.converting = true;
     this.convertingText = '正在转成 MP4…';
     this.convertingPercent = 0;
     try {
-      const dst: string = task.filePath.replace(/\.[^.]+$/, '.mp4');
       const dstTmp: string = `${TempDirs.taskTempDir(task)}/transcode.mp4`; // r631
       await MediaConverter.convertToMp4(task.filePath, dstTmp,
         (dstSize: number, srcSize: number, elapsedMs: number) => {
@@ -802,6 +913,7 @@ export struct TaskDetails {
           this.convertingText = `转 MP4 中… 已出 ${formatSize(dstSize)} · 用时 ${Math.floor(elapsedMs / 1000)}s`;
         });
       TempDirs.moveTo(dstTmp, dst);
+      await this.engine.recordTaskArtifact(task.id, dst, 'converted');
       this.convertingPercent = 100;
       this.convertingText = '转码完成';
       promptAction.showToast({ message: `已转成 MP4：${dst}` });
@@ -816,10 +928,18 @@ export struct TaskDetails {
 
   private async extractAudio(): Promise<void> {
     const task: DownloadTaskInfo | null = this.task;
-    if (!task) {
+    if (!task || this.converting) {
       return;
     }
-    const dst: string = task.filePath.replace(/\.[^.]+$/, '.m4a');
+    if (task.filePath.toLowerCase().endsWith('.m4a')) {
+      promptAction.showToast({ message: '源文件已是 M4A，无需提取音频' });
+      return;
+    }
+    const dst: string = this.uniqueArtifactDst(task, this.artifactDstPath(task.filePath, '.m4a'));
+    if (dst.length === 0) {
+      promptAction.showToast({ message: '同名文件太多，无法生成音频文件' });
+      return;
+    }
     const dstTmp: string = `${TempDirs.taskTempDir(task)}/extract.m4a`; // r631
     this.converting = true;
     this.convertingPercent = 0;
@@ -832,6 +952,7 @@ export struct TaskDetails {
           this.convertingText = `提音频中… 已出 ${formatSize(dstSize)} · 用时 ${Math.floor(elapsedMs / 1000)}s`;
         });
       TempDirs.moveTo(dstTmp, dst);
+      await this.engine.recordTaskArtifact(task.id, dst, 'audio');
       this.convertingPercent = 100;
       this.convertingText = '提取完成';
       promptAction.showToast({ message: `音频已提取：${dst}` });
@@ -876,10 +997,15 @@ export struct TaskDetails {
         }
       }),
       alignment: DialogAlignment.Center,
+      // 弹窗位置固定：不随键盘起落避让位移（开始嗅探收键盘后不跳变）
+      keyboardAvoidMode: KeyboardAvoidMode.NONE,
+      openAnimation: { duration: 0 },
+      closeAnimation: { duration: 0 },
       autoCancel: true,
       customStyle: false,
       backgroundColor: Color.Transparent,
       cornerRadius: 24,
+      width: '92%',
       maskColor: 'rgba(0, 0, 0, 0.22)',
       systemMaterial: Theme.materialOrFallback()
     });
@@ -892,24 +1018,34 @@ export struct TaskDetails {
   }
 
   private async deleteWithGallery(task: DownloadTaskInfo): Promise<void> {
-    if (task.filePath.length > 0) {
-      let failed: string[] = [];
-      try {
-        const res = await MediaHelper.deleteGalleryCopies([task.filePath],
-          getContext(this) as common.UIAbilityContext);
-        failed = res.failedPaths;
-      } catch (e) {
-        failed = [task.filePath];
-      }
-      if (failed.length > 0) {
-        promptAction.showToast({ message: '相册副本未删除，已保留任务' });
-        return;
-      }
+    if (this.deleteBusy || this.deleteExitDone) {
+      return;
     }
-    this.engine.deleteTask(task.id).catch(() => {
-      // 忽略
-    });
-    NavStore.pop();
+    this.deleteBusy = true;
+    try {
+      if (task.filePath.length > 0) {
+        let failed: string[] = [];
+        try {
+          const res = await MediaHelper.deleteGalleryCopies([task.filePath],
+            getContext(this) as common.UIAbilityContext);
+          failed = res.failedPaths;
+        } catch (e) {
+          failed = [task.filePath];
+        }
+        if (failed.length > 0) {
+          promptAction.showToast({ message: '相册副本未删除，已保留任务' });
+          return;
+        }
+      }
+      // r751：等删除真正落定，失败留在本页提示，不假装已删
+      await this.engine.deleteTask(task.id);
+      this.exitAfterDelete();
+    } catch (e) {
+      logWarn(`删除任务失败: ${task.fileName}，${(e as Error).message || ''}`);
+      promptAction.showToast({ message: '删除任务失败，请重试' });
+    } finally {
+      this.deleteBusy = false;
+    }
   }
 
   // ---------------- r491：下载设置（限速/定时）与 MD5 校验 ----------------
@@ -937,10 +1073,15 @@ export struct TaskDetails {
         }
       }),
       alignment: DialogAlignment.Center,
+      // 弹窗位置固定：不随键盘起落避让位移（开始嗅探收键盘后不跳变）
+      keyboardAvoidMode: KeyboardAvoidMode.NONE,
+      openAnimation: { duration: 0 },
+      closeAnimation: { duration: 0 },
       autoCancel: true,
       customStyle: false,
       backgroundColor: Color.Transparent,
       cornerRadius: 24,
+      width: '92%',
       maskColor: 'rgba(0, 0, 0, 0.22)',
       systemMaterial: Theme.materialOrFallback()
     });
@@ -984,6 +1125,8 @@ export struct TaskDetails {
     }
     this.md5Busy = true;
     this.md5Progress = 0;
+    // r751：重算先清旧摘要与结论，失败/取消后旧值不复活参与比对
+    this.md5Value = '';
     this.md5Verdict = '';
     const control: HashControl = new HashControl();
     this.hashControl = control;

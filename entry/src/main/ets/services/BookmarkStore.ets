@@ -7,6 +7,8 @@ import preferences from '@ohos.data.preferences';
 import { logInfo } from '../utils/Logger';
 
 const PREFS_NAME = 'onedm_lite_bookmarks';
+/** r751：书签 id 自增计数（批量导入同毫秒也不撞 id，不再用随机数） */
+let bookmarkIdCounter: number = 0;
 
 /** 一条书签 */
 export class Bookmark {
@@ -19,7 +21,7 @@ export class Bookmark {
   createdAt: number = 0;
 
   constructor(title: string, url: string, folder: string = '') {
-    this.id = `${Date.now()}_${Math.floor(Math.random() * 100000)}`;
+    this.id = `${Date.now()}_${++bookmarkIdCounter}`;
     this.title = title;
     this.url = url;
     this.folder = folder;
@@ -89,7 +91,7 @@ export class BookmarkStore {
           typeof o.title !== 'string' || typeof o.url !== 'string' ||
           (o.folder !== undefined && typeof o.folder !== 'string') ||
           (o.id !== undefined && typeof o.id !== 'string') ||
-          (o.createdAt !== undefined && typeof o.createdAt !== 'number')) {
+          (o.createdAt !== undefined && !Number.isFinite(o.createdAt))) {
           throw new Error('书签条目格式异常');
         }
         const b: Bookmark = new Bookmark(o.title, o.url, o.folder ?? '');
@@ -316,8 +318,15 @@ export class BookmarkStore {
     imported.reverse();
     this.bookmarks = imported.concat(this.bookmarks);
 
-    // 593修复第6批C：统一持久化一次，保存失败直接向调用方抛出
-    await this.save();
+    // 593修复第6批C：统一持久化一次；r751：保存失败回滚本次导入再抛出，
+    // 避免内存里留着没落盘的书签、重启后又消失
+    try {
+      await this.save();
+    } catch (e) {
+      const importedSet: Set<Bookmark> = new Set<Bookmark>(imported);
+      this.bookmarks = this.bookmarks.filter((b) => !importedSet.has(b));
+      throw e instanceof Error ? e : new Error(`${e}`);
+    }
     return count;
   }
 

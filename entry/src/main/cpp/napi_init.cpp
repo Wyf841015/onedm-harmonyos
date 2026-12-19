@@ -10,11 +10,22 @@
 #include <cstring>
 #include <cstdio>
 #include <vector>
+#include <cmath>
+#include <map>
+#include <mutex>
+#include <utility>
 
 #include "ffmpeg_bridge.h"
 #include "aria2_bridge.h"
 
 namespace {
+
+// r463：批量下载进度的数据（项下标 + 已下载字节 + 总字节）。
+struct Aria2BatchProgressData {
+  int index;
+  int64_t completed;
+  int64_t total;
+};
 
 struct AsyncCtx {
   napi_async_work work = nullptr;
@@ -41,6 +52,11 @@ struct AsyncCtx {
   std::vector<std::string> batchHeaders;
   std::vector<std::string> batchRanges;
   std::string batchResultsJson;
+  // 批量进度按分片索引缓存最新值合并派发：全部分片共用容量 1 的 TSFN
+  // 队列时不同分片不再互相挤占，JS 线程一次排空全部最新进度。
+  std::mutex batchProgressMu;
+  std::map<int, Aria2BatchProgressData> batchProgressLatest;
+  bool batchProgressScheduled = false;
   int result = 0;
   char errbuf[512] = {0};
 };
@@ -80,38 +96,53 @@ void Aria2ProgressBridge(int64_t completed, int64_t total, void *userData) {
   }
 }
 
-// r463：批量下载进度的数据（项下标 + 已下载字节 + 总字节）。
-struct Aria2BatchProgressData {
-  int index;
-  int64_t completed;
-  int64_t total;
-};
-
-// r463：在 JS 线程执行批量进度回调：(index, completed, total) 三个参数。
+// r463：在 JS 线程执行批量进度回调：排空按索引缓存的最新进度，
+// 逐项以 (index, completed, total) 调回 ArkTS。data 是 AsyncCtx*
+// （不释放，生命周期由 CompleteWork 收尾）。
 void BatchProgressCallJs(napi_env env, napi_value jsCallback, void * /*context*/, void *data) {
-  Aria2BatchProgressData *p = static_cast<Aria2BatchProgressData *>(data);
-  if (p && jsCallback) {
+  AsyncCtx *ctx = static_cast<AsyncCtx *>(data);
+  if (!ctx) {
+    return;
+  }
+  std::map<int, Aria2BatchProgressData> snapshot;
+  {
+    std::lock_guard<std::mutex> lk(ctx->batchProgressMu);
+    snapshot.swap(ctx->batchProgressLatest);
+    ctx->batchProgressScheduled = false;
+  }
+  if (!jsCallback) {
+    return;
+  }
+  napi_value global = nullptr;
+  napi_get_global(env, &global);
+  for (const auto &kv : snapshot) {
     napi_value argv[3] = {nullptr, nullptr, nullptr};
-    napi_create_int32(env, p->index, &argv[0]);
-    napi_create_double(env, static_cast<double>(p->completed), &argv[1]);
-    napi_create_double(env, static_cast<double>(p->total), &argv[2]);
-    napi_value global = nullptr;
-    napi_get_global(env, &global);
+    napi_create_int32(env, kv.second.index, &argv[0]);
+    napi_create_double(env, static_cast<double>(kv.second.completed), &argv[1]);
+    napi_create_double(env, static_cast<double>(kv.second.total), &argv[2]);
     napi_value result = nullptr;
     napi_call_function(env, global, jsCallback, 3, argv, &result);
   }
-  delete p;
 }
 
-// r463：aria2_download_batch 的进度回调（工作线程调用），同单文件口径排队上报。
+// r463：aria2_download_batch 的进度回调（工作线程调用）：先按索引缓存
+// 最新值，再非阻塞唤醒 JS 线程排空；队列满时缓存仍保留，下轮唤醒一并送达。
 void Aria2BatchProgressBridge(int index, int64_t completed, int64_t total, void *userData) {
-  napi_threadsafe_function tsfn = static_cast<napi_threadsafe_function>(userData);
-  if (!tsfn) {
+  AsyncCtx *ctx = static_cast<AsyncCtx *>(userData);
+  if (!ctx || !ctx->progressTsfn) {
     return;
   }
-  Aria2BatchProgressData *p = new Aria2BatchProgressData{index, completed, total};
-  if (napi_call_threadsafe_function(tsfn, p, napi_tsfn_nonblocking) != napi_ok) {
-    delete p;
+  {
+    std::lock_guard<std::mutex> lk(ctx->batchProgressMu);
+    ctx->batchProgressLatest[index] = Aria2BatchProgressData{index, completed, total};
+    if (ctx->batchProgressScheduled) {
+      return;
+    }
+    ctx->batchProgressScheduled = true;
+  }
+  if (napi_call_threadsafe_function(ctx->progressTsfn, ctx, napi_tsfn_nonblocking) != napi_ok) {
+    std::lock_guard<std::mutex> lk(ctx->batchProgressMu);
+    ctx->batchProgressScheduled = false;
   }
 }
 
@@ -157,6 +188,10 @@ std::string SerializeBatchResults(const std::vector<Aria2BatchResult> &results) 
 }
 
 bool GetStringArg(napi_env env, napi_value value, std::string &out) {
+  napi_valuetype type = napi_undefined;
+  if (value == nullptr || napi_typeof(env, value, &type) != napi_ok || type != napi_string) {
+    return false;
+  }
   size_t len = 0;
   napi_status st = napi_get_value_string_utf8(env, value, nullptr, 0, &len);
   if (st != napi_ok) {
@@ -170,15 +205,58 @@ bool GetStringArg(napi_env env, napi_value value, std::string &out) {
     return false;
   }
   out.resize(len);
+  // 内嵌 NUL 经 c_str() 传给 C 接口会截断路径/URL/取消键，拒绝而非静默截断
+  if (out.find('\0') != std::string::npos) {
+    return false;
+  }
   return true;
 }
 
 napi_value MakeError(napi_env env, const char *msg) {
   napi_value message = nullptr;
   napi_value error = nullptr;
-  napi_create_string_utf8(env, msg, NAPI_AUTO_LENGTH, &message);
-  napi_create_error(env, nullptr, message, &error);
-  return error;
+  if (napi_create_string_utf8(env, msg, NAPI_AUTO_LENGTH, &message) == napi_ok &&
+      message != nullptr &&
+      napi_create_error(env, nullptr, message, &error) == napi_ok && error != nullptr) {
+    return error;
+  }
+  // 错误对象都建不出来时以 undefined reject，Promise 至少能结算
+  napi_value undefined = nullptr;
+  napi_get_undefined(env, &undefined);
+  return undefined;
+}
+
+void ExecuteWork(napi_env env, void *data);
+void CompleteWork(napi_env env, napi_status status, void *data);
+
+// 统一异步启动：创建/入队失败时 reject 已创建的 deferred 并返回原
+// promise（调用方拿到可捕获的失败），统一释放 TSFN/异步任务/上下文。
+napi_value LaunchAsyncWork(napi_env env, AsyncCtx *ctx, napi_value promise,
+                           const char *resourceNameText) {
+  napi_value resource_name = nullptr;
+  napi_status st = napi_create_string_utf8(env, resourceNameText, NAPI_AUTO_LENGTH,
+                                           &resource_name);
+  if (st == napi_ok && resource_name != nullptr) {
+    st = napi_create_async_work(env, nullptr, resource_name, ExecuteWork, CompleteWork,
+                                static_cast<void *>(ctx), &ctx->work);
+  }
+  if (st == napi_ok && ctx->work != nullptr) {
+    st = napi_queue_async_work(env, ctx->work);
+  }
+  if (st != napi_ok) {
+    if (ctx->progressTsfn) {
+      napi_release_threadsafe_function(ctx->progressTsfn, napi_tsfn_abort);
+      ctx->progressTsfn = nullptr;
+    }
+    if (ctx->work != nullptr) {
+      napi_delete_async_work(env, ctx->work);
+      ctx->work = nullptr;
+    }
+    napi_reject_deferred(env, ctx->deferred,
+                         MakeError(env, "native 异步任务启动失败"));
+    delete ctx;
+  }
+  return promise;
 }
 
 void ExecuteWork(napi_env /*env*/, void *data) {
@@ -198,7 +276,7 @@ void ExecuteWork(napi_env /*env*/, void *data) {
     ctx->result = aria2_download_batch(items.data(), static_cast<int>(n),
                                        ctx->options.c_str(), ctx->cancelKey.c_str(),
                                        ctx->progressTsfn ? Aria2BatchProgressBridge : nullptr,
-                                       ctx->progressTsfn, results.data());
+                                       ctx, results.data());
     if (ctx->result == 0) {
       ctx->batchResultsJson = SerializeBatchResults(results);
     } else {
@@ -229,15 +307,25 @@ void ExecuteWork(napi_env /*env*/, void *data) {
   }
 }
 
-void CompleteWork(napi_env env, napi_status /*status*/, void *data) {
+void CompleteWork(napi_env env, napi_status status, void *data) {
   AsyncCtx *ctx = static_cast<AsyncCtx *>(data);
-  if (ctx->result == 0) {
+  if (status != napi_ok) {
+    // 任务被取消且未执行 ExecuteWork 时 result 仍为默认值 0，不能判成功
+    napi_reject_deferred(env, ctx->deferred,
+                         MakeError(env, "native 异步任务被取消或执行失败"));
+  } else if (ctx->result == 0) {
     if (ctx->is_aria2_batch) {
       // r463：批量下载 resolve 的是逐项结果 JSON 字符串（单项成败在 JSON 里，
       // 不走 reject——reject 只留给参数非法这类整批没跑起来的情况）。
       napi_value json = nullptr;
-      napi_create_string_utf8(env, ctx->batchResultsJson.c_str(), NAPI_AUTO_LENGTH, &json);
-      napi_resolve_deferred(env, ctx->deferred, json);
+      if (napi_create_string_utf8(env, ctx->batchResultsJson.c_str(),
+                                  ctx->batchResultsJson.size(), &json) == napi_ok &&
+          json != nullptr) {
+        napi_resolve_deferred(env, ctx->deferred, json);
+      } else {
+        napi_reject_deferred(env, ctx->deferred,
+                             MakeError(env, "批量下载结果序列化失败"));
+      }
     } else {
       napi_value undefined = nullptr;
       napi_get_undefined(env, &undefined);
@@ -291,27 +379,38 @@ napi_value StartAsync(napi_env env, napi_callback_info info, bool is_merge, bool
     return nullptr;
   }
   if (!is_merge && !is_hls) {
-    // remux 可选参数：offset/maxBytes 为 number（字节数，double 承载 2GB+ 无损），
-    // faststart 为 boolean；传了但类型不对直接报错，不静默忽略。
-    if (argc >= 3 && args[2]) {
-      double v = 0;
-      if (napi_get_value_double(env, args[2], &v) != napi_ok || v < 0) {
-        delete ctx;
-        napi_throw_type_error(env, nullptr, "remux offset 必须是非负 number");
-        return nullptr;
+    // remux 可选参数：offset/maxBytes 为 number（字节数），faststart 为
+    // boolean；显式传 undefined 视为未传（可跳过前面的可选参数），
+    // 传了但类型/取值不对直接报错，不静默忽略。数值须有限、为整数且
+    // 在 JS 安全整数范围内，防 NaN/无穷/超 int64 转换未定义行为。
+    auto isUndefined = [&](size_t i) -> bool {
+      if (argc <= i || args[i] == nullptr) {
+        return true;
       }
-      ctx->remux_offset = static_cast<int64_t>(v);
-    }
-    if (argc >= 4 && args[3]) {
+      napi_valuetype t = napi_undefined;
+      return napi_typeof(env, args[i], &t) == napi_ok && t == napi_undefined;
+    };
+    auto readNonNegativeInt = [&](size_t i, int64_t *out) -> bool {
       double v = 0;
-      if (napi_get_value_double(env, args[3], &v) != napi_ok || v < 0) {
-        delete ctx;
-        napi_throw_type_error(env, nullptr, "remux maxBytes 必须是非负 number");
-        return nullptr;
+      if (napi_get_value_double(env, args[i], &v) != napi_ok ||
+          !std::isfinite(v) || v < 0 || std::floor(v) != v ||
+          v > 9007199254740991.0) {
+        return false;
       }
-      ctx->remux_max_bytes = static_cast<int64_t>(v);
+      *out = static_cast<int64_t>(v);
+      return true;
+    };
+    if (!isUndefined(2) && !readNonNegativeInt(2, &ctx->remux_offset)) {
+      delete ctx;
+      napi_throw_type_error(env, nullptr, "remux offset 必须是非负安全整数");
+      return nullptr;
     }
-    if (argc >= 5 && args[4]) {
+    if (!isUndefined(3) && !readNonNegativeInt(3, &ctx->remux_max_bytes)) {
+      delete ctx;
+      napi_throw_type_error(env, nullptr, "remux maxBytes 必须是非负安全整数");
+      return nullptr;
+    }
+    if (!isUndefined(4)) {
       bool v = true;
       if (napi_get_value_bool(env, args[4], &v) != napi_ok) {
         delete ctx;
@@ -327,20 +426,8 @@ napi_value StartAsync(napi_env env, napi_callback_info info, bool is_merge, bool
     delete ctx;
     return nullptr;
   }
-  napi_value resource_name = nullptr;
-  napi_create_string_utf8(env, is_hls ? "ffmpegDownloadHls" : (is_merge ? "ffmpegMerge" : "ffmpegRemux"),
-                          NAPI_AUTO_LENGTH, &resource_name);
-  if (napi_create_async_work(env, nullptr, resource_name, ExecuteWork, CompleteWork,
-                             static_cast<void *>(ctx), &ctx->work) != napi_ok) {
-    delete ctx;
-    return nullptr;
-  }
-  if (napi_queue_async_work(env, ctx->work) != napi_ok) {
-    napi_delete_async_work(env, ctx->work);
-    delete ctx;
-    return nullptr;
-  }
-  return promise;
+  return LaunchAsyncWork(env, ctx, promise,
+      is_hls ? "ffmpegDownloadHls" : (is_merge ? "ffmpegMerge" : "ffmpegRemux"));
 }
 
 napi_value Remux(napi_env env, napi_callback_info info) {
@@ -401,9 +488,13 @@ napi_value DownloadAria2(napi_env env, napi_callback_info info) {
       napi_create_string_utf8(env, "aria2Progress", NAPI_AUTO_LENGTH, &resourceName);
       // 队列只留最新一条进度（maxQueueSize=1）：JS 线程忙时旧进度直接丢，
       // 进度只求最新值，不求每一条都送达。
-      if (napi_create_threadsafe_function(env, args[5], nullptr, resourceName,
-          1, 1, nullptr, nullptr, nullptr, ProgressCallJs,
-          &ctx->progressTsfn) != napi_ok) {
+      napi_status tsfnStatus = napi_create_threadsafe_function(env, args[5], nullptr,
+          resourceName, 1, 1, nullptr, nullptr, nullptr, ProgressCallJs,
+          &ctx->progressTsfn);
+      if (tsfnStatus != napi_ok) {
+        // 进度回调建不起来不挡下载，但留痕区分初始化失败与尚无进度
+        fprintf(stderr, "aria2 progress TSFN creation failed: status=%d\n",
+                static_cast<int>(tsfnStatus));
         ctx->progressTsfn = nullptr;
       }
     }
@@ -417,25 +508,7 @@ napi_value DownloadAria2(napi_env env, napi_callback_info info) {
     delete ctx;
     return nullptr;
   }
-  napi_value resource_name = nullptr;
-  napi_create_string_utf8(env, "aria2Download", NAPI_AUTO_LENGTH, &resource_name);
-  if (napi_create_async_work(env, nullptr, resource_name, ExecuteWork, CompleteWork,
-                             static_cast<void *>(ctx), &ctx->work) != napi_ok) {
-    if (ctx->progressTsfn) {
-      napi_release_threadsafe_function(ctx->progressTsfn, napi_tsfn_abort);
-    }
-    delete ctx;
-    return nullptr;
-  }
-  if (napi_queue_async_work(env, ctx->work) != napi_ok) {
-    if (ctx->progressTsfn) {
-      napi_release_threadsafe_function(ctx->progressTsfn, napi_tsfn_abort);
-    }
-    napi_delete_async_work(env, ctx->work);
-    delete ctx;
-    return nullptr;
-  }
-  return promise;
+  return LaunchAsyncWork(env, ctx, promise, "aria2Download");
 }
 
 /** r463：Aria2 单会话批量下载 downloadAria2Batch(urls, outs, headersArr, ranges, options, onProgress?, cancelKey?)，
@@ -457,27 +530,47 @@ napi_value DownloadAria2Batch(napi_env env, napi_callback_info info) {
   }
   AsyncCtx *ctx = new AsyncCtx();
   ctx->is_aria2_batch = true;
-  // 读一个字符串数组参数（元素必须是字符串）
-  auto readArray = [&](napi_value v, std::vector<std::string> &out) -> bool {
+  // 先校验四数组等长且不超业务上限，再 reserve/读取，防超大稀疏数组
+  // 触发巨额内存分配。元素读取按固定批次开/关 handle scope 控峰值。
+  const uint32_t kMaxBatchItems = 100000;
+  auto arrayLength = [&](napi_value v, uint32_t *len) -> bool {
     bool isArray = false;
-    if (napi_is_array(env, v, &isArray) != napi_ok || !isArray) {
-      return false;
-    }
-    uint32_t len = 0;
-    if (napi_get_array_length(env, v, &len) != napi_ok) {
-      return false;
-    }
-    out.reserve(len);
-    for (uint32_t i = 0; i < len; i++) {
-      napi_value el = nullptr;
-      if (napi_get_element(env, v, i, &el) != napi_ok) {
+    return napi_is_array(env, v, &isArray) == napi_ok && isArray &&
+        napi_get_array_length(env, v, len) == napi_ok;
+  };
+  uint32_t batchLen = 0;
+  uint32_t otherLen = 0;
+  if (!arrayLength(args[0], &batchLen) || batchLen == 0 || batchLen > kMaxBatchItems ||
+      !arrayLength(args[1], &otherLen) || otherLen != batchLen ||
+      !arrayLength(args[2], &otherLen) || otherLen != batchLen ||
+      !arrayLength(args[3], &otherLen) || otherLen != batchLen) {
+    delete ctx;
+    napi_throw_type_error(env, nullptr, "参数必须是四个等长的非空字符串数组 + 选项字符串");
+    return nullptr;
+  }
+  auto readArray = [&](napi_value v, std::vector<std::string> &out) -> bool {
+    out.reserve(batchLen);
+    const uint32_t kScopeBatch = 256;
+    for (uint32_t base = 0; base < batchLen; base += kScopeBatch) {
+      napi_handle_scope scope = nullptr;
+      if (napi_open_handle_scope(env, &scope) != napi_ok) {
         return false;
       }
-      std::string s;
-      if (!GetStringArg(env, el, s)) {
+      bool ok = true;
+      uint32_t limit = batchLen - base < kScopeBatch ? batchLen : base + kScopeBatch;
+      for (uint32_t i = base; i < limit; i++) {
+        napi_value el = nullptr;
+        std::string str;
+        if (napi_get_element(env, v, i, &el) != napi_ok || !GetStringArg(env, el, str)) {
+          ok = false;
+          break;
+        }
+        out.push_back(std::move(str));
+      }
+      napi_close_handle_scope(env, scope);
+      if (!ok) {
         return false;
       }
-      out.push_back(s);
     }
     return true;
   };
@@ -505,9 +598,12 @@ napi_value DownloadAria2Batch(napi_env env, napi_callback_info info) {
     if (napi_typeof(env, args[5], &argType) == napi_ok && argType == napi_function) {
       napi_value resourceName = nullptr;
       napi_create_string_utf8(env, "aria2BatchProgress", NAPI_AUTO_LENGTH, &resourceName);
-      if (napi_create_threadsafe_function(env, args[5], nullptr, resourceName,
-          1, 1, nullptr, nullptr, nullptr, BatchProgressCallJs,
-          &ctx->progressTsfn) != napi_ok) {
+      napi_status tsfnStatus = napi_create_threadsafe_function(env, args[5], nullptr,
+          resourceName, 1, 1, nullptr, nullptr, nullptr, BatchProgressCallJs,
+          &ctx->progressTsfn);
+      if (tsfnStatus != napi_ok) {
+        fprintf(stderr, "aria2 batch progress TSFN creation failed: status=%d\n",
+                static_cast<int>(tsfnStatus));
         ctx->progressTsfn = nullptr;
       }
     }
@@ -521,25 +617,7 @@ napi_value DownloadAria2Batch(napi_env env, napi_callback_info info) {
     delete ctx;
     return nullptr;
   }
-  napi_value resource_name = nullptr;
-  napi_create_string_utf8(env, "aria2DownloadBatch", NAPI_AUTO_LENGTH, &resource_name);
-  if (napi_create_async_work(env, nullptr, resource_name, ExecuteWork, CompleteWork,
-                             static_cast<void *>(ctx), &ctx->work) != napi_ok) {
-    if (ctx->progressTsfn) {
-      napi_release_threadsafe_function(ctx->progressTsfn, napi_tsfn_abort);
-    }
-    delete ctx;
-    return nullptr;
-  }
-  if (napi_queue_async_work(env, ctx->work) != napi_ok) {
-    if (ctx->progressTsfn) {
-      napi_release_threadsafe_function(ctx->progressTsfn, napi_tsfn_abort);
-    }
-    napi_delete_async_work(env, ctx->work);
-    delete ctx;
-    return nullptr;
-  }
-  return promise;
+  return LaunchAsyncWork(env, ctx, promise, "aria2DownloadBatch");
 }
 
 /** r456：按取消键中断在途 Aria2 下载 cancelAria2Download(cancelKey)，同步调用。

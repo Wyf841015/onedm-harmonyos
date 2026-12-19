@@ -155,8 +155,16 @@ export struct History {
         })
         .margin({ left: 16, right: 16, bottom: 8 })
 
+      this.buildHistoryContent(this.visibleEntries())
+    }.padding({ top: Immersive.statusBarHeightVp, bottom: Immersive.navBarHeightVp }).width('100%').height('100%').backgroundColor(Theme.background())
+  }
+
+  /** r751（审查表 History:170 ✅）：列表+空状态抽成 builder，visibleEntries
+   * 只算一次（旧写法 ForEach 与空状态判断各算一遍，重复复制排序截取） */
+  @Builder
+  private buildHistoryContent(visible: HistoryEntry[]) {
       List() {
-        ForEach(this.visibleEntries(), (e: HistoryEntry) => {
+        ForEach(visible, (e: HistoryEntry) => {
           // r284：HdsListItem 原生列表行（卡片内容走 entryCard，左滑走 entrySwipeOptions）；多选模式下不启用左滑
           HdsListItem({
             customItemBuilder: () => {
@@ -167,9 +175,8 @@ export struct History {
         })
       }.layoutWeight(1).width('100%').padding({ left: 16, right: 16 })
 
-      if (this.visibleEntries().length === 0) {
+      if (visible.length === 0) {
         Text('暂无历史记录').fontSize(14).fontColor(Theme.muted()).padding(16)
       }
-    }.padding({ top: Immersive.statusBarHeightVp, bottom: Immersive.navBarHeightVp }).width('100%').height('100%').backgroundColor(Theme.background())
   }
 }

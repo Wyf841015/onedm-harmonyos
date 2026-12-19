@@ -10,6 +10,8 @@ import UIAbility from '@ohos.app.ability.UIAbility';
 import AbilityConstant from '@ohos.app.ability.AbilityConstant';
 import { BusinessError } from '@ohos.base';
 import Want from '@ohos.app.ability.Want';
+import ConfigurationConstant from '@ohos.app.ability.ConfigurationConstant';
+import { Configuration } from '@ohos.app.ability.Configuration';
 import window from '@ohos.window';
 import webview from '@ohos.web.webview';
 import pasteboard from '@ohos.pasteboard';
@@ -37,7 +39,7 @@ import { LightSensor } from '../services/LightSensor';
 import { PublicDownloadDir } from '../services/PublicDownloadDir';
 import { MediaHelper } from '../services/MediaHelper';
 import { DownloadNotifier } from '../services/DownloadNotifier';
-import { logError, logInfo, logWarn, initLogger } from '../utils/Logger';
+import { logError, logInfo, logWarn, initLogger, redactUrlForLog } from '../utils/Logger';
 import { CrashRecorder } from '../utils/CrashRecorder';
 import { MountTrace } from '../utils/MountTrace';
 import { MediaConverter } from '../services/MediaConverter';
@@ -61,13 +63,14 @@ export default class EntryAbility extends UIAbility {
    * 时设置还没初始化，只能先存静态字段，onWindowStageCreate 里引擎就绪后再
    * 按智能下载开关分流；热启动（onNewWant）当场分流。 */
   static pendingSharedUrl: string = '';
+  static pendingMagnetUrl: string = '';
 
   /** r491：把分享链接暂存给首页消费（静态字段供冷启动兜底、AppStorage 供已
    * 运行的首页 Watch 立即反应，与 r382 通知点击同一套双路暂存） */
   private static stashSharedUrl(url: string): void {
     EntryAbility.pendingSharedUrl = url;
     AppStorage.setOrCreate<string>('sharedInUrl', url);
-    logInfo(`外部分享链接已暂存，待首页处理: ${url}`);
+    logInfo(`外部分享链接已暂存，待首页处理: ${redactUrlForLog(url)}`);
   }
 
   /**
@@ -96,10 +99,52 @@ export default class EntryAbility extends UIAbility {
     }
   }
 
+  private static handleMagnetUri(uri: string): void {
+    logInfo(`收到磁力链接: ${redactUrlForLog(uri)}`);
+    try {
+      const data: pasteboard.PasteData = pasteboard.createData(pasteboard.MIMETYPE_TEXT_PLAIN, uri);
+      pasteboard.getSystemPasteboard().setData(data);
+      promptAction.showToast({ message: '磁力链接需要 BT 下载，当前版本不支持；链接已复制到剪贴板' });
+    } catch (e) {
+      promptAction.showToast({ message: '磁力链接需要 BT 下载，当前版本不支持' });
+    }
+  }
+
+  /** magnet/idmtheme 统一 Want 路由（冷/热启动共用）；冷启动 magnet 暂存待窗口就绪后提示。 */
+  private static captureSpecialUri(want: Want, coldStart: boolean): boolean {
+    const uri: string = want.uri ?? '';
+    if (uri.startsWith('magnet:')) {
+      if (coldStart) {
+        EntryAbility.pendingMagnetUrl = uri;
+        logInfo(`冷启动收到磁力链接（待初始化后处理）: ${redactUrlForLog(uri)}`);
+      } else {
+        EntryAbility.handleMagnetUri(uri);
+      }
+      return true;
+    }
+    if (uri.startsWith('idmtheme://')) {
+      const id: string = uri.replace(/^idmtheme:\/\//, '').replace(/^theme\//, '').split('/')[0];
+      if (id.length > 0) {
+        EntryAbility.pendingThemeUrl = `https://www.apps2sd.info/theme/id/${id}`;
+        logInfo(`收到主题链接: ${redactUrlForLog(EntryAbility.pendingThemeUrl)}`);
+      }
+      return true;
+    }
+    return false;
+  }
+
+  onConfigurationUpdate(config: Configuration): void {
+    // r751：系统深浅登记进 Theme（'system' 模式时由它通知重画），
+    // 不再无条件 notifyThemeChanged
+    Theme.setSystemDark(
+      config.colorMode === ConfigurationConstant.ColorMode.COLOR_MODE_DARK);
+  }
+
   onCreate(want: Want, launchParam: AbilityConstant.LaunchParam): void {
     // r249：日志落盘最先初始化（定下落盘路径，把上次运行的日志读回内存），
     // 再注册崩溃监听——崩了重开，运行日志页里才能看到崩之前的行。
     initLogger(this.context);
+    logInfo(`[启动耗时] onCreate t=${Date.now()}`);
     // 崩溃记录：越早注册越好（第一个页面崩也能被记到），并把上次运行留下的崩溃记录
     // 倒进内存日志，打开“运行日志”页就能直接看到。
     CrashRecorder.init(this.context);
@@ -110,10 +155,11 @@ export default class EntryAbility extends UIAbility {
     // r491：冷启动被其他应用分享拉起时，启动 Want 里带着分享链接——此刻设置
     // 与引擎都没初始化，先存静态字段，onWindowStageCreate 里再分流（智能下载
     // 开 → 直接下载；关 → 暂存给首页走粘贴入口流）
-    const coldSharedUrl: string = EntryAbility.extractUrlFromWant(want);
+    const coldSpecial: boolean = EntryAbility.captureSpecialUri(want, true);
+    const coldSharedUrl: string = coldSpecial ? '' : EntryAbility.extractUrlFromWant(want);
     if (coldSharedUrl.length > 0) {
       EntryAbility.pendingSharedUrl = coldSharedUrl;
-      logInfo(`冷启动收到外部分享链接（待初始化后处理）: ${coldSharedUrl}`);
+      logInfo(`冷启动收到外部分享链接（待初始化后处理）: ${redactUrlForLog(coldSharedUrl)}`);
     }
     // r143 临时诊断：把上次挂载留下的里程碑倒进内存日志（闪退前走到了哪一步）
     MountTrace.init(this.context);
@@ -131,11 +177,19 @@ export default class EntryAbility extends UIAbility {
       // 挪到 loadContent 之后异步做 —— 启动页（startWindow）停留时间直接取决于这之前要等多久，
       // 少 await 10 个 preferences 读盘，冷启动能明显快一截。
       await SettingsStore.getInstance().init(this.context);
+      FilterSourceStore.getInstance().registerContext(this.context);
       // r370：把应用上下文交给 Theme 并按已持久化的 themeMode 设一次应用级
       // 颜色模式——HDS 原生组件（HdsTabs 悬浮底栏材质）与 sys.color 资源只认
       // 窗口颜色模式，此前从未传播、切深色后底栏仍浅色（见 Theme.applyColorMode
       // 注）。须在设置读盘之后、loadContent 之前，首帧即跟色；运行期切换由
       // Theme.notifyThemeChanged 漏斗续传。
+      // r751：首帧前登记系统深浅（只登记不通知，'system' 模式首帧即跟色）
+      try {
+        Theme.setSystemDark(this.context.config.colorMode ===
+          ConfigurationConstant.ColorMode.COLOR_MODE_DARK, false);
+      } catch (e) {
+        // 读不到配置就按浅色起步，onConfigurationUpdate 后续纠正
+      }
       Theme.setAppContext(this.context.getApplicationContext());
       // r153：应用级默认 UA 设成移动版。华为官方文档（metaViewport）：视口 meta 是否解析，
       // 取决于 UA 里有没有 Mobile 字段；之前只在 Web 挂载后才 setCustomUserAgent，
@@ -161,6 +215,11 @@ export default class EntryAbility extends UIAbility {
       // 供判读「CDP 连不上」是本进程端点没起来还是会话期问题。
       CdpFetcher.selfCheckDelayed();
       await DownloadEngine.getInstance().init(this.context);
+      if (EntryAbility.pendingMagnetUrl.length > 0) {
+        const magnetUri: string = EntryAbility.pendingMagnetUrl;
+        EntryAbility.pendingMagnetUrl = '';
+        EntryAbility.handleMagnetUri(magnetUri);
+      }
       // r491：冷启动分享链接在此分流（设置与引擎都已就绪）：智能下载开着走
       // 原有直接下载；关着暂存给首页走粘贴入口流（首页挂载后消费，清静态字段）
       if (EntryAbility.pendingSharedUrl.length > 0) {
@@ -170,7 +229,7 @@ export default class EntryAbility extends UIAbility {
           DownloadEngine.getInstance().addTask(coldUrl).then((task) => {
             return DownloadEngine.getInstance().startTask(task.id);
           }).then(() => {
-            logInfo(`智能下载已开始（冷启动分享）: ${coldUrl}`);
+            logInfo(`智能下载已开始（冷启动分享）: ${redactUrlForLog(coldUrl)}`);
           }).catch((e: Error) => {
             logError(`智能下载失败（冷启动分享）: ${e.message}`);
           });
@@ -209,6 +268,7 @@ export default class EntryAbility extends UIAbility {
     } catch (e) {
       logError(`初始化失败: ${(e as Error).message}`);
     }
+    logInfo(`[启动耗时] loadContent 前 t=${Date.now()}`);
     windowStage.loadContent('pages/MainTabs', (err: BusinessError) => {
       if (err) {
         // 系统有时给一个**没有 message、只有 code** 的错误对象：首页其实已经正常显示了，
@@ -232,39 +292,46 @@ export default class EntryAbility extends UIAbility {
     });
   }
 
-  /** 首帧之后才需要的初始化：全部异步串行跑，失败只记日志，不影响已经显示出来的首页 */
+  /** 首帧之后才需要的初始化：各服务隔离并行，单个失败不跳过其余（审查表 EntryAbility:240）。 */
   private async initDeferred(): Promise<void> {
-    try {
-      // r637：动态嗅探规则库——本地秒读（沙箱/rawfile/兜底）+ 后台异步热更新，不阻塞
-      SniffRuleManager.getInstance().init(this.context);
-      await AdBlocker.getInstance().init(this.context);
-      await PasswordStore.getInstance().init(this.context);
-      await CapturedLinksStore.getInstance().init(this.context);
-      await TaskMetricsStore.getInstance().init(this.context);
-      await BookmarkStore.getInstance().init(this.context);
-      await HistoryStore.getInstance().init(this.context);
-      await SiteSettingsStore.getInstance().init(this.context);
-      await FilterSourceStore.getInstance().init(this.context);
-      await UrlAppMappingStore.getInstance().init(this.context);
-      await ShortcutStore.getInstance().init(this.context);
-      await NotificationOptOutStore.getInstance().init(this.context);
-      await Scheduler.getInstance().init(this.context);
-      Scheduler.getInstance().startPolling();
-      // r494：一次性清理 r492/r493 实验功能留在设备上的登录会话 cookie
-      // （内部自带完成标记与异常吞没，跑过一次后每次启动直接跳过）
-      await LegacyCookieCleanup.runOnce(this.context);
-      // r634：存量去重——老版本把视频正本放公共下载目录、又登记相册，系统文件管理里
-      // 出现两个一样的视频。首帧后公共目录就绪，把这类已完成 mp4 的公共副本搬回沙箱、
-      // 删公共那份（相册那份保留）。内部 best-effort 且幂等，失败不影响启动。
-      DownloadEngine.getInstance().dedupeLegacyGalleryVideos().then((n: void): void => {
-        logInfo('存量相册视频去重检查完成');
-      }).catch((e: Error): void => {
-        logWarn(`存量相册视频去重异常（不影响使用）: ${e.message}`);
-      });
-      logInfo('后台初始化完成');
-    } catch (e) {
-      logError(`后台初始化失败: ${(e as Error).message}`);
-    }
+    const run = async (name: string, task: () => Promise<void>): Promise<void> => {
+      try {
+        await task();
+      } catch (e) {
+        logError(`后台初始化失败[${name}]: ${(e as Error).message}`);
+      }
+    };
+    const ctx: Context = this.context;
+    await Promise.all([
+      run('SniffRuleManager', async (): Promise<void> => { SniffRuleManager.getInstance().init(ctx); }),
+      run('AdBlocker', async (): Promise<void> => { await AdBlocker.getInstance().init(ctx); }),
+      run('PasswordStore', async (): Promise<void> => { await PasswordStore.getInstance().init(ctx); }),
+      run('CapturedLinksStore', async (): Promise<void> => { await CapturedLinksStore.getInstance().init(ctx); }),
+      run('TaskMetricsStore', async (): Promise<void> => { await TaskMetricsStore.getInstance().init(ctx); }),
+      run('BookmarkStore', async (): Promise<void> => { await BookmarkStore.getInstance().init(ctx); }),
+      run('HistoryStore', async (): Promise<void> => { await HistoryStore.getInstance().init(ctx); }),
+      run('SiteSettingsStore', async (): Promise<void> => { await SiteSettingsStore.getInstance().init(ctx); }),
+      // FilterSource 只登记 context、走空闲 30 秒懒加载（或首次拦截/
+      // 进规则页时 ensureLoaded 触发）；此处立即 ensureLoaded 会把
+      // 12MB 订阅解析+引擎重编压回启动期，懒加载形同虚设。
+      run('FilterSourceStore', async (): Promise<void> => {
+        FilterSourceStore.getInstance().registerContext(ctx);
+      }),
+      run('UrlAppMappingStore', async (): Promise<void> => { await UrlAppMappingStore.getInstance().init(ctx); }),
+      run('ShortcutStore', async (): Promise<void> => { await ShortcutStore.getInstance().init(ctx); }),
+      run('NotificationOptOutStore', async (): Promise<void> => { await NotificationOptOutStore.getInstance().init(ctx); }),
+      run('Scheduler', async (): Promise<void> => {
+        await Scheduler.getInstance().init(ctx);
+        Scheduler.getInstance().startPolling();
+      })
+    ]);
+    await run('LegacyCookieCleanup', async (): Promise<void> => { await LegacyCookieCleanup.runOnce(ctx); });
+    DownloadEngine.getInstance().dedupeLegacyGalleryVideos().then((): void => {
+      logInfo('存量相册视频去重检查完成');
+    }).catch((e: Error): void => {
+      logWarn(`存量相册视频去重异常（不影响使用）: ${e.message}`);
+    });
+    logInfo('后台初始化流程执行完成');
   }
 
   /**
@@ -272,50 +339,26 @@ export default class EntryAbility extends UIAbility {
    * 智能下载开启时，分享来的下载链接直接新建下载；否则只记日志。
    */
   onNewWant(want: Want): void {
-    // r382：通知点击（应用在后台时 WantAgent 拉回前台走这里）——先于一切 uri
-    // 路由暂存，首页 Watch 立即消费；命中就不再往下走
     if (EntryAbility.captureNotifyAction(want)) {
       return;
     }
-    const uri: string = want.uri ?? '';
-    // r192 M-69：magnet 深链——BT 已按用户要求排除，做不了磁力下载；只注册 scheme 接住链接，
-    // 告诉用户不支持、并把磁力链接复制到剪贴板（可粘贴到别的 BT 客户端），不要静默吞掉。
-    if (uri.startsWith('magnet:')) {
-      logInfo(`收到磁力链接: ${uri.substring(0, 80)}`);
-      try {
-        const data: pasteboard.PasteData = pasteboard.createData(pasteboard.MIMETYPE_TEXT_PLAIN, uri);
-        pasteboard.getSystemPasteboard().setData(data);
-        promptAction.showToast({ message: '磁力链接需要 BT 下载，当前版本不支持；链接已复制到剪贴板' });
-      } catch (e) {
-        promptAction.showToast({ message: '磁力链接需要 BT 下载，当前版本不支持' });
-      }
-      return;
-    }
-    // idmtheme 主题链接：记下来，由首页跳去主题预览页
-    if (uri.startsWith('idmtheme://')) {
-      const id: string = uri.replace(/^idmtheme:\/\//, '').replace(/^theme\//, '').split('/')[0];
-      if (id.length > 0) {
-        EntryAbility.pendingThemeUrl = `https://www.apps2sd.info/theme/id/${id}`;
-        logInfo(`收到主题链接: ${EntryAbility.pendingThemeUrl}`);
-      }
+    if (EntryAbility.captureSpecialUri(want, false)) {
       return;
     }
     const url: string = EntryAbility.extractUrlFromWant(want);
     if (url.length === 0) {
       return;
     }
-    logInfo(`收到外部链接: ${url}`);
+    logInfo(`收到外部链接: ${redactUrlForLog(url)}`);
     const settings: SettingsStore = SettingsStore.getInstance();
     if (!settings.smartDownload) {
-      // r491：智能下载关着不再静默吞掉——暂存给首页，走与 + 号粘贴相同的
-      // 入口流（平台链接解析弹窗 / 直链新建确认 / 普通网页嗅探）
       EntryAbility.stashSharedUrl(url);
       return;
     }
     DownloadEngine.getInstance().addTask(url).then((task) => {
       return DownloadEngine.getInstance().startTask(task.id);
     }).then(() => {
-      logInfo(`智能下载已开始: ${url}`);
+      logInfo(`智能下载已开始: ${redactUrlForLog(url)}`);
     }).catch((e: Error) => {
       logError(`智能下载失败: ${e.message}`);
     });

@@ -28,8 +28,10 @@ export interface NetworkFilter {
   pattern: string;
   /** 是否 /正则/ 规则 */
   isRegex: boolean;
-  /** 编译后的正则（简单域名规则为 null，走 host + 路径前缀比） */
+  /** 编译后的正则（简单域名规则为 null，走 host + 路径前缀比；快照恢复时懒编译） */
   regex: RegExp | null;
+  /** 正则源码（regex 的可序列化形，编译缓存快照用） */
+  regexSource: string;
   /** 简单域名规则：||域名^ 或 ||域名/路径，无通配符/分隔符/锚点 */
   simpleDomain: string;
   /** 简单域名规则的路径前缀（'' 表示只拦域名本身） */
@@ -126,19 +128,35 @@ export function parseNetworkFilter(line: string): NetworkFilter | null {
   if (s.length === 0) {
     return null;
   }
-  // 切 $ 选项：正则 /.../ 里的 $ 是正文的一部分，选项在闭合 / 之后
+  // 切 $ 选项：/正则/ 的闭合 / 须未转义、不在字符类内，且后接 $ 选项或行尾；
+  // /ads/banner.js 这类普通路径规则找不到合法闭合，按普通模式处理
   let pattern: string = s;
   let optionsPart: string = '';
+  let regexClose: number = -1;
   if (s.startsWith('/')) {
-    const close: number = s.indexOf('/', 1);
-    if (close > 0) {
-      pattern = s.substring(0, close + 1);
-      const rest: string = s.substring(close + 1);
-      if (rest.startsWith('$')) {
-        optionsPart = rest.substring(1);
-      } else if (rest.length > 0) {
-        return null;
+    let escaped: boolean = false;
+    let inClass: boolean = false;
+    for (let i: number = 1; i < s.length; i++) {
+      const ch: string = s.charAt(i);
+      if (escaped) {
+        escaped = false;
+      } else if (ch === '\\') {
+        escaped = true;
+      } else if (ch === '[') {
+        inClass = true;
+      } else if (ch === ']') {
+        inClass = false;
+      } else if (ch === '/' && !inClass &&
+        (i === s.length - 1 || s.charAt(i + 1) === '$')) {
+        regexClose = i;
+        break;
       }
+    }
+  }
+  if (regexClose > 0) {
+    pattern = s.substring(0, regexClose + 1);
+    if (regexClose + 1 < s.length) {
+      optionsPart = s.substring(regexClose + 2);
     }
   } else {
     const dollar: number = s.indexOf('$');
@@ -152,11 +170,12 @@ export function parseNetworkFilter(line: string): NetworkFilter | null {
   }
   const f: NetworkFilter = {
     raw: line.trim(), isException, pattern: '', isRegex: false, regex: null,
-    simpleDomain: '', simplePath: '', anchorDomain: '', mustContain: '',
-    domains: [], notDomains: [], thirdParty: null, types: [], notTypes: [],
-    redirect: '', isDocument: false, isPopup: false
+    regexSource: '', simpleDomain: '', simplePath: '', anchorDomain: '',
+    mustContain: '', domains: [], notDomains: [], thirdParty: null, types: [],
+    notTypes: [], redirect: '', isDocument: false, isPopup: false
   };
-  // 解析 $ 选项
+  // 解析 $ 选项：不支持且影响匹配/处置语义的选项（badfilter、removeparam、
+  // csp= 等）整条拒绝，不退化为普通拦截规则误拦
   if (optionsPart.length > 0) {
     const opts: string[] = optionsPart.split(',');
     for (const rawOpt of opts) {
@@ -168,7 +187,7 @@ export function parseNetworkFilter(line: string): NetworkFilter | null {
         const list: string[] = opt.substring('domain='.length).split('|');
         for (const d of list) {
           const dd: string = d.trim();
-          if (dd.length === 0) {
+          if (dd.length === 0 || dd === '~') {
             continue;
           }
           if (dd.startsWith('~')) {
@@ -178,30 +197,44 @@ export function parseNetworkFilter(line: string): NetworkFilter | null {
           }
         }
       } else if (opt === 'third-party') {
+        if (f.thirdParty === false) {
+          return null;
+        }
         f.thirdParty = true;
       } else if (opt === '~third-party' || opt === 'first-party') {
+        if (f.thirdParty === true) {
+          return null;
+        }
         f.thirdParty = false;
       } else if (opt.startsWith('redirect=')) {
         f.redirect = opt.substring('redirect='.length).trim();
-      } else if (opt === 'document') {
-        f.isDocument = true;
-      } else if (opt === 'popup') {
-        f.isPopup = true;
+        if (f.redirect.length === 0) {
+          return null;
+        }
+      } else if (opt === 'document' || opt === 'popup') {
+        // document/popup 纳入统一 types 匹配（多类型组合按 types 语义）
+        if (opt === 'document') {
+          f.isDocument = true;
+        } else {
+          f.isPopup = true;
+        }
+        f.types.push(opt);
       } else if (opt.startsWith('~') && (ALL_TYPES as string[]).includes(opt.substring(1))) {
         f.notTypes.push(opt.substring(1));
       } else if ((ALL_TYPES as string[]).includes(opt)) {
         f.types.push(opt);
+      } else {
+        return null;
       }
-      // 其余选项（csp=、important、match-case、badfilter 等）暂不支持，忽略
     }
   }
   // 解析模式
-  if (pattern.startsWith('/') && pattern.endsWith('/') && pattern.length >= 2) {
-    // /正则/ 规则
+  if (regexClose > 0) {
     f.isRegex = true;
     f.pattern = pattern;
+    f.regexSource = pattern.substring(1, pattern.length - 1);
     try {
-      f.regex = new RegExp(pattern.substring(1, pattern.length - 1), 'i');
+      f.regex = new RegExp(f.regexSource, 'i');
     } catch (e) {
       return null;
     }
@@ -224,14 +257,19 @@ export function parseNetworkFilter(line: string): NetworkFilter | null {
     p = p.substring(0, p.length - 1);
   }
   f.pattern = p;
-  // 锚点域名（索引用）：|| 后到第一个 / * ^ 为止的那段
+  // 锚点域名（索引用）：|| 后到第一个 / ^ 为止；域名内含通配符时不建
+  // 残缺索引键（ads*.example.com 查不到），改走通用规则集
   if (domainAnchor) {
-    const end: number = p.search(/[\/\*\^]/);
-    f.anchorDomain = end >= 0 ? p.substring(0, end) : p;
+    const endIdx: number = p.search(/[\/\^]/);
+    const candidate: string = endIdx >= 0 ? p.substring(0, endIdx) : p;
+    if (!candidate.includes('*')) {
+      f.anchorDomain = candidate;
+    }
   }
-  // 简单域名规则：||域名^ 或 ||域名/路径，无通配符/分隔符/锚点之外的结构
+  // 简单域名规则：||域名^ 或 ||域名/路径，无通配符/分隔符；带右锚点
+  // 时禁用快速路径（startsWith 会误拦更长路径），走正则严格匹配
   const hasWildcard: boolean = p.includes('*') || p.includes('^');
-  if (domainAnchor && !hasWildcard && f.anchorDomain.length > 0) {
+  if (domainAnchor && !hasWildcard && !rightAnchor && f.anchorDomain.length > 0) {
     f.simpleDomain = f.anchorDomain;
     const slash: number = p.indexOf('/');
     f.simplePath = slash >= 0 ? p.substring(slash) : '';
@@ -241,13 +279,14 @@ export function parseNetworkFilter(line: string): NetworkFilter | null {
   // 通用规则：转正则
   let src: string = patternToRegexSource(p);
   if (domainAnchor) {
-    src = `^[a-zA-Z][a-zA-Z0-9+.-]*://(?:[^/]*\\.)?` + src;
+    src = `^[a-zA-Z][a-zA-Z0-9+.-]*://(?:[^/]*\.)?` + src;
   } else if (leftAnchor) {
     src = '^' + src;
   }
   if (rightAnchor) {
     src = src + '$';
   }
+  f.regexSource = src;
   try {
     f.regex = new RegExp(src, 'i');
   } catch (e) {
@@ -281,13 +320,43 @@ export function extractCosmeticSelectors(text: string): string[] {
   return out;
 }
 
-/** host 的可注册域名（example.com） */
+/** 常见二级公共后缀（co.uk/com.cn 等）：可注册域名要多取一段 */
+const COMMON_SECOND_LEVEL_SUFFIXES: string[] = [
+  'co.uk', 'org.uk', 'ac.uk', 'gov.uk', 'net.uk', 'me.uk',
+  'sch.uk', 'com.cn', 'net.cn', 'org.cn', 'gov.cn', 'edu.cn',
+  'ac.cn', 'com.au', 'net.au', 'org.au', 'edu.au', 'gov.au',
+  'id.au', 'co.jp', 'ne.jp', 'or.jp', 'ac.jp', 'go.jp',
+  'co.kr', 'ne.kr', 'or.kr', 'ac.kr', 'go.kr', 'com.tw',
+  'net.tw', 'org.tw', 'edu.tw', 'gov.tw', 'com.hk', 'net.hk',
+  'org.hk', 'edu.hk', 'gov.hk', 'com.br', 'net.br', 'org.br',
+  'gov.br', 'com.sg', 'net.sg', 'org.sg', 'edu.sg', 'gov.sg',
+  'co.in', 'net.in', 'org.in', 'ac.in', 'gov.in', 'com.mx',
+  'net.mx', 'org.mx', 'edu.mx', 'gob.mx', 'co.nz', 'net.nz',
+  'org.nz', 'ac.nz', 'govt.nz', 'co.za', 'net.za', 'org.za',
+  'ac.za', 'gov.za', 'com.my', 'net.my', 'org.my', 'edu.my',
+  'gov.my', 'com.tr', 'net.tr', 'org.tr', 'edu.tr', 'gov.tr'
+];
+
+/**
+ * host 的可注册域名：二级公共后缀（a.co.uk）多取一段、IPv4 按完整地址，
+ * 避免 a.co.uk/b.co.uk 或末两段相同的 IPv4 被判第一方。
+ * 与 UrlUtils.registrableDomain 同口径（那边另含托管平台后缀）。
+ */
 function registrableOf(host: string): string {
-  const parts: string[] = (host ?? '').toLowerCase().split('.').filter((p: string) => p.length > 0);
+  const parts: string[] = (host ?? '').toLowerCase().split('.')
+    .filter((p: string) => p.length > 0);
   if (parts.length <= 2) {
     return parts.join('.');
   }
-  return parts.slice(-2).join('.');
+  if (parts.length === 4 &&
+    parts.every((p: string) => /^[0-9]{1,3}$/.test(p) && Number(p) <= 255)) {
+    return host;
+  }
+  const lastTwo: string = parts.slice(-2).join('.');
+  if (COMMON_SECOND_LEVEL_SUFFIXES.indexOf(lastTwo) >= 0) {
+    return parts.slice(-3).join('.');
+  }
+  return lastTwo;
 }
 
 function hostOf(url: string): string {
@@ -312,8 +381,10 @@ function domainMatches(host: string, d: string): boolean {
 export class FilterEngine {
   /** ||域名^ 规则按锚点域名索引 */
   private byDomain: Map<string, NetworkFilter[]> = new Map<string, NetworkFilter[]>();
-  /** 其余通用规则 */
+  /** 其余通用规则（mustContain 不足 4 字符、无 gram 索引的） */
   private generic: NetworkFilter[] = [];
+  /** 通用规则按 mustContain 前 4 字符（gram）索引，匹配时只查 URL 里出现的 gram */
+  private genericByGram: Map<string, NetworkFilter[]> = new Map<string, NetworkFilter[]>();
   /** 规则总数 */
   ruleCount: number = 0;
 
@@ -321,25 +392,45 @@ export class FilterEngine {
   clear(): void {
     this.byDomain.clear();
     this.generic = [];
+    this.genericByGram.clear();
     this.ruleCount = 0;
+  }
+
+  /** 全部规则（编译缓存快照序列化用） */
+  allRules(): NetworkFilter[] {
+    const out: NetworkFilter[] = [];
+    this.byDomain.forEach((arr: NetworkFilter[]) => {
+      for (const r of arr) {
+        out.push(r);
+      }
+    });
+    this.genericByGram.forEach((arr: NetworkFilter[]) => {
+      for (const r of arr) {
+        out.push(r);
+      }
+    });
+    for (const r of this.generic) {
+      out.push(r);
+    }
+    return out;
   }
 
   /** 加入一批已解析规则 */
   addRules(rules: NetworkFilter[]): void {
     for (const r of rules) {
-      if (r.anchorDomain.length > 0 && r.regex === null) {
-        // 简单域名规则也进索引（simpleDomain == anchorDomain）
+      if (r.anchorDomain.length > 0 && !r.anchorDomain.includes('*')) {
         let arr: NetworkFilter[] | undefined = this.byDomain.get(r.anchorDomain);
         if (!arr) {
           arr = [];
           this.byDomain.set(r.anchorDomain, arr);
         }
         arr.push(r);
-      } else if (r.anchorDomain.length > 0) {
-        let arr: NetworkFilter[] | undefined = this.byDomain.get(r.anchorDomain);
+      } else if (r.mustContain.length >= 4) {
+        const gram: string = r.mustContain.substring(0, 4);
+        let arr: NetworkFilter[] | undefined = this.genericByGram.get(gram);
         if (!arr) {
           arr = [];
-          this.byDomain.set(r.anchorDomain, arr);
+          this.genericByGram.set(gram, arr);
         }
         arr.push(r);
       } else {
@@ -409,9 +500,17 @@ export class FilterEngine {
       const path: string = afterHost >= 0 ? url.substring(afterHost) : '/';
       return path.toLowerCase().startsWith(f.simplePath);
     }
-    if (f.regex) {
+    if (f.regexSource.length > 0) {
       if (f.mustContain.length > 0 && !url.toLowerCase().includes(f.mustContain)) {
         return false;
+      }
+      if (!f.regex) {
+        // 快照恢复的规则 regex 为空，首次命中候选时才编译
+        try {
+          f.regex = new RegExp(f.regexSource, 'i');
+        } catch (e) {
+          return false;
+        }
       }
       return f.regex.test(url);
     }
@@ -448,6 +547,22 @@ export class FilterEngine {
     }
     for (const r of this.generic) {
       candidates.push(r);
+    }
+    // gram 索引的通用规则：只取 URL（小写）里实际出现的 4-gram 对应规则
+    const lowerUrl: string = requestUrl.toLowerCase();
+    const seenGrams: Set<string> = new Set<string>();
+    for (let i: number = 0; i + 4 <= lowerUrl.length; i++) {
+      const gram: string = lowerUrl.substring(i, i + 4);
+      if (seenGrams.has(gram)) {
+        continue;
+      }
+      seenGrams.add(gram);
+      const arr: NetworkFilter[] | undefined = this.genericByGram.get(gram);
+      if (arr) {
+        for (const r of arr) {
+          candidates.push(r);
+        }
+      }
     }
     let blocked: NetworkFilter | null = null;
     for (const f of candidates) {
@@ -507,9 +622,24 @@ export class RedirectResources {
    * 名字按 uBlock 的 redirect 资源名归一化（去 .js 后缀、去下划线/连字符差异）。
    */
   static resolve(name: string): [ArrayBuffer, string] | null {
-    const n: string = name.toLowerCase().replace(/[-_]/g, '').replace(/\.js$/, '').replace(/\.css$/, '')
+    const n: string = name.toLowerCase().replace(/[-_]/g, '');
+    // 先按完整资源名映射（noop.css→noopcss、1x1.png→1x1png），
+    // 不提前删扩展名把 noop.css/noop.html 都压成 noop 返回 JS
+    const full: string = n.replace(/\.(js|css|txt|html|xml|gif|png|mp3|mp4)$/, '$1');
+    const hit: [ArrayBuffer, string] | null = RedirectResources.resolveAlias(full);
+    if (hit) {
+      return hit;
+    }
+    const stripped: string = n.replace(/\.js$/, '').replace(/\.css$/, '')
       .replace(/\.txt$/, '').replace(/\.html$/, '').replace(/\.xml$/, '').replace(/\.gif$/, '')
       .replace(/\.png$/, '').replace(/\.mp3$/, '').replace(/\.mp4$/, '');
+    if (stripped !== full) {
+      return RedirectResources.resolveAlias(stripped);
+    }
+    return null;
+  }
+
+  private static resolveAlias(n: string): [ArrayBuffer, string] | null {
     // 空脚本 / 空样式 / 空文本 / 空页面
     if (n === 'noop' || n === 'noopjs' || n === 'empty' || n === 'blank') {
       return [RedirectResources.textBuffer(''), 'text/javascript'];
@@ -568,5 +698,109 @@ export class RedirectResources {
       return [RedirectResources.textBuffer('<?xml version="1.0" encoding="UTF-8"?>'), 'text/xml'];
     }
     return null;
+  }
+}
+
+/** 快照字段编码：含 %/Tab/换行才 encodeURIComponent，孤代理等异常退 %uXXXX */
+function snapEnc(value: string): string {
+  if (!value.includes('%') && !value.includes('\t') && !value.includes('\n')) {
+    return value;
+  }
+  try {
+    return encodeURIComponent(value);
+  } catch (e) {
+    let out: string = '';
+    for (let i: number = 0; i < value.length; i++) {
+      out += '%u' + ('0000' + value.charCodeAt(i).toString(16)).slice(-4);
+    }
+    return out;
+  }
+}
+
+function snapDec(value: string): string {
+  if (!value.includes('%')) {
+    return value;
+  }
+  if (value.includes('%u')) {
+    let out: string = '';
+    let i: number = 0;
+    while (i < value.length) {
+      if (value.substring(i, i + 2) === '%u' && i + 6 <= value.length) {
+        out += String.fromCharCode(parseInt(value.substring(i + 2, i + 6), 16));
+        i += 6;
+      } else {
+        out += value.charAt(i);
+        i++;
+      }
+    }
+    return out;
+  }
+  try {
+    return decodeURIComponent(value);
+  } catch (e) {
+    return value;
+  }
+}
+
+function snapArr(values: string[]): string {
+  return values.map((v: string) => snapEnc(v)).join(',');
+}
+
+function snapUnarr(value: string): string[] {
+  if (value.length === 0) {
+    return [];
+  }
+  return value.split(',').map((v: string) => snapDec(v));
+}
+
+/**
+ * 过滤引擎编译缓存快照：一条规则一行、Tab 分隔 12 字段
+ * （flags/simpleDomain/simplePath/anchorDomain/mustContain/regexSource/
+ * redirect/domains/notDomains/types/notTypes/thirdPartyCode）。
+ * regex 不序列化，恢复后 patternOk 懒编译；raw/pattern 不保存（匹配不用）。
+ */
+export class FilterEngineSnapshot {
+  static lineOf(f: NetworkFilter): string {
+    const flags: number = (f.isException ? 1 : 0) | (f.isRegex ? 2 : 0) |
+      (f.isDocument ? 4 : 0) | (f.isPopup ? 8 : 0);
+    const thirdPartyCode: number = f.thirdParty === null ? -1 : (f.thirdParty ? 1 : 0);
+    const fields: string[] = [
+      flags.toString(), snapEnc(f.simpleDomain), snapEnc(f.simplePath),
+      snapEnc(f.anchorDomain), snapEnc(f.mustContain), snapEnc(f.regexSource),
+      snapEnc(f.redirect), snapArr(f.domains), snapArr(f.notDomains),
+      snapArr(f.types), snapArr(f.notTypes), thirdPartyCode.toString()
+    ];
+    return fields.join('\t');
+  }
+
+  static parseLine(line: string): NetworkFilter | null {
+    const fields: string[] = line.split('\t');
+    if (fields.length !== 12) {
+      return null;
+    }
+    const flags: number = parseInt(fields[0], 10);
+    const thirdPartyCode: number = parseInt(fields[11], 10);
+    if (isNaN(flags) || isNaN(thirdPartyCode)) {
+      return null;
+    }
+    return {
+      raw: '', isException: (flags & 1) !== 0, pattern: '',
+      isRegex: (flags & 2) !== 0, regex: null, regexSource: snapDec(fields[5]),
+      simpleDomain: snapDec(fields[1]), simplePath: snapDec(fields[2]),
+      anchorDomain: snapDec(fields[3]), mustContain: snapDec(fields[4]),
+      domains: snapUnarr(fields[7]), notDomains: snapUnarr(fields[8]),
+      thirdParty: thirdPartyCode < 0 ? null : thirdPartyCode === 1,
+      types: snapUnarr(fields[9]), notTypes: snapUnarr(fields[10]),
+      redirect: snapDec(fields[6]), isDocument: (flags & 4) !== 0,
+      isPopup: (flags & 8) !== 0
+    };
+  }
+
+  static serialize(engine: FilterEngine): string {
+    const lines: string[] = [];
+    for (const f of engine.allRules()) {
+      lines.push(FilterEngineSnapshot.lineOf(f));
+    }
+    return lines.join('\n');
   }
 }

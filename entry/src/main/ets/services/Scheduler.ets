@@ -120,14 +120,15 @@ export class Scheduler {
 
   /** 新建一条定时任务 */
   async addTask(url: string, fileName: string, runAt: number, repeat: string = 'once'): Promise<ScheduledTask> {
-    // r692子任务C C-H29/C-H30：等待初始化，读取失败时仅返回游离任务
+    // r692子任务C C-H29/C-H30：等待初始化；r751：读取失败时抛错，
+    // 不再返回没落盘的游离任务让调用方误以为创建成功
     if (!this.loaded && this.initPromise) {
       await this.initPromise;
     }
-    const task: ScheduledTask = new ScheduledTask(url, fileName, runAt, repeat);
     if (!this.loaded) {
-      return task;
+      throw new Error('定时任务尚未加载成功，无法创建任务');
     }
+    const task: ScheduledTask = new ScheduledTask(url, fileName, runAt, repeat);
     this.tasks.push(task);
     await this.save();
     return task;
@@ -211,24 +212,38 @@ export class Scheduler {
         }
       }
       if (dueNow.length > 0) {
-        const snapshot: ScheduledTask[] = this.tasks;
+        // r751：记下每条原 pending，落库失败按 id 回滚（await 期间
+        // 队列可能被增删，按当前 tasks 逐条恢复而非整表快照）
+        const pendingBefore: Map<string, boolean> = new Map<string, boolean>();
         for (const task of dueNow) {
+          pendingBefore.set(task.id, task.pending);
           task.pending = true;
         }
         try {
           await this.save();
         } catch (e) {
-          // 落库失败回滚内存标记，本轮不触发，下轮再试
-          for (const task of dueNow) {
-            task.pending = false;
+          for (const task of this.tasks) {
+            const before: boolean | undefined = pendingBefore.get(task.id);
+            if (before !== undefined) {
+              task.pending = before;
+            }
           }
-          this.tasks = snapshot;
           throw e instanceof Error ? e : new Error(`${e}`);
         }
       }
       for (const task of dueNow) {
+        // r751：派发前复查——标记 pending 落库期间任务可能已被删除/禁用
+        const current: ScheduledTask | undefined =
+          this.tasks.find((t) => t.id === task.id);
+        if (!current || !current.enabled) {
+          logInfo(`定时任务已删除或禁用，跳过派发: ${task.url}`);
+          continue;
+        }
+        let dispatched: boolean = false;
+        let removedOnce: boolean = false;
         try {
           const dl = await engine.addTask(task.url, task.fileName);
+          dispatched = true;
           engine.startTask(dl.id).catch((e: Error) => {
             logWarn(`定时任务下载失败: ${e.message}`);
           });
@@ -245,15 +260,31 @@ export class Scheduler {
             task.runAt = nextAt;
             task.pending = false;
           } else {
+            const beforeLen: number = this.tasks.length;
             this.tasks = this.tasks.filter((t) => t.id !== task.id);
+            removedOnce = this.tasks.length < beforeLen;
           }
           await this.save();
         } catch (e) {
-          // 建任务/确认落库失败：保留 pending，下轮重试同一条（不重复追加）；
-          // once 已从内存移除但落库失败时放回，避免本会话内丢失
-          task.pending = true;
-          if (!this.tasks.some((t) => t.id === task.id)) {
+          if (dispatched) {
+            // r751：下载已派发、只是确认落库失败——本轮不重复派发，
+            // prefs 里 pending 仍在，重启后靠它重试
+            logWarn(`定时任务已派发但确认落库失败（本轮不重复派发）: ${task.url}: ${(e as Error).message}`);
+            continue;
+          }
+          // 建任务失败：保留 pending，下轮重试同一条（不重复追加）；
+          // once 已从内存移除但落库失败时放回，避免本会话内丢失；
+          // 任务已被用户删除则不再恢复
+          const still: ScheduledTask | undefined =
+            this.tasks.find((t) => t.id === task.id);
+          if (removedOnce && still === undefined) {
+            task.pending = true;
             this.tasks.push(task);
+          } else if (still !== undefined) {
+            still.pending = true;
+          } else {
+            logInfo(`定时任务已删除，不再恢复: ${task.url}`);
+            continue;
           }
           logWarn(`定时任务启动失败（保留待执行，下轮重试）: ${(e as Error).message}`);
         }

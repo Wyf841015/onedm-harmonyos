@@ -107,9 +107,9 @@ export async function download(url: string, outPath: string,
   onProgress?: Aria2ProgressCallback, cancelKey?: string,
   onSessionWait?: Aria2SessionWaitCallback, perTaskLimitKBps?: number,
   parallelSmallStream?: boolean, fastTimeout?: boolean,
-  resumePartial?: boolean): Promise<void> {
+  resumePartial?: boolean, singleConnection?: boolean): Promise<void> {
   await downloadOrThrow(url, outPath, headers, range, onProgress, cancelKey, onSessionWait,
-    perTaskLimitKBps, parallelSmallStream, fastTimeout, resumePartial);
+    perTaskLimitKBps, parallelSmallStream, fastTimeout, resumePartial, singleConnection);
 }
 
 /** r639：直链断点续传选项。native 会话默认 allow-overwrite=true：暂停时
@@ -118,6 +118,19 @@ export async function download(url: string, outPath: string,
  * resumePartial 时强制 continue=true + allow-overwrite=false（无控制文件
  * 也按已有字节 Range 续），并 auto-save-interval=5 周期落控制文件，
  * 暂停强摘前大概率已有 direct.tmp.aria2。仅直链传 true，HLS 分片不传。 */
+/** 非视频直链单连接：签名文件 CDN 对多连接 Range 不友好（真机 .hap
+ * 29.7MB 两次都在约 11.6MB 被截断且 aria2 误判完成），split=1 单连接
+ * 顺序下，半成品是连续前缀、截断后可原生 Range 追加补齐。 */
+function optionsWithSingleConnection(base: string): string {
+  return base.split('\n').map((line: string): string => {
+    if (line.startsWith('split=')) { return 'split=1'; }
+    if (line.startsWith('max-connection-per-server=')) {
+      return 'max-connection-per-server=1';
+    }
+    return line;
+  }).join('\n');
+}
+
 function optionsWithResumePartial(base: string): string {
   const lines: string[] = base.split('\n').filter((l: string): boolean =>
     !l.startsWith('continue=') && !l.startsWith('allow-overwrite=') &&
@@ -280,37 +293,12 @@ export function isAria2Cancelled(e: Object | string): boolean {
 }
 
 /**
- * r250：下载失败时，把 native 侧留下的 aria2 日志尾部（约 2KB）记进运行日志，再删掉
- * 日志文件。native 侧失败时不删日志（成功时才删），所以这里能读到 Aria2 底层
- * 的失败原文；下次用户发来的日志里直接有真原因，不用再猜。读不到/删不掉都不阻塞。
- * r462：native 侧日志名随 r461 回滚恢复同目录固定名 aria2.log（见 aria2_bridge.cpp），
- * 这里拼回固定名；串行下载下同目录同时只有一个日志，无互串问题。
+ * 审查表 aria2_bridge:628 闭环：native 日志已改应用私有目录唯一临时文件，
+ * 失败原因由 native 抠进错误信息后自删。ArkTS 不再拼下载目录固定名 aria2.log
+ * 读取/删除，避免误删用户同名文件；本函数保留为空操作兼容既有调用点。
  */
 function dumpAria2LogTail(outPath: string): void {
-  const slash: number = outPath.lastIndexOf('/');
-  const dir: string = slash > 0 ? outPath.substring(0, slash) : '.';
-  const logPath: string = dir + '/aria2.log';
-  try {
-    const text: string = fs.readTextSync(logPath);
-    if (text.length > 0) {
-      const tail: string = text.length > 2048 ? text.substring(text.length - 2048) : text;
-      const lines: string[] = tail.split('\n')
-        .map((l: string): string => l.trim())
-        .filter((l: string): boolean => l.length > 0);
-      const kept: string[] = lines.slice(Math.max(0, lines.length - 5));
-      for (const line of kept) {
-        const shown: string = line.length > 200 ? '...' + line.substring(line.length - 197) : line;
-        logWarn('Aria2 日志: ' + shown);
-      }
-    }
-  } catch (e) {
-    // 读不到（文件不存在/已被删）也不阻塞
-  }
-  try {
-    fs.unlinkSync(logPath);
-  } catch (e) {
-    // 删不掉也不阻塞
-  }
+  void outPath;
 }
 
 /** 调 native 下载；失败时先把 aria2 日志尾部记进运行日志、删掉日志文件，再把原错抛回。 */
@@ -319,7 +307,7 @@ async function downloadOrThrow(url: string, outPath: string,
   onProgress?: Aria2ProgressCallback, cancelKey?: string,
   onSessionWait?: Aria2SessionWaitCallback, perTaskLimitKBps?: number,
   parallelSmallStream?: boolean, fastTimeout?: boolean,
-  resumePartial?: boolean): Promise<void> {
+  resumePartial?: boolean, singleConnection?: boolean): Promise<void> {
   // r473：占用记账——本调用在途期间计数在册（fetchArrayBuffer/fetchBytes
   // 也经此路，一并计入占用，但它们不带等待回调、不报等待）。
   const track: Aria2SessionTrack = aria2SessionEnter(onSessionWait);
@@ -361,6 +349,9 @@ async function downloadOrThrow(url: string, outPath: string,
     }
     if (resumePartial) {
       options = optionsWithResumePartial(options);
+    }
+    if (singleConnection) {
+      options = optionsWithSingleConnection(options);
     }
     if (forceIPv4) {
       logInfo('Aria2 对该任务强制 IPv4（googlevideo 出口 IPv6 被封，r599）');

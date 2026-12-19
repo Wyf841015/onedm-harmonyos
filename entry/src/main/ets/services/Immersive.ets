@@ -33,6 +33,8 @@ export class Immersive {
   static navSource: string = '无';
   /** avoidAreaChange 回调（存下来，解绑时用） */
   private static avoidAreaCallback: (() => void) | null = null;
+  /** 实际生效的全屏状态（量不到退回普通布局/关闭沉浸时为 false，避让区监听据此清零） */
+  private static immersiveActive: boolean = false;
 
   /** 把避让区高度写进 AppStorage（各页面用 @StorageProp 读，横竖屏切换自动刷新）；静态字段同步保留 */
   static syncToAppStorage(topVp: number, bottomVp: number): void {
@@ -80,7 +82,19 @@ export class Immersive {
         return; // 已监听过，不重复注册
       }
       Immersive.avoidAreaCallback = () => {
+        if (!Immersive.immersiveActive) {
+          Immersive.statusBarHeightVp = 0;
+          Immersive.navBarHeightVp = 0;
+          Immersive.syncToAppStorage(0, 0);
+          return;
+        }
         Immersive.measureAvoidArea(context).then((r: AvoidAreaSize) => {
+          if (!Immersive.immersiveActive) {
+            Immersive.statusBarHeightVp = 0;
+            Immersive.navBarHeightVp = 0;
+            Immersive.syncToAppStorage(0, 0);
+            return;
+          }
           Immersive.statusBarHeightVp = r.top;
           Immersive.navBarHeightVp = r.bottom;
           Immersive.syncToAppStorage(r.top, r.bottom);
@@ -169,6 +183,7 @@ export class Immersive {
       Immersive.navSystemVp = sysNavVp;
       Immersive.navIndicatorVp = indVp;
       Immersive.navSource = navSrc;
+      Immersive.immersiveActive = fullScreen;
       // 写进 AppStorage：各页面用 @StorageProp('topInsetVp'/'bottomInsetVp') 读，横竖屏切换自动刷新
       Immersive.syncToAppStorage(heightVp, navVp);
       // 状态栏/导航栏背景必须全透明：实色会盖住伸到状态栏下面的网页（Google 标志顶部被截断的根因）。
@@ -181,6 +196,7 @@ export class Immersive {
         statusBarContentColor: Immersive.isStatusBarIconWhite() ? '#FFFFFF' : '#000000'
       });
     } catch (e) {
+      Immersive.immersiveActive = false;
       logWarn(`沉浸式设置失败: ${(e as Error).message}`);
     }
   }

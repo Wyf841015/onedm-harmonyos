@@ -117,17 +117,24 @@ export const MS_BAR_SWAP_DELAY_MS: number = 250;
 /** ComponentContent 的参数（字段名与内容组件的属性一一对应） */
 export interface MsBarParams {
   page: string;
+  /** r751：文件页实例标识（弹窗路径透传给宿主，见 MultiSelectBarHost.instanceId） */
+  instanceId?: string;
 }
 
 @Builder
 export function buildMsBarContent(params: MsBarParams) {
-  MultiSelectBarHost({ page: params.page, bottomMargin: 0, fullHost: false })
+  MultiSelectBarHost({ page: params.page, instanceId: params.instanceId ?? '',
+    bottomMargin: 0, fullHost: false })
 }
 
 @Component
 export struct MultiSelectBarHost {
   /** 'home' = 首页任务多选；'files' = 文件页 / 详细信息页文件多选 */
   page: string = 'home';
+  /** r751：宿主实例标识（文件页签 / 详细信息页两份 FileListView 各传
+   * 自己的 msInstanceId）；fire 时写 AppStorage 'filesMsBarActionOwner'
+   * 认领，消费方核对 owner 防两实例串动作。首页不用，恒空 */
+  instanceId: string = '';
   /** 胶囊距页面底边的距离（vp）：首页传 max(bottomInsetVp, 28) + 8、文件
    * 页传宿主的 bottomOffset，与旧胶囊宿主 padding-bottom 同值；弹窗回退
    * 路径传 0（偏移由弹窗 offset 承担） */
@@ -176,6 +183,9 @@ export struct MultiSelectBarHost {
   private fire(action: string): void {
     const nameKey: string = this.pageNow() === 'home' ? 'homeMsBarActionName' : 'filesMsBarActionName';
     const signalKey: string = this.pageNow() === 'home' ? 'homeMsBarActionSignal' : 'filesMsBarActionSignal';
+    if (this.pageNow() === 'files') {
+      AppStorage.setOrCreate<string>('filesMsBarActionOwner', this.instanceId);
+    }
     AppStorage.setOrCreate<string>(nameKey, action);
     const n: number = AppStorage.get<number>(signalKey) ?? 0;
     AppStorage.setOrCreate<number>(signalKey, n + 1);

@@ -12,6 +12,7 @@ import { DownloadEngine } from '../services/DownloadEngine';
 import { DownloadTaskInfo } from '../models/DownloadTask';
 import { FILE_CATEGORIES } from '../services/FilePostProcess';
 import { logInfo, logWarn } from './Logger';
+import { writeTextFully } from './FsIo';
 
 /** 文件类型 */
 export enum FileKind {
@@ -66,9 +67,37 @@ export class ListedFile {
   }
 }
 
-const VIDEO_EXTS: string[] = ['mp4', 'mkv', 'webm', 'mov', 'avi', 'flv', 'ts', 'm2ts', 'm3u8', 'rmvb', 'vob'];
-const PHOTO_EXTS: string[] = ['jpg', 'jpeg', 'png', 'gif', 'webp', 'bmp', 'heic', 'avif'];
-const AUDIO_EXTS: string[] = ['mp3', 'm4a', 'aac', 'flac', 'wav', 'ogg', 'opus'];
+// r751：扩展名表扩充（m4v/wmv/rm/3gp/mpg/mts、heif/svg/ico/tif、
+// weba/wma/ape/midi/amr/m4b/oga/aiff/caf/ac3/dts/mka 等）
+const VIDEO_EXTS: string[] = ['mp4', 'mkv', 'webm', 'mov', 'avi', 'flv', 'ts', 'm2ts', 'm3u8', 'rmvb', 'vob',
+  'm4v', 'wmv', 'rm', '3gp', '3g2', 'mpg', 'mpeg', 'mts'];
+const PHOTO_EXTS: string[] = ['jpg', 'jpeg', 'png', 'gif', 'webp', 'bmp', 'heic', 'avif',
+  'heif', 'svg', 'ico', 'tif', 'tiff'];
+const AUDIO_EXTS: string[] = ['mp3', 'm4a', 'aac', 'flac', 'wav', 'ogg', 'opus',
+  'weba', 'wma', 'ape', 'mid', 'midi', 'amr', 'm4b', 'oga', 'aiff', 'aif', 'caf', 'ac3', 'dts', 'mka'];
+
+/** r751：文件列表快照文件（filesDir/file-list-cache.json）的一行 */
+interface FileSnapshotRow {
+  name?: string;
+  path?: string;
+  size?: number;
+  mtime?: number;
+  folderLabel?: string;
+}
+
+/** r751：文件列表快照文件结构（version 1） */
+interface FileSnapshot {
+  version?: number;
+  savedAt?: number;
+  files?: FileSnapshotRow[];
+}
+
+/** r751：任务产物记录里本模块需要的一行（等价 DownloadEngine.artifactsOf
+ * 的 path 字段；该方法在引擎侧为 private，本模块本地解析
+ * artifactPathsJson，不改引擎可见性） */
+interface ArtifactPathRow {
+  path?: string;
+}
 
 /** 按筛选统计数量 */
 export interface FileKindCounts {
@@ -79,6 +108,16 @@ export interface FileKindCounts {
 }
 
 export class FileLister {
+  /** r751：内存缓存的上次扫描结果（null = 还没扫过/快照未载入） */
+  private static cachedFiles: ListedFile[] | null = null;
+  /** r751：缓存对应的扫描目录集（dirs 以 '|' 连接） */
+  private static cachedKey: string = '';
+  /** r751：缓存对应的 filesDirtyTick（-1 = 无效/空结果不缓存，
+   * -2 = 磁盘快照载入、尚未与当前脏标记对账） */
+  private static cachedDirtyTick: number = -1;
+  /** r751：在飞的扫描任务（并发调用合并到同一次扫描） */
+  private static scanTask: Promise<ListedFile[]> | null = null;
+
   static kindOf(ext: string): FileKind {
     if (VIDEO_EXTS.includes(ext)) {
       return FileKind.VIDEO;
@@ -93,21 +132,150 @@ export class FileLister {
   }
 
   /**
-   * 列出下载目录里的文件（最新修改在前）。
-   * r261：同时列公共下载目录与沙箱下载目录并合并——下载默认落沙箱
-   * （公共目录未确立时走 MediaHelper.downloadDirForDownload 的沙箱保底），
-   * 只列公共目录会让已下载好的文件在文件页看不见。
-   * 同名文件（沙箱本体 + 公共导出副本）只显示一条，优先用公共目录的副本。
-   * 无 context 或沙箱目录拿不到时按原行为只列公共目录，不崩溃。
-   * r264：递归进子目录（保持文件夹结构下载会把文件放进子文件夹，不递归就看不见）；
-   * 排除应用自己的日志导出文件 onedm-log-*.txt（诊断文件，不是下载）。
-   * r291：真机上首页有 3 个已完成任务、文件页却 0 个——公共目录原始路径在手机上
-   * 只有选择器 URI 授权，listFile 很可能被拒且旧代码静默吞错。本版加任务记录兜底
-   * （collectFromTasks，见下）+ 全程诊断日志；根因属假设，待真机验证。
+   * r751：秒开快照——内存缓存与当前 filesDirtyTick 对得上（或刚从
+   * 磁盘快照载入、尚未对账）时直接回缓存；否则尝试读
+   * filesDir/file-list-cache.json 快照载入内存（cachedDirtyTick=-2，
+   * 下一次 listDownloadDir 仍会真扫对账）。无缓存/快照损坏回 null，
+   * 调用方照常走 refresh。进文件页先显快照、不再先闪「加载中」。
    */
-  static async listDownloadDir(context?: common.Context): Promise<ListedFile[]> {
+  static peekCached(context?: common.Context): ListedFile[] | null {
+    const dirtyTick: number = AppStorage.get<number>('filesDirtyTick') ?? 0;
+    if (FileLister.cachedFiles !== null &&
+      (FileLister.cachedDirtyTick === dirtyTick || FileLister.cachedDirtyTick === -2)) {
+      return FileLister.cachedFiles;
+    }
+    if (!context) {
+      return null;
+    }
+    try {
+      const text: string = fs.readTextSync(`${context.filesDir}/file-list-cache.json`);
+      const parsed: FileSnapshot = JSON.parse(text) as FileSnapshot;
+      if (parsed.version !== 1 || !Array.isArray(parsed.files)) {
+        return null;
+      }
+      const out: ListedFile[] = [];
+      for (const row of parsed.files) {
+        if (typeof row.name !== 'string' || typeof row.path !== 'string' ||
+          row.path.length === 0) {
+          continue;
+        }
+        const listed: ListedFile = new ListedFile(row.name, row.path,
+          typeof row.size === 'number' ? row.size : 0,
+          typeof row.mtime === 'number' ? row.mtime : 0);
+        listed.folderLabel = typeof row.folderLabel === 'string' ? row.folderLabel : '';
+        out.push(listed);
+      }
+      FileLister.cachedFiles = out;
+      FileLister.cachedDirtyTick = -2;
+      logInfo(`[文件快照] 秒开载入 files=${out.length}`);
+      return out;
+    } catch (e) {
+      return null;
+    }
+  }
+
+  /** r751：扫描结果落盘快照（供下次冷启动 peekCached 秒开）；失败静默 */
+  private static saveSnapshot(context: common.Context | undefined,
+    files: ListedFile[]): void {
+    if (!context) {
+      return;
+    }
+    try {
+      const rows: FileSnapshotRow[] = files.map((f: ListedFile): FileSnapshotRow => {
+        return {
+          name: f.name,
+          path: f.path,
+          size: f.size,
+          mtime: f.mtime,
+          folderLabel: f.folderLabel
+        };
+      });
+      const payload: FileSnapshot = { version: 1, savedAt: Date.now(), files: rows };
+      const file: fs.File = fs.openSync(`${context.filesDir}/file-list-cache.json`,
+        fs.OpenMode.CREATE | fs.OpenMode.READ_WRITE | fs.OpenMode.TRUNC);
+      try {
+        writeTextFully(file.fd, JSON.stringify(payload));
+      } finally {
+        fs.closeSync(file);
+      }
+    } catch (e) {
+      // 快照只是秒开优化，写失败不影响列表本身
+    }
+  }
+
+  /**
+   * 列出下载目录里的文件（最新修改在前）。
+   * r751：内存缓存 + 扫描合并——filesDirtyTick 未变且缓存目录集包含
+   * 当前公共目录时直接回缓存；已有扫描在飞时合并等待同一次；
+   * force=true 时等在飞扫描落定后强制重扫。公共目录尚未确立时先
+   * ensurePublicDirPath 确立（失败降级只扫沙箱）。
+   */
+  static async listDownloadDir(context?: common.Context,
+    force: boolean = false): Promise<ListedFile[]> {
+    if (!force) {
+      const dirtyTick: number = AppStorage.get<number>('filesDirtyTick') ?? 0;
+      let pub: string = PublicDownloadDir.resolveDir();
+      if (pub.length === 0 && context) {
+        try {
+          await PublicDownloadDir.ensurePublicDirPath(context as common.UIAbilityContext);
+        } catch (e) {
+          logWarn(`FileLister: 确立公共目录失败，降级只扫沙箱: ${(e as Error).message}`);
+        }
+        pub = PublicDownloadDir.resolveDir();
+      }
+      const keyOk: boolean = pub.length === 0 ||
+        FileLister.cachedKey.split('|').includes(pub);
+      if (keyOk && FileLister.cachedFiles !== null &&
+        FileLister.cachedDirtyTick === dirtyTick) {
+        return FileLister.cachedFiles;
+      }
+      if (FileLister.scanTask !== null) {
+        return FileLister.scanTask;
+      }
+      const task: Promise<ListedFile[]> = FileLister.scanDownloadDir(context, dirtyTick);
+      FileLister.scanTask = task;
+      try {
+        return await task;
+      } finally {
+        if (FileLister.scanTask === task) {
+          FileLister.scanTask = null;
+        }
+      }
+    }
+    if (FileLister.scanTask !== null) {
+      try {
+        await FileLister.scanTask;
+      } catch (e) {
+        // 在飞扫描失败不挡强制重扫
+      }
+      return FileLister.listDownloadDir(context, true);
+    }
+    const dirtyTick: number = AppStorage.get<number>('filesDirtyTick') ?? 0;
+    const task: Promise<ListedFile[]> = FileLister.scanDownloadDir(context, dirtyTick);
+    FileLister.scanTask = task;
+    try {
+      return await task;
+    } finally {
+      if (FileLister.scanTask === task) {
+        FileLister.scanTask = null;
+      }
+    }
+  }
+
+  /**
+   * 真扫描（r261 起口径）：同时列公共下载目录与沙箱下载目录并合并——
+   * 下载默认落沙箱（公共目录未确立时走 MediaHelper 的沙箱保底），
+   * 只列公共目录会让已下载好的文件在文件页看不见。
+   * r751 去重口径（审查表 FileLister:248 ✅）：按「相对路径+大小」
+   * 去重且只合并跨根目录的同一文件（公共副本与沙箱本体），不同
+   * 子目录的同名文件不再互相隐藏。递归进子目录（r264）；排除日志
+   * 导出与引擎临时文件。扫完写内存缓存（空结果不缓存）+ 落盘快照。
+   * r291 任务记录兜底见 collectFromTasks。
+   */
+  private static async scanDownloadDir(context: common.Context | undefined,
+    dirtyTick: number): Promise<ListedFile[]> {
     const dirs: string[] = [];
-    // 公共目录（导出副本）放前面：同名时优先用它
+    // 公共目录（导出副本）放前面：同文件跨根合并时优先用它
     const pub: string = PublicDownloadDir.resolveDir();
     if (pub.length > 0) {
       dirs.push(pub);
@@ -124,10 +292,7 @@ export class FileLister {
       }
     }
     const out: ListedFile[] = [];
-    const seen: Set<string> = new Set<string>();
-    // r291 诊断：记录每个根目录的扫描结果——公共目录在真机上是选择器 URI 授权，
-    // 原始路径 listFile 可能被系统拒绝（见 PublicDownloadDir 头注 r170–r173），
-    // 以前 collectDir 把错误全吞了，文件页只会显示 0 个、无从定位
+    const seen: Map<string, string> = new Map<string, string>();
     logInfo(`FileLister: 待扫描目录 ${JSON.stringify(dirs)}`);
     for (const dir of dirs) {
       const before: number = out.length;
@@ -135,9 +300,15 @@ export class FileLister {
       logInfo(`FileLister: 目录 ${dir} 扫到 ${out.length - before} 个文件`);
     }
     const scanned: number = out.length;
-    const taskAdded: number = await FileLister.collectFromTasks(out, seen);
+    const taskAdded: number = await FileLister.collectFromTasks(out);
     logInfo(`FileLister: 目录扫描 ${scanned} 个，任务记录补入 ${taskAdded} 个，合计 ${out.length} 个`);
     out.sort((a: ListedFile, b: ListedFile) => b.mtime - a.mtime);
+    FileLister.cachedFiles = out;
+    FileLister.cachedKey = dirs.join('|');
+    FileLister.cachedDirtyTick = out.length > 0 ? dirtyTick : -1;
+    if (out.length > 0) {
+      FileLister.saveSnapshot(context, out);
+    }
     return out;
   }
 
@@ -145,11 +316,12 @@ export class FileLister {
    * r291：任务记录兜底。目录扫描在真机上可能整体落空（公共目录原始路径无授权时
    * listFile 直接失败、错误又被吞），但引擎的任务记录里有每个已下载文件的确切
    * filePath——逐个 stat，真实存在的文件补进列表，不论它落在哪个目录。
-   * 去重与目录扫描同一口径：路径已收录的跳过；文件名（小写）已见的跳过
-   * （保持“公共目录副本优先”的既有语义）；应用自己的日志导出文件同样排除。
-   * 返回补入的条数。
+   * r751 去重口径：路径已收录的跳过；任务任一产物记录路径已收录的
+   * 也跳过（同一任务的公共副本已在列表里，不再补沙箱本体）；不再按
+   * 文件名全局去重（不同目录同名文件互不隐藏）。应用自己的日志
+   * 导出文件同样排除。返回补入的条数。
    */
-  private static async collectFromTasks(out: ListedFile[], seen: Set<string>): Promise<number> {
+  private static async collectFromTasks(out: ListedFile[]): Promise<number> {
     let added: number = 0;
     let tasks: DownloadTaskInfo[];
     try {
@@ -170,6 +342,9 @@ export class FileLister {
       if (paths.has(t.filePath)) {
         continue;
       }
+      if (FileLister.artifactPathKnown(t, paths)) {
+        continue;
+      }
       let st: fs.Stat;
       try {
         st = await fs.stat(t.filePath);
@@ -186,10 +361,6 @@ export class FileLister {
       if (lower.startsWith('onedm-log-') && lower.endsWith('.txt')) {
         continue;
       }
-      if (seen.has(lower)) {
-        continue;
-      }
-      seen.add(lower);
       paths.add(t.filePath);
       const listed: ListedFile = new ListedFile(name, t.filePath, st.size, st.mtime * 1000);
       // r491：任务兜底补入的文件若正处在分类子文件夹里，同样标出归属
@@ -204,9 +375,33 @@ export class FileLister {
     return added;
   }
 
+  /** r751：任务产物记录里任一路径已在列表中（等价引擎 artifactsOf 的
+   * path 集合核对，本地解析 artifactPathsJson，脏数据按无记录处理） */
+  private static artifactPathKnown(task: DownloadTaskInfo, paths: Set<string>): boolean {
+    try {
+      const parsed: Object = JSON.parse(task.artifactPathsJson) as Object;
+      if (!Array.isArray(parsed)) {
+        return false;
+      }
+      for (const item of parsed as Object[]) {
+        const rec: ArtifactPathRow = item as ArtifactPathRow;
+        if (typeof rec.path === 'string' && paths.has(rec.path)) {
+          return true;
+        }
+      }
+      return false;
+    } catch (e) {
+      return false;
+    }
+  }
+
   /** 递归列一个目录：文件进列表，子目录递归（跳过隐藏目录）；单个失败只跳过该项。
-   * r491：root 为本次扫描的根目录，子文件夹里的文件据此算 folderLabel */
-  private static async collectDir(dir: string, root: string, out: ListedFile[], seen: Set<string>, depth: number): Promise<void> {
+   * r491：root 为本次扫描的根目录，子文件夹里的文件据此算 folderLabel。
+   * r751：stat 按 8 个一批并行；seen 为「相对路径:大小 → 首见根目录」，
+   * 同键且来自不同根目录才合并（公共副本/沙箱本体），同根不合并；
+   * 排除引擎临时文件（.onedm-part- 分片、openssl-*.cnf、aria2-*.log） */
+  private static async collectDir(dir: string, root: string, out: ListedFile[],
+    seen: Map<string, string>, depth: number): Promise<void> {
     // 递归深度上限，防止符号链接循环
     if (depth > 8) {
       return;
@@ -221,16 +416,29 @@ export class FileLister {
       logWarn(`FileLister: listFile 失败 dir=${dir} depth=${depth} code=${be.code} message=${be.message}`);
       return;
     }
-    for (const name of names) {
+    const stats: (fs.Stat | null)[] = new Array<fs.Stat | null>(names.length).fill(null);
+    for (let base: number = 0; base < names.length; base += 8) {
+      const batch: Promise<void>[] = [];
+      const end: number = Math.min(base + 8, names.length);
+      for (let i: number = base; i < end; i++) {
+        const idx: number = i;
+        batch.push(fs.stat(`${dir}/${names[idx]}`).then((st: fs.Stat) => {
+          stats[idx] = st;
+        }).catch(() => {
+          // 单个 stat 失败留 null，下方跳过该项
+        }));
+      }
+      await Promise.all(batch);
+    }
+    for (let i: number = 0; i < names.length; i++) {
+      const name: string = names[i];
       // 跳过隐藏项（. 开头）
       if (name.startsWith('.')) {
         continue;
       }
       const path: string = `${dir}/${name}`;
-      let st: fs.Stat;
-      try {
-        st = await fs.stat(path);
-      } catch (e) {
+      const st: fs.Stat | null = stats[i];
+      if (st === null) {
         continue;
       }
       if (st.isDirectory()) {
@@ -240,15 +448,23 @@ export class FileLister {
       if (!st.isFile()) {
         continue;
       }
-      // 排除应用自己的日志导出文件（诊断文件，不是下载）
+      // 排除应用自己的日志导出与引擎临时文件（诊断/中间文件，不是下载）
       const lower: string = name.toLowerCase();
-      if (lower.startsWith('onedm-log-') && lower.endsWith('.txt')) {
+      if ((lower.startsWith('onedm-log-') && lower.endsWith('.txt')) ||
+        lower.includes('.onedm-part-') ||
+        new RegExp('^openssl-[0-9]+-[0-9]+\\.cnf$').test(lower) ||
+        new RegExp('^aria2-[0-9]+-[0-9]+\\.log$').test(lower)) {
         continue;
       }
-      if (seen.has(lower)) {
+      const rel: string = path.substring(root.length).replace(/^\/+/, '');
+      const key: string = `${rel}:${st.size}`;
+      const existingRoot: string | undefined = seen.get(key);
+      if (existingRoot !== undefined && existingRoot !== root) {
         continue;
       }
-      seen.add(lower);
+      if (existingRoot === undefined) {
+        seen.set(key, root);
+      }
       const listed: ListedFile = new ListedFile(name, path, st.size, st.mtime * 1000);
       // r491：不在根目录直下时标出相对子文件夹（如「视频」），文件页小字展示
       if (dir !== root && dir.startsWith(root + '/')) {

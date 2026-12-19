@@ -57,7 +57,6 @@ import common from '@ohos.app.ability.common';
 import image from '@ohos.multimedia.image';
 import { DownloadEngine } from './DownloadEngine';
 import { TempDirs } from './TempDirs';
-import { MediaHelper } from './MediaHelper';
 import { DownloadTaskInfo, TaskStatus } from '../models/DownloadTask';
 import { logInfo, logWarn } from '../utils/Logger';
 
@@ -79,12 +78,34 @@ export class ImageExtensionFixer {
   private static galleryDone: Set<string> = new Set<string>();
   /** 正在登记中的任务 id（防并发重复登记） */
   private static galleryInFlight: Set<string> = new Set<string>();
+  /** 593修复(6A): 登记在途时按任务 id 暂存最新待登记文件，避免自动移动后的新路径请求丢失 */
+  private static galleryPending: Map<string, FinalImageFile> = new Map<string, FinalImageFile>();
   /** r332：正在转 JPEG 的「任务 id|路径」（防同一文件并发重复转） */
   private static convertInFlight: Set<string> = new Set<string>();
   /** r332：转 JPEG 失败过的「任务 id|路径」（不再重试，后续状态直接登记原图） */
   private static convertFailed: Set<string> = new Set<string>();
+  /** r751：已被某次改名/转换认领的目标路径（防两任务同目标互相覆盖） */
+  private static claimedPaths: Set<string> = new Set<string>();
+  /** r751：完成/失败集合上限，超限淘汰最旧，防长驻进程无界增长 */
+  private static readonly DONE_SET_LIMIT: number = 1000;
   /** 会被检查的图片扩展名集合（小写，不含点） */
   private static readonly IMAGE_EXTS: Array<string> = ['jpg', 'jpeg', 'png', 'webp', 'gif', 'avif', 'bmp'];
+
+  /** r751：有界集合登记——超 DONE_SET_LIMIT 时按插入序淘汰最旧 */
+  private static addBounded(set: Set<string>, key: string): void {
+    set.add(key);
+    while (set.size > ImageExtensionFixer.DONE_SET_LIMIT) {
+      let oldest: string = '';
+      for (const v of set.values()) {
+        oldest = v;
+        break;
+      }
+      if (oldest.length === 0) {
+        break;
+      }
+      set.delete(oldest);
+    }
+  }
 
   /** 在 EntryAbility 里引擎 init 之后调用一次：挂进程级状态监听 */
   static register(context?: common.UIAbilityContext): void {
@@ -128,7 +149,18 @@ export class ImageExtensionFixer {
   private static async sweepCompletedTasks(): Promise<void> {
     const tasks: DownloadTaskInfo[] = DownloadEngine.getInstance().getAllTasks();
     let acted: number = 0;
+    let scanned: number = 0;
     for (const task of tasks) {
+      // 593修复(6A): 每补扫 20 个任务让出一次事件循环，避免连续同步访问文件阻塞 UI
+      if (scanned >= 20) {
+        scanned = 0;
+        await new Promise<void>((resolve: () => void): void => {
+          setTimeout((): void => {
+            resolve();
+          }, 0);
+        });
+      }
+      scanned++;
       if (task.status !== TaskStatus.COMPLETED) {
         continue;
       }
@@ -160,7 +192,8 @@ export class ImageExtensionFixer {
       }
       if (trueExt === 'webp') {
         const frames: number = await ImageExtensionFixer.countWebpFrames(path);
-        if (frames > 1) {
+        // 593修复(6A): 动图仅在扩展名已是 .webp 时跳过，否则仍走 fix 改名及 afterFix 原图登记
+        if (frames > 1 && curExt === 'webp') {
           continue;
         }
       } else {
@@ -168,6 +201,12 @@ export class ImageExtensionFixer {
         if (trueExt === normalizedCur) {
           continue;
         }
+      }
+      // r692子任务C C-H18：补扫快照可能在异步统计帧数期间失效，处理前复核任务状态及路径、文件名。
+      const currentTask: DownloadTaskInfo | undefined = DownloadEngine.getInstance().getTask(task.id);
+      if (!currentTask || currentTask.status !== TaskStatus.COMPLETED ||
+        currentTask.filePath !== path || currentTask.fileName !== name) {
+        continue;
       }
       const finalFile: FinalImageFile | null = ImageExtensionFixer.fix(task);
       if (finalFile !== null) {
@@ -189,9 +228,9 @@ export class ImageExtensionFixer {
    * 同一路径转失败过就不再转，后续状态回调直接登记原图（引擎自动移动换了
    * 路径，会以新路径重新尝试）。转换进行中又来状态回调时直接跳过——在途的
    * 那次收尾时会登记。
-   * r397：真 WebP 先异步数帧数——动图（帧数 > 1）不转码，直接按原格式登记
-   * .webp（见 countWebpFrames）；静态图与帧数未知（-1）才走原转换分流
-   * startWebpConvert，口径与 r332 完全一致。
+   * 593修复第4批C：调整 r397 的真 WebP 帧数分流（见 countWebpFrames），
+   * 仅确认静态（帧数 === 1）才走 startWebpConvert；动图（帧数 > 1）、
+   * 帧数未知（帧数 <= 0）或判定异常均保留原图，按原格式登记 .webp。
    */
   private static afterFix(taskId: string, finalFile: FinalImageFile): void {
     if (ImageExtensionFixer.sniffImageExt(finalFile.path) !== 'webp') {
@@ -200,18 +239,21 @@ export class ImageExtensionFixer {
     }
     ImageExtensionFixer.countWebpFrames(finalFile.path)
       .then((frames: number): void => {
-        if (frames > 1) {
-          logInfo(`动图WebP保留原图: ${finalFile.name}（${frames} 帧），按原格式登记`);
-          ImageExtensionFixer.registerInGallery(taskId, finalFile);
+        if (frames === 1) {
+          ImageExtensionFixer.startWebpConvert(taskId, finalFile);
           return;
         }
-        ImageExtensionFixer.startWebpConvert(taskId, finalFile);
+        if (frames > 1) {
+          logInfo(`动图WebP保留原图: ${finalFile.name}（${frames} 帧），按原格式登记`);
+        } else {
+          logWarn(`WebP帧数未知，保留原图: ${finalFile.name}，按原格式登记`);
+        }
+        ImageExtensionFixer.registerInGallery(taskId, finalFile);
       })
       .catch((e: Error): void => {
-        // countWebpFrames 内部已全兜底（失败返回 -1），这里只是防漏网：
-        // 判定不了就按 r332 原口径走转换分流
-        logWarn(`图片帧数判定异常，按静态图处理: ${finalFile.name}，${e.message}`);
-        ImageExtensionFixer.startWebpConvert(taskId, finalFile);
+        // 593修复第4批C：帧数判定异常时保留原图，避免转码丢失动画。
+        logWarn(`图片帧数判定异常，保留原图按原格式登记: ${finalFile.name}，${e.message}`);
+        ImageExtensionFixer.registerInGallery(taskId, finalFile);
       });
   }
 
@@ -265,13 +307,13 @@ export class ImageExtensionFixer {
         if (jpg !== null) {
           ImageExtensionFixer.registerInGallery(taskId, jpg);
         } else {
-          ImageExtensionFixer.convertFailed.add(key);
+          ImageExtensionFixer.addBounded(ImageExtensionFixer.convertFailed, key);
           ImageExtensionFixer.registerInGallery(taskId, finalFile);
         }
       })
       .catch((e: Error): void => {
         // convertWebpToJpeg 内部已全兜底，这里只是防漏网
-        ImageExtensionFixer.convertFailed.add(key);
+        ImageExtensionFixer.addBounded(ImageExtensionFixer.convertFailed, key);
         logWarn(`图片转JPEG异常，保留原图: ${finalFile.name}，${e.message}`);
         ImageExtensionFixer.registerInGallery(taskId, finalFile);
       })
@@ -300,16 +342,23 @@ export class ImageExtensionFixer {
     }
     const jpgName: string = `${srcName.substring(0, nameDot)}.jpg`;
     const jpgPath: string = `${srcPath.substring(0, pathDot)}.jpg`;
+    if (ImageExtensionFixer.claimedPaths.has(jpgPath)) {
+      logInfo(`图片转JPEG跳过（目标路径已占用）: ${jpgName}`);
+      return null;
+    }
     let jpgExists: boolean = false;
     try {
       jpgExists = fs.accessSync(jpgPath);
     } catch (e) {
-      jpgExists = false;
+      // r751：目标状态未知（授权/IO 异常）绝不覆盖，保留原图
+      logWarn(`图片转JPEG跳过（目标状态未知）: ${jpgName}，${(e as Error).message}`);
+      return null;
     }
     if (jpgExists) {
       logInfo(`图片转JPEG跳过（目标已存在）: ${jpgName}`);
       return null;
     }
+    ImageExtensionFixer.claimedPaths.add(jpgPath);
     // r631：转换临时文件进 image/<taskId>，验非空后 moveTo 落位成品目录
     const tmpTask: DownloadTaskInfo = new DownloadTaskInfo();
     tmpTask.id = taskId;
@@ -322,7 +371,12 @@ export class ImageExtensionFixer {
     let pixelMap: image.PixelMap | null = null;
     let packer: image.ImagePacker | null = null;
     try {
+      // 593修复(7A)：213，跨 await 前记录源文件身份
       srcFile = fs.openSync(srcPath, fs.OpenMode.READ_ONLY);
+      const srcStat: fs.Stat = fs.statSync(srcPath);
+      const srcSize: number = srcStat.size;
+      const srcMtime: number = srcStat.mtime;
+      const srcIno: number = Number(srcStat.ino);
       source = image.createImageSource(srcFile.fd);
       pixelMap = await source.createPixelMap({ desiredPixelFormat: image.PixelMapFormat.RGBA_8888 });
       packer = image.createImagePacker();
@@ -334,17 +388,105 @@ export class ImageExtensionFixer {
       if (size <= 0) {
         throw new Error('转换输出为空文件');
       }
+      // r692子任务C C-H19：异步转换期间目标可能已被创建，落位前再次确认不存在，避免覆盖。
+      if (fs.accessSync(jpgPath)) {
+        logInfo(`图片转JPEG跳过（转换期间目标已存在）: ${jpgName}`);
+        fs.unlinkSync(tmpPath);
+        return null;
+      }
       TempDirs.moveTo(tmpPath, jpgPath);
+      // r692子任务C C-H19：落位后记录本轮产物身份，供未提交时清理复核。
+      const jpgStat: fs.Stat = fs.statSync(jpgPath);
+      const jpgSize: number = jpgStat.size;
+      const jpgMtime: number = jpgStat.mtime;
+      const jpgIno: number = Number(jpgStat.ino);
+      // 593修复(7A)：213，提交前复核任务当前路径及源文件身份
+      let committed: boolean = false;
       try {
-        fs.unlinkSync(srcPath);
+        const engine: DownloadEngine = DownloadEngine.getInstance();
+        const currentTask: DownloadTaskInfo | undefined = engine.getTask(taskId);
+        if (!currentTask || currentTask.filePath !== srcPath) {
+          logWarn(`图片转JPEG取消提交，任务不存在或路径已变化: ${srcName}`);
+          return null;
+        }
+        let currentStat: fs.Stat | null = null;
+        try {
+          currentStat = fs.statSync(srcPath);
+        } catch (e) {
+          currentStat = null;
+        }
+        if (currentStat === null || Number(currentStat.ino) !== srcIno ||
+          currentStat.size !== srcSize || currentStat.mtime !== srcMtime) {
+          logWarn(`图片转JPEG取消提交，源文件身份不可确认或已变化: ${srcName}`);
+          return null;
+        }
+        // 593修复(7A)：214，等待任务改指完成，复核实际生效后才允许删除原图
+        try {
+          await engine.repointTaskFile(taskId, jpgPath);
+        } catch (e) {
+          logWarn(`图片转JPEG后更新任务记录失败: ${(e as Error).message}`);
+          // r691分组D(71)：改指先更新内存再落库，抛错后不能凭内存路径判定提交成功。
+          // r692子任务C C-H20：仅回滚仍指向本轮产物的任务，不重复回滚或覆盖并发移动后的路径。
+          const failedTask: DownloadTaskInfo | undefined = engine.getTask(taskId);
+          if (failedTask && failedTask.filePath === jpgPath) {
+            try {
+              await engine.repointTaskFile(taskId, srcPath);
+            } catch (rollbackErr) {
+              logWarn(`图片转JPEG任务改指回滚失败，保留原图: ${srcName}，${(rollbackErr as Error).message}`);
+            }
+          } else if (!failedTask || failedTask.filePath !== srcPath) {
+            logWarn(`图片转JPEG任务不存在或路径已变化，跳过回滚: ${srcName}`);
+          }
+          return null;
+        }
+        const updatedTask: DownloadTaskInfo | undefined = engine.getTask(taskId);
+        if (!updatedTask || updatedTask.filePath !== jpgPath) {
+          logWarn(`图片转JPEG任务改指未生效，保留原图: ${srcName}`);
+          return null;
+        }
+        committed = true;
+      } finally {
+        // 593修复(7A)：213/214，提交未生效时清理新生成的 jpg，绝不删除原图
+        if (!committed) {
+          try {
+            if (fs.accessSync(jpgPath)) {
+              // r692子任务C C-H19：仅清理身份仍匹配且任务不再指向的本轮产物。
+              const cleanupStat: fs.Stat = fs.statSync(jpgPath);
+              const cleanupTask: DownloadTaskInfo | undefined = DownloadEngine.getInstance().getTask(taskId);
+              if (Number(cleanupStat.ino) !== jpgIno || cleanupStat.size !== jpgSize ||
+                cleanupStat.mtime !== jpgMtime) {
+                logWarn(`图片转JPEG回滚时目标文件已变化，跳过删除: ${jpgName}`);
+              } else if (cleanupTask && cleanupTask.filePath === jpgPath) {
+                logWarn(`图片转JPEG回滚后任务仍指向目标文件，跳过删除: ${jpgName}`);
+              } else {
+                fs.unlinkSync(jpgPath);
+              }
+            }
+          } catch (e) {
+            logWarn(`图片转JPEG回滚清理失败: ${jpgName}，${(e as Error).message}`);
+          }
+        }
+      }
+      // 593修复(7A)：214，跨 repoint await 后再次核对源身份，避免误删被替换的原图
+      try {
+        const finalSrcStat: fs.Stat = fs.statSync(srcPath);
+        // r692子任务C C-H21：删除原图前同时复核任务改指、源文件身份及 WebP 魔数。
+        const finalTask: DownloadTaskInfo | undefined = DownloadEngine.getInstance().getTask(taskId);
+        const finalJpgStat: fs.Stat = fs.statSync(jpgPath);
+        if (finalTask && finalTask.filePath === jpgPath &&
+          Number(finalSrcStat.ino) === srcIno &&
+          finalSrcStat.size === srcSize && finalSrcStat.mtime === srcMtime &&
+          Number(finalJpgStat.ino) === jpgIno && finalJpgStat.size === jpgSize &&
+          finalJpgStat.mtime === jpgMtime &&
+          ImageExtensionFixer.sniffImageExt(srcPath) === 'webp') {
+          fs.unlinkSync(srcPath);
+        } else {
+          logWarn(`图片转JPEG后任务或源、目标文件已变化，跳过删除: ${srcName}`);
+        }
       } catch (e) {
-        // 原图删不掉不算转换失败：任务已改指 .jpg，原图至多在磁盘上多留一份
         logWarn(`图片转JPEG后删除原图失败: ${srcName}，${(e as Error).message}`);
       }
       logInfo(`图片已转JPEG: ${jpgName}（${size} 字节）`);
-      DownloadEngine.getInstance().repointTaskFile(taskId, jpgPath).catch((e: Error) => {
-        logWarn(`图片转JPEG后更新任务记录失败: ${e.message}`);
-      });
       const converted: FinalImageFile = { path: jpgPath, name: jpgName };
       return converted;
     } catch (e) {
@@ -355,10 +497,11 @@ export class ImageExtensionFixer {
           fs.unlinkSync(tmpPath);
         }
       } catch (err) {
-        // 临时文件不在就算了
+        logWarn(`图片转换临时清理失败: ${jpgName}，${(err as Error).message}`);
       }
       return null;
     } finally {
+      ImageExtensionFixer.claimedPaths.delete(jpgPath);
       // r631：转换结束（成功已落位/失败已删 tmp）清 image/<taskId> 临时
       TempDirs.cleanupTaskTemp(tmpTask, '图片转换完成');
       if (pixelMap !== null) {
@@ -401,30 +544,15 @@ export class ImageExtensionFixer {
 
   /**
    * r330：把纠正后的最终图片登记进相册（异步 best-effort，不阻塞状态回调）。
-   * 成功才置幂等；失败留待下一次状态回调重试，在途时直接跳过防重复。
+   * 593修复(6A): 成功才置幂等；在途时暂存最新请求，当前登记失败后补登记。
    */
   private static registerInGallery(taskId: string, finalFile: FinalImageFile): void {
-    const context: common.UIAbilityContext | null = ImageExtensionFixer.abilityContext;
-    if (context === null) {
-      return;
-    }
-    if (ImageExtensionFixer.galleryDone.has(taskId) ||
-      ImageExtensionFixer.galleryInFlight.has(taskId)) {
-      return;
-    }
-    ImageExtensionFixer.galleryInFlight.add(taskId);
-    MediaHelper.registerImageInGallery(context, finalFile.path, finalFile.name)
-      .then((ok: boolean): void => {
-        if (ok) {
-          ImageExtensionFixer.galleryDone.add(taskId);
-        }
-      })
-      .catch((e: Error): void => {
-        logWarn(`图片登记进相册失败: ${finalFile.name}，${e.message}`);
-      })
-      .finally((): void => {
-        ImageExtensionFixer.galleryInFlight.delete(taskId);
-      });
+    // r751：图片正本收敛统一走引擎 collapseMediaById（自动移动到公共
+    // Download + 相册登记 + 只留一份），本类不再自维护登记幂等/在途表；
+    // galleryDone/galleryInFlight/galleryPending 字段保留兼容旧状态。
+    DownloadEngine.getInstance().collapseMediaById(taskId).catch((e: Error): void => {
+      logWarn(`图片正本收敛沙箱失败: ${finalFile.name}，${e.message}`);
+    });
   }
 
   /** 读文件头 12 字节按魔数认真实扩展名；认不出返回 '' */
@@ -523,22 +651,83 @@ export class ImageExtensionFixer {
       }
       const newPath: string = `${oldPath.substring(0, pathDot)}.${trueExt}`;
       const newName: string = `${oldName.substring(0, dot)}.${trueExt}`;
+      if (ImageExtensionFixer.claimedPaths.has(newPath)) {
+        logInfo(`ImageRename 跳过（目标路径已占用）: ${oldName} -> ${newName}`);
+        return asIs;
+      }
       let targetExists: boolean = false;
       try {
         targetExists = fs.accessSync(newPath);
       } catch (e) {
-        targetExists = false;
+        logWarn(`ImageRename 跳过（目标状态未知）: ${oldName} -> ${newName}，${(e as Error).message}`);
+        return asIs;
       }
       if (targetExists) {
         logInfo(`ImageRename 跳过（目标已存在）: ${oldName} -> ${newName}`);
         return asIs;
       }
-      fs.renameSync(oldPath, newPath);
+      ImageExtensionFixer.claimedPaths.add(newPath);
+      let renamedStat: fs.Stat | null = null;
+      try {
+        fs.renameSync(oldPath, newPath);
+        try {
+          renamedStat = fs.statSync(newPath);
+        } catch (e) {
+          renamedStat = null;
+        }
+      } finally {
+        ImageExtensionFixer.claimedPaths.delete(newPath);
+      }
       logInfo(`ImageRename ${oldName} -> ${newName}`);
+      if (renamedStat === null) {
+        logWarn(`ImageRename 无法取得改名产物身份: ${newName}`);
+      }
       // repoint 同步更新引擎内存里的 filePath/fileName（其首个 await 之前完成），
       // 随后异步落库并再发一次状态；那次监听重入时扩展名已对上，no-op。
       DownloadEngine.getInstance().repointTaskFile(task.id, newPath).catch((e: Error) => {
         logWarn(`ImageRename 后更新任务记录失败: ${e.message}`);
+        // r692子任务C C-H22：复核内存改指结果，已生效时仅重试一次落库。
+        const engine: DownloadEngine = DownloadEngine.getInstance();
+        const currentTask: DownloadTaskInfo | undefined = engine.getTask(task.id);
+        if (currentTask && currentTask.filePath === newPath) {
+          // r751：重试落库前复核改名产物身份，复核不过只记日志不回退文件。
+          try {
+            if (renamedStat === null || !fs.accessSync(newPath) ||
+              fs.statSync(newPath).ino !== renamedStat.ino) {
+              logWarn(`ImageRename 产物复核失败: ${newName}`);
+            }
+          } catch (verifyErr) {
+            logWarn(`ImageRename 产物复核失败: ${newName}，${(verifyErr as Error).message}`);
+          }
+          // r692子任务C C-H22：同路径改指会早退，改用登记主产物指纹触发整任务落库。
+          engine.recordTaskArtifact(task.id, newPath, 'primary').catch((retryErr: Error) => {
+            logWarn(`ImageRename 重试落库失败，记录与文件不一致: ${newName}，${retryErr.message}`);
+          });
+        } else if (currentTask && currentTask.filePath === oldPath) {
+          // r751：改指未生效时仅在产物身份仍可确认、旧路径空闲时安全回退；
+          // 身份对不上绝不碰文件（可能已被替换/复用）。
+          try {
+            let identityOk: boolean = false;
+            if (renamedStat !== null && fs.accessSync(newPath)) {
+              const nowStat: fs.Stat = fs.statSync(newPath);
+              identityOk = nowStat.ino === renamedStat.ino &&
+                nowStat.size === renamedStat.size && nowStat.mtime === renamedStat.mtime;
+            }
+            if (!identityOk) {
+              logWarn(`ImageRename 产物身份无法确认，跳过重新登记: ${newName}`);
+              logWarn(`ImageRename 无法保证安全回退，保留新文件: ${newName}`);
+            } else if (!fs.accessSync(oldPath)) {
+              fs.renameSync(newPath, oldPath);
+            } else {
+              logWarn(`ImageRename 无法保证安全回退，保留新文件: ${newName}`);
+            }
+          } catch (rollbackErr) {
+            logWarn(`ImageRename 安全回退失败: ${newName}，${(rollbackErr as Error).message}`);
+          }
+        } else {
+          // r692子任务C C-H22：任务已移除或并发改指到其他路径，不再碰文件。
+          logWarn(`ImageRename 任务不存在或路径已变化，跳过回退: ${oldName} -> ${newName}`);
+        }
       });
       const renamed: FinalImageFile = { path: newPath, name: newName };
       return renamed;

@@ -8,6 +8,8 @@
 #include <stdio.h>
 #include <stdarg.h>
 #include <string>
+#include <utility>
+#include <vector>
 #include <sys/stat.h>
 #include <time.h>
 
@@ -17,6 +19,7 @@ extern "C" {
 #include <libavutil/avutil.h>
 #include <libavutil/error.h>
 #include <libavutil/timestamp.h>
+#include <libavutil/time.h>
 }
 
 namespace {
@@ -318,10 +321,23 @@ int fill_extradata_manual(AVFormatContext *in_ctx, unsigned int stream_index) {
   av_packet_free(&pkt);
   if (filled) {
     if (codec_id == AV_CODEC_ID_H264) {
+      // 审查表 ffmpeg:332：读 sps[1..3] 前先验长度。SPS 至少 4 字节（NAL 头 +
+      // profile/compat/level），SPS/PPS 长度字段是 16 位，超限拼出的 avcC 必坏；
+      // 不合格就按补不上处理（走下方失败收尾 seek 回开头），不越界读、不截断长度。
+      if (sps_len < 4 || sps_len > 65535 || pps_len <= 0 || pps_len > 65535) {
+        trace_line("remux 流 %u 手动补 extradata：SPS/PPS 长度不合格 SPS=%d PPS=%d",
+                   stream_index, sps_len, pps_len);
+        av_free(sps);
+        av_free(pps);
+        ret = av_seek_frame(in_ctx, -1, 0, AVSEEK_FLAG_BACKWARD);
+        return ret < 0 ? ret : AVERROR_INVALIDDATA;
+      }
       // 拼 AVCC（avcC）：1 | SPS[1..3] | 0xFF | 0xE1 | SPS 长度+SPS | PPS 个数 |
       // PPS 长度+PPS。
+      // 审查表 ffmpeg:324：extradata 须按 FFmpeg 契约预留零填充区
+      // （AV_INPUT_BUFFER_PADDING_SIZE），extradata_size 仍只记有效长度。
       int total = 6 + 2 + sps_len + 1 + 2 + pps_len;
-      uint8_t *ext = (uint8_t *)av_malloc(total);
+      uint8_t *ext = (uint8_t *)av_mallocz(total + AV_INPUT_BUFFER_PADDING_SIZE);
       int p = 0;
       if (!ext) {
         av_free(sps);
@@ -353,7 +369,8 @@ int fill_extradata_manual(AVFormatContext *in_ctx, unsigned int stream_index) {
       trace_line("remux 流 %u 手动补 extradata 成功：extradata=%d（SPS=%d 字节 PPS=%d 字节）",
                  stream_index, total, sps_len, pps_len);
     } else {
-      uint8_t *ext = (uint8_t *)av_malloc(2);
+      // 审查表 ffmpeg:324：同 H.264，预留零填充区，size 仍记 2。
+      uint8_t *ext = (uint8_t *)av_mallocz(2 + AV_INPUT_BUFFER_PADDING_SIZE);
       if (!ext) {
         return AVERROR(ENOMEM);
       }
@@ -386,10 +403,97 @@ int fill_extradata_manual(AVFormatContext *in_ctx, unsigned int stream_index) {
 }
 
  
+/** 审查表 ffmpeg:401：样本格式按流的封装格式 + extradata 判定，不只靠包头起始码
+ * （合法 AVCC 长度前缀 00 00 01 xx 也像起始码，误判会把已封装样本转坏）。
+ * 判定在 find_stream_info 后、补 extradata 前做（手动补的 AVCC 会盖掉原始信号）：
+ * - Annex B 容器（mpegts/裸 h264 等）：样本必是起始码格式，extradata 是什么都不算；
+ * - 长度前缀容器（mov/mp4、matroska、flv、dash）：样本必是 AVCC 长度前缀
+ *   （AAC 必是裸帧），包头长得像起始码/ADTS 同步字也不转换；
+ * - 其余容器（hls 内层可能是 TS 也可能是 fMP4、未知封装）：看 extradata——
+ *   AVCC 格式（首字节 1 + 长度字段标记位）判长度前缀，Annex B 形式判起始码；
+ *   都没有才退回包头启发式，且启发式要求整包严格解析得通（见 annexb_to_avcc /
+ *   parse_adts_frames 的 heuristic 分支），解析不通按已封装样本原样放行。 */
+enum SampleFormat {
+  SAMPLE_HEURISTIC = 0,     // 封装与 extradata 都定不了，整包严格解析才转换
+  SAMPLE_ANNEXB,            // H.264 起始码格式，须转 AVCC
+  SAMPLE_LENGTH_PREFIXED,   // H.264 已是 AVCC 长度前缀，不动
+  SAMPLE_ADTS,              // AAC 带 ADTS 头，须去头（多帧拆包）
+  SAMPLE_RAW,               // AAC 已是裸帧，不动
+};
+
+bool iformat_name_has(const AVFormatContext *ctx, const char *token) {
+  if (!ctx || !ctx->iformat || !ctx->iformat->name) {
+    return false;
+  }
+  // iformat->name 是逗号分隔的别名表（如 "mov,mp4,m4a,3gp,3g2,mj2"），按整词比
+  const char *name = ctx->iformat->name;
+  size_t token_len = strlen(token);
+  const char *p = name;
+  while (*p) {
+    const char *comma = strchr(p, ',');
+    size_t len = comma ? static_cast<size_t>(comma - p) : strlen(p);
+    if (len == token_len && strncmp(p, token, len) == 0) {
+      return true;
+    }
+    if (!comma) {
+      break;
+    }
+    p = comma + 1;
+  }
+  return false;
+}
+
+int determine_sample_format(const AVFormatContext *in_ctx, const AVStream *st) {
+  enum AVCodecID codec_id = st->codecpar->codec_id;
+  if (codec_id == AV_CODEC_ID_H264) {
+    if (iformat_name_has(in_ctx, "mpegts") || iformat_name_has(in_ctx, "mpegtsraw") ||
+        iformat_name_has(in_ctx, "h264") || iformat_name_has(in_ctx, "mpeg") ||
+        iformat_name_has(in_ctx, "mpegvideo")) {
+      return SAMPLE_ANNEXB;
+    }
+    if (iformat_name_has(in_ctx, "mov") || iformat_name_has(in_ctx, "mp4") ||
+        iformat_name_has(in_ctx, "matroska") || iformat_name_has(in_ctx, "webm") ||
+        iformat_name_has(in_ctx, "flv") || iformat_name_has(in_ctx, "dash")) {
+      return SAMPLE_LENGTH_PREFIXED;
+    }
+    const uint8_t *ext = st->codecpar->extradata;
+    int ext_size = st->codecpar->extradata_size;
+    // AVCC（avcC）格式：configurationVersion=1、lengthSizeMinusOne 标记位 111111xx、
+    // numOfSequenceParameterSets 标记位 111xxxxx
+    if (ext && ext_size >= 7 && ext[0] == 1 && (ext[4] & 0xFC) == 0xFC &&
+        (ext[5] & 0xE0) == 0xE0) {
+      return SAMPLE_LENGTH_PREFIXED;
+    }
+    if (ext && ext_size >= 3 && ext[0] == 0 && ext[1] == 0 && ext[2] == 1) {
+      return SAMPLE_ANNEXB;
+    }
+    return SAMPLE_HEURISTIC;
+  }
+  if (codec_id == AV_CODEC_ID_AAC) {
+    if (iformat_name_has(in_ctx, "mpegts") || iformat_name_has(in_ctx, "mpegtsraw") ||
+        iformat_name_has(in_ctx, "aac") || iformat_name_has(in_ctx, "mpeg")) {
+      return SAMPLE_ADTS;
+    }
+    if (iformat_name_has(in_ctx, "mov") || iformat_name_has(in_ctx, "mp4") ||
+        iformat_name_has(in_ctx, "m4a") || iformat_name_has(in_ctx, "matroska") ||
+        iformat_name_has(in_ctx, "webm") || iformat_name_has(in_ctx, "flv") ||
+        iformat_name_has(in_ctx, "dash")) {
+      return SAMPLE_RAW;
+    }
+    return SAMPLE_HEURISTIC;
+  }
+  return SAMPLE_HEURISTIC;
+}
+
 /** r163：Annex B（起始码 0x000001/0x00000001）转 AVCC（4 字节大端长度 + NAL）。
  * 返回 0=已转换（*out 为 av_malloc 的新 buffer，*out_size 为其长度），
- * 1=包数据不是以起始码开头（已是 AVCC，原样不动），<0=出错。 */
-static int annexb_to_avcc(const uint8_t *data, int size, uint8_t **out, int *out_size) {
+ * 1=不是 Annex B（原样不动），<0=出错。
+ * heuristic=true（格式未定、靠包头猜）时整包须严格解析：每个 NAL 头
+ * forbidden_zero_bit=0 且类型合法，否则判“不是 Annex B”原样放行——
+ * AVCC 长度前缀 00 00 01 00 的下一字节是 NAL 头位置上的 0x00（类型 0），
+ * 正好被这条挡下。heuristic=false（容器已定 Annex B）时解析不通是真损坏，报错。 */
+static int annexb_to_avcc(const uint8_t *data, int size, uint8_t **out, int *out_size,
+                          bool heuristic) {
   uint8_t *buf = nullptr;
   int buf_cap = 0;
   int out_pos = 0;
@@ -417,9 +521,10 @@ static int annexb_to_avcc(const uint8_t *data, int size, uint8_t **out, int *out
                data[pos + 2] == 0 && data[pos + 3] == 1) {
       sc_len = 4;
     } else {
-      // 不在起始码上：Annex B 里 NAL 之间必有起始码，走到这里说明数据已损坏
+      // 不在起始码上：Annex B 里 NAL 之间必有起始码，走到这里说明数据已损坏；
+      // 启发式判定下则更可能是 AVCC 样本的巧合前缀，按不是 Annex B 放行
       av_free(buf);
-      return AVERROR_INVALIDDATA;
+      return heuristic ? 1 : AVERROR_INVALIDDATA;
     }
     int nal_start = pos + sc_len;
     int next = nal_start;
@@ -440,6 +545,16 @@ static int annexb_to_avcc(const uint8_t *data, int size, uint8_t **out, int *out
     }
     int nal_len = nal_end - nal_start;
     if (nal_len > 0) {
+      // NAL 头校验：forbidden_zero_bit 必须为 0，类型须是已知 NAL 类型
+      // （1-12 切片/IDR/SEI/SPS/PPS/AUD 等，19-21 切片扩展）
+      int nal_type = data[nal_start] & 0x1F;
+      bool nal_ok = (data[nal_start] & 0x80) == 0 &&
+                    ((nal_type >= 1 && nal_type <= 12) ||
+                     (nal_type >= 19 && nal_type <= 21));
+      if (!nal_ok) {
+        av_free(buf);
+        return heuristic ? 1 : AVERROR_INVALIDDATA;
+      }
       if (out_pos + 4 + nal_len > buf_cap) {
         av_free(buf);
         return AVERROR_INVALIDDATA;
@@ -455,64 +570,73 @@ static int annexb_to_avcc(const uint8_t *data, int size, uint8_t **out, int *out
   }
   if (out_pos == 0) {
     av_free(buf);
-    return AVERROR_INVALIDDATA;
+    return heuristic ? 1 : AVERROR_INVALIDDATA;
   }
   *out = buf;
   *out_size = out_pos;
   return 0;
 }
 
-/** r163：AAC 包去 ADTS 头，只留帧负载。包内可能含一帧或多帧 ADTS，每帧去掉
- * 7 字节头（无 CRC）或 9 字节头（有 CRC），把负载拼起来。
- * 返回 0=已去头（*out 为 av_malloc 的新 buffer），1=不是 ADTS（原样不动），
- * <0=出错。 */
-static int strip_adts(const uint8_t *data, int size, uint8_t **out, int *out_size) {
-  uint8_t *buf = nullptr;
-  int out_pos = 0;
+/** 审查表 ffmpeg:496：解析包内 ADTS 帧序列，payloads 收每帧负载的 (偏移, 长度)。
+ * 返回 0=整包是完整 ADTS 帧序列（尾部全零填充除外）；1=不是 ADTS（原样不动）；
+ * <0=已定 ADTS 格式但数据损坏/未完整消费（截断帧、异常尾部），报错不静默丢弃。
+ * heuristic=true 时解析不通一律判“不是 ADTS”放行：裸 AAC 帧负载偶然以同步字
+ * 开头，也极难整包恰好拼成 profile/采样率/声道一致、帧长严丝合缝的 ADTS 序列。 */
+static int parse_adts_frames(const uint8_t *data, int size, bool heuristic,
+                             std::vector<std::pair<int, int>> *payloads) {
+  payloads->clear();
+  if (!data || size < 7 || !(data[0] == 0xFF && (data[1] & 0xF6) == 0xF0)) {
+    return 1; // 无同步字（或 layer 位非 0）：不是 ADTS
+  }
   int pos = 0;
-  if (!data || size <= 0 || !out || !out_size) {
-    return AVERROR_INVALIDDATA;
-  }
-  if (!(size >= 2 && data[0] == 0xFF && (data[1] & 0xF0) == 0xF0)) {
-    return 1; // 不是 ADTS，原样不动
-  }
-  buf = (uint8_t *)av_malloc(size);
-  if (!buf) {
-    return AVERROR(ENOMEM);
-  }
+  int profile = -1;
+  int sfi = -1;
+  int ch = -1;
   while (pos + 7 <= size) {
-    if (!(data[pos] == 0xFF && (data[pos + 1] & 0xF0) == 0xF0)) {
-      break; // 剩下的不是 ADTS 帧头，停下（不应该出现，防死循环）
+    if (!(data[pos] == 0xFF && (data[pos + 1] & 0xF6) == 0xF0)) {
+      break;
     }
     int protection_absent = data[pos + 1] & 0x1;
     int header_len = protection_absent ? 7 : 9;
+    int frame_profile = (data[pos + 2] >> 6) & 0x3;
+    int frame_sfi = (data[pos + 2] >> 2) & 0xF;
+    int frame_ch = ((data[pos + 2] & 0x1) << 2) | ((data[pos + 3] >> 6) & 0x3);
     int frame_len = ((data[pos + 3] & 0x3) << 11) | (data[pos + 4] << 3) |
                     ((data[pos + 5] >> 5) & 0x7);
-    if (frame_len < header_len || pos + frame_len > size) {
-      av_free(buf);
-      return AVERROR_INVALIDDATA;
+    if (frame_sfi > 11 || frame_len <= header_len || pos + frame_len > size ||
+        (profile >= 0 && (frame_profile != profile || frame_sfi != sfi ||
+                          frame_ch != ch))) {
+      payloads->clear();
+      return heuristic ? 1 : AVERROR_INVALIDDATA;
     }
-    int payload_len = frame_len - header_len;
-    memcpy(buf + out_pos, data + pos + header_len, payload_len);
-    out_pos += payload_len;
+    profile = frame_profile;
+    sfi = frame_sfi;
+    ch = frame_ch;
+    payloads->push_back(std::make_pair(pos + header_len, frame_len - header_len));
     pos += frame_len;
   }
-  if (out_pos == 0) {
-    av_free(buf);
-    return AVERROR_INVALIDDATA;
+  if (payloads->empty()) {
+    return heuristic ? 1 : AVERROR_INVALIDDATA;
   }
-  *out = buf;
-  *out_size = out_pos;
+  // 校验完整消费：剩余字节只许是全零填充，非零尾部是异常数据，不静默丢弃
+  for (int i = pos; i < size; i++) {
+    if (data[i] != 0) {
+      payloads->clear();
+      return heuristic ? 1 : AVERROR_INVALIDDATA;
+    }
+  }
   return 0;
 }
 
-/** r163：把一个包的数据就地换成 MP4 要求的样本格式。
+/** r163：把一个包的数据就地换成 MP4 要求的样本格式（单样本情形）。
  * H.264：Annex B（起始码）-> AVCC（4 字节大端长度 + NAL 数据）；
- * AAC：去 ADTS 头，只留帧负载。已是目标格式时原样不动。
+ * AAC：单帧 ADTS 去头只留负载（多帧由调用方先拆包，见 split_adts_packet）。
+ * sample_format 由 determine_sample_format 按封装/extradata 定（审查表 401）：
+ * 已定为目标格式时原样不动，不再看包头。
  * 返回 0=已转换（*old_size/*new_size 为转换前后字节数），1=无需转换，
  * <0=出错（不崩，调用方走错误路径退回系统转码）。 */
 static int convert_packet_for_mp4(AVPacket *pkt, enum AVCodecID codec_id,
-                                  int *old_size, int *new_size) {
+                                  int sample_format, int *old_size, int *new_size) {
   uint8_t *new_buf = nullptr;
   int new_len = 0;
   int ret = 0;
@@ -526,9 +650,30 @@ static int convert_packet_for_mp4(AVPacket *pkt, enum AVCodecID codec_id,
     return 1;
   }
   if (codec_id == AV_CODEC_ID_H264) {
-    ret = annexb_to_avcc(pkt->data, pkt->size, &new_buf, &new_len);
+    if (sample_format == SAMPLE_LENGTH_PREFIXED) {
+      return 1;
+    }
+    ret = annexb_to_avcc(pkt->data, pkt->size, &new_buf, &new_len,
+                         sample_format == SAMPLE_HEURISTIC);
   } else if (codec_id == AV_CODEC_ID_AAC) {
-    ret = strip_adts(pkt->data, pkt->size, &new_buf, &new_len);
+    if (sample_format == SAMPLE_RAW) {
+      return 1;
+    }
+    std::vector<std::pair<int, int>> payloads;
+    ret = parse_adts_frames(pkt->data, pkt->size,
+                            sample_format == SAMPLE_HEURISTIC, &payloads);
+    if (ret == 0) {
+      if (payloads.size() != 1) {
+        // 多帧应由调用方拆包；走到这里说明拆包判定与此处不一致，报错不拼样本
+        return AVERROR_INVALIDDATA;
+      }
+      new_len = payloads[0].second;
+      new_buf = (uint8_t *)av_malloc(new_len);
+      if (!new_buf) {
+        return AVERROR(ENOMEM);
+      }
+      memcpy(new_buf, pkt->data + payloads[0].first, new_len);
+    }
   } else {
     return 1;
   }
@@ -568,12 +713,70 @@ static int convert_packet_for_mp4(AVPacket *pkt, enum AVCodecID codec_id,
   return 0;
 }
 
+/** 审查表 ffmpeg:496：多帧 ADTS 包拆成逐帧 MP4 样本（旧实现把多帧负载拼成
+ * 单个样本，丢帧边界）。每帧一个新 AVPacket 进 out（调用方负责 av_packet_free），
+ * 时间戳按帧时长递增：优先用原包 duration 均分（已 rescale 到输出 time_base），
+ * 原包无 duration 时按 1024 采样/帧与采样率换算；两者都无则时长 0，
+ * 靠调用方时间戳钳位保单调。返回 0 成功，<0 出错（out 已清理）。 */
+static int split_adts_packet(const AVPacket *pkt,
+                             const std::vector<std::pair<int, int>> &payloads,
+                             AVRational out_time_base, int sample_rate,
+                             std::vector<AVPacket *> *out) {
+  int frames = static_cast<int>(payloads.size());
+  int64_t frame_duration = 0;
+  if (pkt->duration > 0) {
+    frame_duration = pkt->duration / frames;
+  } else if (sample_rate > 0) {
+    frame_duration = av_rescale_q(1024, av_make_q(1, sample_rate), out_time_base);
+  }
+  for (int i = 0; i < frames; i++) {
+    AVPacket *sub = av_packet_alloc();
+    if (!sub) {
+      for (size_t j = 0; j < out->size(); j++) {
+        av_packet_free(&(*out)[j]);
+      }
+      out->clear();
+      return AVERROR(ENOMEM);
+    }
+    int ret = av_new_packet(sub, payloads[i].second);
+    if (ret < 0) {
+      av_packet_free(&sub);
+      for (size_t j = 0; j < out->size(); j++) {
+        av_packet_free(&(*out)[j]);
+      }
+      out->clear();
+      return ret;
+    }
+    memcpy(sub->data, pkt->data + payloads[i].first, payloads[i].second);
+    sub->stream_index = pkt->stream_index;
+    sub->flags = (i == 0) ? pkt->flags : 0;
+    sub->pos = -1;
+    sub->duration = frame_duration;
+    sub->pts = (pkt->pts == AV_NOPTS_VALUE)
+                   ? AV_NOPTS_VALUE
+                   : pkt->pts + frame_duration * i;
+    sub->dts = (pkt->dts == AV_NOPTS_VALUE)
+                   ? AV_NOPTS_VALUE
+                   : pkt->dts + frame_duration * i;
+    out->push_back(sub);
+  }
+  return 0;
+}
+
 } // namespace
 
 extern "C" void ffmpeg_set_trace_path(const char *path) {
   if (path) {
     g_trace_path = path;
   }
+}
+
+/** 供 aria2_bridge 取应用私有目录：追踪文件由 ArkTS 在 EntryAbility.onCreate
+ * 以 filesDir/ffmpeg-trace.txt 注入，其父目录即应用私有目录（filesDir）。
+ * 返回内部串指针，只读；未注入时为空串。声明在 aria2_bridge.cpp 侧 extern，
+ * 不进头文件（非 NAPI 导出面）。 */
+extern "C" const char *ffmpeg_trace_path(void) {
+  return g_trace_path.c_str();
 }
 
 /** 输入子文件（裁头/小样本探测用）：把本地文件从 base 偏移起、至多 limit 字节
@@ -776,6 +979,10 @@ static int remux_impl(const char *input, const char *output, AVDictionary *opts,
   int ret = 0;
   int pkt_count = 0; // 声明放函数顶部：后面的 goto done 不能跳过带初始化的变量声明
   int *stream_map = nullptr; // 输入流序号 -> 输出流序号（-1 表示跳过，非音视频流不进输出）
+  int stream_map_len = 0;    // stream_map 实际长度（审查表 1034：nb_streams 读取中可能变大，
+                             // 访问映射一律按此长度校验，新增流的包跳过）
+  std::vector<int> sample_formats; // 每条输入流的样本格式（审查表 401，补 extradata 前判定）
+  std::vector<AVPacket *> pending; // ADTS 拆出的子包（审查表 496，done 处统一释放兜底）
   int copied = 0;            // 实际复制的流数
   int skipped = 0;           // 跳过的流数
   int video_conv_logged = 0; // 首个视频包的 Annex B 转 AVCC 追踪只记一次
@@ -872,6 +1079,11 @@ static int remux_impl(const char *input, const char *output, AVDictionary *opts,
                  st->codecpar->ch_layout.nb_channels);
     }
   }
+  // 审查表 401：样本格式先于补 extradata 判定——手动补会把 extradata 改写成
+  // AVCC 形式，补完再看就分不清 TS 的 Annex B 样本与 MP4 的长度前缀样本。
+  for (unsigned int i = 0; i < in_ctx->nb_streams; i++) {
+    sample_formats.push_back(determine_sample_format(in_ctx, in_ctx->streams[i]));
+  }
   // r160：解析器补 extradata。find_stream_info 没抽出 SPS/PPS（H.264）或 ASC（AAC）时，
   // MP4 写头需要它；用解析器读包补。补不上不崩，留给 r159 写头前校验兜底（退回系统转码）。
   for (unsigned int i = 0; i < in_ctx->nb_streams; i++) {
@@ -889,7 +1101,15 @@ static int remux_impl(const char *input, const char *output, AVDictionary *opts,
         // extradata（H.264 拼 AVCC、AAC 拼 AudioSpecificConfig）；仍补不上就留给
         // r159 写头前校验兜底（退回系统转码）。
         trace_line("remux 流 %u 解析器补 extradata 失败 ret=%d，尝试手动补", i, ret);
-        ret = fill_extradata_manual(in_ctx, i);
+        // 审查表 401：手动补按 Annex B/ADTS 扫包，只对样本确为该格式的流成立；
+        // 已定为长度前缀/裸帧的流扫包只会扫出假 SPS/ASC，跳过留给写头校验兜底。
+        int fmt = (i < sample_formats.size()) ? sample_formats[i] : SAMPLE_HEURISTIC;
+        if (fmt == SAMPLE_LENGTH_PREFIXED || fmt == SAMPLE_RAW) {
+          trace_line("remux 流 %u 样本已是封装格式，跳过手动补 extradata", i);
+          ret = AVERROR_INVALIDDATA;
+        } else {
+          ret = fill_extradata_manual(in_ctx, i);
+        }
         if (ret < 0) {
           trace_line("remux 流 %u 手动补 extradata 也失败 ret=%d，继续（写头前校验会兜底）", i,
                      ret);
@@ -924,7 +1144,8 @@ static int remux_impl(const char *input, const char *output, AVDictionary *opts,
   trace_line("remux 打开输出成功");
   // r158：只复制音视频流。HLS 的 .ts 里常有一条 timed ID3 元数据流（AVMEDIA_TYPE_DATA），
   // MP4 封装器处理不了这种流，avformat_write_header 里崩；直接跳过，不建输出流。
-  stream_map = new int[in_ctx->nb_streams];
+  stream_map_len = static_cast<int>(in_ctx->nb_streams);
+  stream_map = new int[stream_map_len > 0 ? stream_map_len : 1];
   for (unsigned int i = 0; i < in_ctx->nb_streams; i++) {
     AVStream *in_stream = in_ctx->streams[i];
     enum AVMediaType type = in_stream->codecpar->codec_type;
@@ -966,7 +1187,7 @@ static int remux_impl(const char *input, const char *output, AVDictionary *opts,
   // r159：写输出头前校验。MP4 写 avcC/esds 需要视频/音频流的 extradata（H.264 SPS/PPS、
   // AAC AudioSpecificConfig）；缺失时 avformat_write_header 可能崩。缺了就主动失败，
   // 走系统转码兜底，不调 write_header。
-  for (unsigned int i = 0; i < in_ctx->nb_streams; i++) {
+  for (int i = 0; i < stream_map_len; i++) {
     if (stream_map[i] < 0) {
       continue;
     }
@@ -1026,7 +1247,8 @@ static int remux_impl(const char *input, const char *output, AVDictionary *opts,
     }
     // r158：输出流序号与输入流序号不再一一对应（跳过的流不进输出），必须查表重映射；
     // 跳过的流（元数据等）的包直接丢弃；序号越界的包也丢弃，防损坏文件越界访问。
-    if (pkt->stream_index < 0 || (unsigned int)pkt->stream_index >= in_ctx->nb_streams) {
+    // 审查表 1034：按 stream_map 实际长度校验，不按可能已变大的 nb_streams
+    if (pkt->stream_index < 0 || pkt->stream_index >= stream_map_len) {
       av_packet_unref(pkt);
       continue;
     }
@@ -1044,65 +1266,120 @@ static int remux_impl(const char *input, const char *output, AVDictionary *opts,
     //（带帧头），MP4 要求 H.264 为 AVCC（4 字节长度前缀）、AAC 为裸帧；
     // r162 把包原样写进 MP4，播放器解不出样本，报“格式不支持或文件受损”。
     // 放在 rescale 之后、写帧之前；转换失败走错误路径退回系统转码，不崩。
-    ret = convert_packet_for_mp4(pkt, in_stream->codecpar->codec_id, &conv_old, &conv_new);
-    if (ret < 0) {
-      set_err(errbuf, errbuf_size, ret, "样本格式转换失败");
-      trace_line("remux 样本格式转换失败 ret=%d", ret);
-      goto done;
-    }
-    if (ret == 0) {
-      if (in_stream->codecpar->codec_id == AV_CODEC_ID_H264) {
-        if (!video_conv_logged) {
-          trace_line("remux 视频包 Annex B 转 AVCC：旧=%d 字节 新=%d 字节", conv_old, conv_new);
-          video_conv_logged = 1;
+    // 审查表 401：转不转按 sample_formats（封装+extradata 判定），不看包头；
+    // 审查表 496：多帧 ADTS 先拆成逐帧子包 pending，再逐个写，不拼单样本。
+    int sample_format = (in_index >= 0 &&
+                         static_cast<size_t>(in_index) < sample_formats.size())
+                            ? sample_formats[static_cast<size_t>(in_index)]
+                            : SAMPLE_HEURISTIC;
+    bool split_done = false;
+    if (in_stream->codecpar->codec_id == AV_CODEC_ID_AAC &&
+        sample_format != SAMPLE_RAW && pkt->data && pkt->size > 0) {
+      std::vector<std::pair<int, int>> payloads;
+      int parse_ret = parse_adts_frames(pkt->data, pkt->size,
+                                        sample_format == SAMPLE_HEURISTIC,
+                                        &payloads);
+      if (parse_ret == 0 && payloads.size() > 1) {
+        conv_old = pkt->size;
+        conv_new = 0;
+        for (size_t k = 0; k < payloads.size(); k++) {
+          conv_new += payloads[k].second;
         }
-      } else if (in_stream->codecpar->codec_id == AV_CODEC_ID_AAC) {
+        ret = split_adts_packet(pkt, payloads, out_stream->time_base,
+                                in_stream->codecpar->sample_rate, &pending);
+        if (ret < 0) {
+          set_err(errbuf, errbuf_size, ret, "ADTS 拆包失败");
+          trace_line("remux ADTS 拆包失败 ret=%d", ret);
+          goto done;
+        }
+        split_done = true;
         if (!audio_conv_logged) {
-          trace_line("remux 音频包去 ADTS 头：旧=%d 字节 新=%d 字节", conv_old, conv_new);
+          trace_line("remux 音频包多帧 ADTS 拆包：%d 帧 旧=%d 字节 新=%d 字节",
+                     static_cast<int>(payloads.size()), conv_old, conv_new);
           audio_conv_logged = 1;
         }
       }
     }
-    int64_t pkt_pos = pkt->pos;
-    int64_t raw_pts = pkt->pts;
-    int64_t raw_dts = pkt->dts;
-    sanitize_packet_ts(pkt, out_stream, &clamp_states[out_index], pkt_count,
-                       &ts_clamps, &ts_rebases);
-    pkt->pos = -1;
-    int64_t log_pts = pkt->pts;
-    int64_t log_dts = pkt->dts;
-    int64_t log_dur = pkt->duration;
-    int log_size = pkt->size;
-    ret = av_interleaved_write_frame(out_ctx, pkt);
-    av_packet_unref(pkt);
-    if (ret < 0) {
-      // 错误带包定位：pkt/written 区分失败在头部还是中后段（ETS 据 written
-      // 判定裁头是否还有意义），stream/dts/pts 定位坏包。
-      int64_t written = out_ctx->pb ? avio_tell(out_ctx->pb) : -1;
-      set_err(errbuf, errbuf_size, ret, "写分片失败");
-      if (errbuf && errbuf_size > 0) {
-        size_t used = strlen(errbuf);
-        const char *cn = avcodec_get_name(in_stream->codecpar->codec_id);
-        snprintf(errbuf + used, errbuf_size - used,
-                 " pkt=%d written=%lld stream=%d(in=%d %s/%s tb=%d/%d->%d/%d) "
-                 "dts=%lld pts=%lld raw_dts=%lld raw_pts=%lld",
-                 pkt_count, (long long)written, out_index,
-                 in_index,
-                 av_get_media_type_string(in_stream->codecpar->codec_type),
-                 cn ? cn : "?", in_stream->time_base.num, in_stream->time_base.den,
-                 out_stream->time_base.num, out_stream->time_base.den,
-                 (long long)log_dts, (long long)log_pts,
-                 (long long)raw_dts, (long long)raw_pts);
+    if (!split_done) {
+      ret = convert_packet_for_mp4(pkt, in_stream->codecpar->codec_id,
+                                   sample_format, &conv_old, &conv_new);
+      if (ret < 0) {
+        set_err(errbuf, errbuf_size, ret, "样本格式转换失败");
+        trace_line("remux 样本格式转换失败 ret=%d", ret);
+        goto done;
       }
-      trace_line("remux 写分片失败 ret=%d 包=%d 流=%d dts=%lld pts=%lld dur=%lld "
-                 "size=%d pos=%lld written=%lld clamps=%d rebases=%d",
-                 ret, pkt_count, out_index, (long long)log_dts, (long long)log_pts,
-                 (long long)log_dur, log_size, (long long)pkt_pos,
-                 (long long)written, ts_clamps, ts_rebases);
-      goto done;
+      if (ret == 0) {
+        if (in_stream->codecpar->codec_id == AV_CODEC_ID_H264) {
+          if (!video_conv_logged) {
+            trace_line("remux 视频包 Annex B 转 AVCC：旧=%d 字节 新=%d 字节", conv_old, conv_new);
+            video_conv_logged = 1;
+          }
+        } else if (in_stream->codecpar->codec_id == AV_CODEC_ID_AAC) {
+          if (!audio_conv_logged) {
+            trace_line("remux 音频包去 ADTS 头：旧=%d 字节 新=%d 字节", conv_old, conv_new);
+            audio_conv_logged = 1;
+          }
+        }
+      }
+    }
+    // 逐个写：拆包时写 pending 子包，否则写 pkt 本身
+    int write_count = split_done ? static_cast<int>(pending.size()) : 1;
+    for (int wi = 0; wi < write_count; wi++) {
+      AVPacket *wpkt = split_done ? pending[static_cast<size_t>(wi)] : pkt;
+      int64_t pkt_pos = wpkt->pos;
+      int64_t raw_pts = wpkt->pts;
+      int64_t raw_dts = wpkt->dts;
+      sanitize_packet_ts(wpkt, out_stream, &clamp_states[out_index], pkt_count,
+                         &ts_clamps, &ts_rebases);
+      wpkt->pos = -1;
+      int64_t log_pts = wpkt->pts;
+      int64_t log_dts = wpkt->dts;
+      int64_t log_dur = wpkt->duration;
+      int log_size = wpkt->size;
+      ret = av_interleaved_write_frame(out_ctx, wpkt);
+      av_packet_unref(wpkt);
+      if (ret < 0) {
+        // 错误带包定位：pkt/written 区分失败在头部还是中后段（ETS 据 written
+        // 判定裁头是否还有意义），stream/dts/pts 定位坏包。
+        int64_t written = out_ctx->pb ? avio_tell(out_ctx->pb) : -1;
+        set_err(errbuf, errbuf_size, ret, "写分片失败");
+        if (errbuf && errbuf_size > 0) {
+          size_t used = strlen(errbuf);
+          const char *cn = avcodec_get_name(in_stream->codecpar->codec_id);
+          snprintf(errbuf + used, errbuf_size - used,
+                   " pkt=%d written=%lld stream=%d(in=%d %s/%s tb=%d/%d->%d/%d) "
+                   "dts=%lld pts=%lld raw_dts=%lld raw_pts=%lld",
+                   pkt_count, (long long)written, out_index,
+                   in_index,
+                   av_get_media_type_string(in_stream->codecpar->codec_type),
+                   cn ? cn : "?", in_stream->time_base.num, in_stream->time_base.den,
+                   out_stream->time_base.num, out_stream->time_base.den,
+                   (long long)log_dts, (long long)log_pts,
+                   (long long)raw_dts, (long long)raw_pts);
+        }
+        trace_line("remux 写分片失败 ret=%d 包=%d 流=%d dts=%lld pts=%lld dur=%lld "
+                   "size=%d pos=%lld written=%lld clamps=%d rebases=%d",
+                   ret, pkt_count, out_index, (long long)log_dts, (long long)log_pts,
+                   (long long)log_dur, log_size, (long long)pkt_pos,
+                   (long long)written, ts_clamps, ts_rebases);
+        goto done; // pending 子包在 done 处统一释放
+      }
+    }
+    if (split_done) {
+      for (size_t k = 0; k < pending.size(); k++) {
+        av_packet_free(&pending[k]);
+      }
+      pending.clear();
+      av_packet_unref(pkt);
     }
   }
-  // av_read_frame 返回 <0 只是读完了（EOF），不是错误；只有真正的写失败才算失败
+  // 审查表 1022：只有 AVERROR_EOF 是正常读完；网络/磁盘/解复用错误保留错误码
+  // 直接失败，不进写尾——旧实现把残缺文件写尾后报成功。
+  if (ret != AVERROR_EOF) {
+    set_err(errbuf, errbuf_size, ret, "读取输入失败");
+    trace_line("remux 读取输入失败 ret=%d 包=%d", ret, pkt_count);
+    goto done;
+  }
   trace_line("remux 读完，共 %d 包 clamps=%d rebases=%d written=%lld", pkt_count,
              ts_clamps, ts_rebases,
              (long long)(out_ctx->pb ? avio_tell(out_ctx->pb) : -1));
@@ -1132,6 +1409,10 @@ done:
   if (pkt) {
     av_packet_free(&pkt);
   }
+  for (size_t k = 0; k < pending.size(); k++) {
+    av_packet_free(&pending[k]);
+  }
+  pending.clear();
   delete[] stream_map;
   delete[] clamp_states;
   if (out_ctx) {
@@ -1146,6 +1427,9 @@ done:
   // 子文件 AVIO 是 CUSTOM_IO，close_input 不释放，手动收（顺序：先关输入
   // 上下文，再释放 AVIO 与 FILE）。
   if (sub_avio) {
+    // 审查表 1149：avio_context_free 不释放 buffer，先 av_freep 再释放上下文，
+    // 否则每次裁头/小样本探测泄漏 64KB 缓冲
+    av_freep(&sub_avio->buffer);
     avio_context_free(&sub_avio);
   }
   if (subfile) {
@@ -1250,9 +1534,12 @@ struct MergeSource {
   AVPacket *pkt = nullptr;      // 当前包（已读未写），没有为 nullptr
   bool eof = false;
   int *stream_map = nullptr;    // 输入流序号 -> 输出流序号（-1 表示不采用）
+  int stream_map_len = 0;       // stream_map 实际长度（审查表 1034 合并路径同口径）
 };
 
-/** 读下一包到 src->pkt（EOF 时 eof=true）。成功/读完返回 0，真正出错返回 <0。 */
+/** 读下一包到 src->pkt（EOF 时 eof=true）。成功/读完返回 0，真正出错返回 <0。
+ * 审查表 1267：只把 AVERROR_EOF 当读完；EAGAIN 有界重试（本地文件基本不会有，
+ * 网络输入给 0.5 秒窗口）；其余错误原样传播，不再冒充 EOF 输出缺流文件报成功。 */
 int merge_read_next(MergeSource *src) {
   if (src->eof) {
     return 0;
@@ -1263,11 +1550,21 @@ int merge_read_next(MergeSource *src) {
       return AVERROR(ENOMEM);
     }
   }
-  int ret = av_read_frame(src->ctx, src->pkt);
-  if (ret < 0) {
+  int ret = AVERROR(EAGAIN);
+  for (int attempt = 0; attempt < 50 && ret == AVERROR(EAGAIN); attempt++) {
+    if (attempt > 0) {
+      av_usleep(10000);
+    }
+    ret = av_read_frame(src->ctx, src->pkt);
+  }
+  if (ret == AVERROR_EOF) {
     src->eof = true;
     av_packet_unref(src->pkt);
     return 0;
+  }
+  if (ret < 0) {
+    av_packet_unref(src->pkt);
+    return ret;
   }
   return 0;
 }
@@ -1276,6 +1573,10 @@ int merge_read_next(MergeSource *src) {
 int64_t merge_pkt_dts_us(MergeSource *src) {
   if (src->eof || !src->pkt) {
     return INT64_MAX;
+  }
+  if (src->pkt->stream_index < 0 ||
+      static_cast<unsigned int>(src->pkt->stream_index) >= src->ctx->nb_streams) {
+    return INT64_MAX; // 序号异常的包由主循环按 stream_map 长度丢弃
   }
   AVStream *st = src->ctx->streams[src->pkt->stream_index];
   int64_t dts = src->pkt->dts;
@@ -1300,6 +1601,8 @@ extern "C" int ffmpeg_merge(const char *video, const char *audio, const char *ou
   int ts_rebases = 0;
   int pkt_count = 0;
   int ret = 0;
+  int copied_video = 0; // 审查表 1370：写头前确认两路都真复制到了流
+  int copied_audio = 0;
 
   trace_maybe_truncate();
   trace_line("merge 开始 video=%s audio=%s output=%s", video, audio, output);
@@ -1338,7 +1641,8 @@ extern "C" int ffmpeg_merge(const char *video, const char *audio, const char *ou
   }
   trace_line("merge 打开输出成功");
   // 视频输入的流 -> 输出（只取视频流；音频流丢弃，用音频输入那条）
-  vsrc.stream_map = new int[vsrc.ctx->nb_streams];
+  vsrc.stream_map_len = static_cast<int>(vsrc.ctx->nb_streams);
+  vsrc.stream_map = new int[vsrc.stream_map_len > 0 ? vsrc.stream_map_len : 1];
   for (unsigned int i = 0; i < vsrc.ctx->nb_streams; i++) {
     AVStream *in_stream = vsrc.ctx->streams[i];
     if (in_stream->codecpar->codec_type == AVMEDIA_TYPE_VIDEO) {
@@ -1348,12 +1652,14 @@ extern "C" int ffmpeg_merge(const char *video, const char *audio, const char *ou
         goto done;
       }
       vsrc.stream_map[i] = static_cast<int>(out_ctx->nb_streams - 1);
+      copied_video++;
     } else {
       vsrc.stream_map[i] = -1;
     }
   }
   // 音频输入的流 -> 输出（只取音频流）
-  asrc.stream_map = new int[asrc.ctx->nb_streams];
+  asrc.stream_map_len = static_cast<int>(asrc.ctx->nb_streams);
+  asrc.stream_map = new int[asrc.stream_map_len > 0 ? asrc.stream_map_len : 1];
   for (unsigned int i = 0; i < asrc.ctx->nb_streams; i++) {
     AVStream *in_stream = asrc.ctx->streams[i];
     if (in_stream->codecpar->codec_type == AVMEDIA_TYPE_AUDIO) {
@@ -1363,9 +1669,18 @@ extern "C" int ffmpeg_merge(const char *video, const char *audio, const char *ou
         goto done;
       }
       asrc.stream_map[i] = static_cast<int>(out_ctx->nb_streams - 1);
+      copied_audio++;
     } else {
       asrc.stream_map[i] = -1;
     }
+  }
+  // 审查表 1370：任一路没复制到有效流就不写头——旧实现会成功生成单流文件
+  if (copied_video == 0 || copied_audio == 0) {
+    ret = AVERROR_INVALIDDATA;
+    set_err(errbuf, errbuf_size, ret,
+            copied_video == 0 ? "视频源无视频流" : "音频源无音频流");
+    trace_line("merge 流缺失 视频=%d 音频=%d", copied_video, copied_audio);
+    goto done;
   }
   ret = avformat_write_header(out_ctx, nullptr);
   if (ret < 0) {
@@ -1385,6 +1700,26 @@ extern "C" int ffmpeg_merge(const char *video, const char *audio, const char *ou
     goto done;
   }
   while (!vsrc.eof || !asrc.eof) {
+    // 审查表 1034：解复用中新增流的包序号超出 stream_map 长度，丢弃不越界访问
+    bool discarded = false;
+    MergeSource *both[2] = {&vsrc, &asrc};
+    for (int b = 0; b < 2; b++) {
+      MergeSource *one = both[b];
+      if (!one->eof && one->pkt &&
+          (one->pkt->stream_index < 0 ||
+           one->pkt->stream_index >= one->stream_map_len)) {
+        av_packet_unref(one->pkt);
+        ret = merge_read_next(one);
+        if (ret < 0) {
+          set_err(errbuf, errbuf_size, ret, "读包失败");
+          goto done;
+        }
+        discarded = true;
+      }
+    }
+    if (discarded) {
+      continue;
+    }
     MergeSource *src = nullptr;
     int64_t v_dts = merge_pkt_dts_us(&vsrc);
     int64_t a_dts = merge_pkt_dts_us(&asrc);
