@@ -52,6 +52,17 @@ export class MediaConverter {
   /** 按目标路径串行化的锁链：规范化目标路径 → 等待链尾 Promise。 */
   private static dstLocks: Map<string, Promise<void>> = new Map<string, Promise<void>>();
 
+  /** r765：阶段超时竞速——系统转码挂死不报错时不无限等。 */
+  private static raceTimeout<T>(p: Promise<T>, ms: number, label: string): Promise<T> {
+    return new Promise<T>((resolve: (v: T) => void, reject: (e: Error) => void): void => {
+      const tid: number = setTimeout((): void => {
+        reject(new Error(`转码${label}超时(${Math.floor(ms / 1000)}s)，保留原文件`));
+      }, ms);
+      p.then((v: T): void => { clearTimeout(tid); resolve(v); })
+        .catch((e: Error): void => { clearTimeout(tid); reject(e); });
+    });
+  }
+
   /** 独占临时路径：`${base}.${时间戳}.${序号}${suffix}`，不与任何已有文件重名。 */
   private static uniqueTmpPath(base: string, suffix: string): string {
     MediaConverter.tmpSeq++;
@@ -1197,27 +1208,15 @@ export class MediaConverter {
   static async transcodeToH264Aac(srcPath: string, dstPath: string,
     onProgress?: TranscodeProgress): Promise<string> {
     logInfo(`transcodeToH264Aac: ${srcPath} -> ${dstPath}`);
-    // r619：mediaserver 偶发 Service Died（media 服务被系统回收/重启），错误文案明确
-    // 要求「create a new avtranscoder instance again」。这里重建实例重试，最多 3 次，
-    // 每次间隔递增，给 mediaserver 重启留出时间。非 died 类错误不重试，直接抛。
-    let lastErr: Error = new Error('转码未执行');
-    for (let attempt: number = 0; attempt < 3; attempt++) {
-      try {
-        return await MediaConverter.transcode(srcPath, dstPath, false, onProgress);
-      } catch (e) {
-        lastErr = e as Error;
-        logWarn(`transcodeToH264Aac 第${attempt + 1}次失败: ${lastErr.message}`);
-        if (lastErr.message.toLowerCase().indexOf('died') < 0) {
-          throw lastErr;
-        }
-        if (attempt < 2) {
-          await new Promise<void>((resolve: (v: void) => void): void => {
-            setTimeout(resolve, 1500 * (attempt + 1));
-          });
-        }
-      }
+    // r763：mediaserver died 真机三连重试全败、白耗约56s（同一输入重试无自愈），
+    // 改单次快速失败，调用方保留 webm 成品；用户点重试合成时再试。
+    try {
+      return await MediaConverter.transcode(srcPath, dstPath, false, onProgress);
+    } catch (e) {
+      const err: Error = e as Error;
+      logWarn(`transcodeToH264Aac 失败不重试（快速失败保留webm）: ${err.message}`);
+      throw err;
     }
-    throw lastErr;
   }
 
   /** 系统转码入口：按目标串行化，内部走独占临时文件 + 发布。 */
@@ -1253,7 +1252,15 @@ export class MediaConverter {
     let failure: Error | null = null;
     try {
       srcFile = fs.openSync(srcPath, fs.OpenMode.READ_ONLY);
-      transcoder = await media.createAVTranscoder();
+      const createP: Promise<media.AVTranscoder> = media.createAVTranscoder();
+      try {
+        transcoder = await MediaConverter.raceTimeout(createP, 15000, '创建');
+      } catch (ce) {
+        createP.then((late: media.AVTranscoder): void => {
+          late.release().catch((): void => {});
+        }).catch((): void => {});
+        throw ce as Error;
+      }
       dstFile = fs.openSync(tmpPath,
         fs.OpenMode.CREATE | fs.OpenMode.READ_WRITE | fs.OpenMode.TRUNC);
       const tc: media.AVTranscoder = transcoder;
@@ -1269,31 +1276,60 @@ export class MediaConverter {
         // 2 Mbps：手机端重新编码 4 Mbps 会长时间满载（明显发热），2 Mbps 在手机屏幕上画质差别很小
         config.videoBitrate = 2000000;
       }
-      await tc.prepare(config);
+      await MediaConverter.raceTimeout(tc.prepare(config), 15000, 'prepare');
+      let settled: boolean = false;
+      let rejectDone: ((e: Error) => void) | null = null;
       const done: Promise<void> = new Promise<void>(
         (resolve: (v: void) => void, reject: (e: Error) => void): void => {
+          rejectDone = reject;
           tc.on('complete', (): void => {
-            resolve();
+            if (!settled) { settled = true; resolve(); }
           });
           tc.on('error', (err: BusinessError): void => {
-            reject(new Error(`转码失败: ${err.message}`));
+            if (!settled) { settled = true; reject(new Error(`转码失败: ${err.message}`)); }
           });
         });
-      // 提前挂 catch 防 start 失败时 done 的 rejection 无人处理
       done.catch((): void => {
       });
-      await tc.start();
-      // 每 500ms 读一次输出文件大小，推给调用方显示进度
-      if (onProgress) {
-        timerId = setInterval((): void => {
+      await MediaConverter.raceTimeout(tc.start(), 15000, 'start');
+      // r765：无条件看门狗——输出45s无增长判挂死（真机转码挂死3分钟CPU空闲，
+      // finalize硬超时先触发任务失败、webm未入库）；总上限按源大小放宽封顶900s。
+      let lastDstSize: number = -1;
+      let lastGrowAt: number = Date.now();
+      const totalCapMs: number = Math.min(300000,
+        Math.max(180000, Math.floor(srcSize / 1048576) * 2000));
+      timerId = setInterval((): void => {
+        const nowMs: number = Date.now();
+        let dstSize: number = lastDstSize;
+        try {
+          dstSize = fs.statSync(tmpPath).size;
+        } catch (e) {
+          dstSize = lastDstSize;
+        }
+        if (dstSize > lastDstSize) {
+          lastDstSize = dstSize;
+          lastGrowAt = nowMs;
+        }
+        if (onProgress) {
           try {
-            const dstSize: number = fs.statSync(tmpPath).size;
-            onProgress(dstSize, srcSize, Date.now() - startMs);
+            onProgress(dstSize, srcSize, nowMs - startMs);
           } catch (e) {
-            // 读不到就跳过这一次
           }
-        }, 500);
-      }
+        }
+        if (!settled && nowMs - startMs >= totalCapMs) {
+          settled = true;
+          logWarn(`转码看门狗：总时长超上限${Math.floor(totalCapMs / 1000)}s，保留原文件`);
+          if (rejectDone !== null) {
+            rejectDone(new Error('转码超时(总上限)，保留原文件'));
+          }
+        } else if (!settled && nowMs - lastGrowAt >= 45000) {
+          settled = true;
+          logWarn(`转码看门狗：输出45s无增长 dst=${dstSize}B src=${srcSize}B，判挂死保留原文件`);
+          if (rejectDone !== null) {
+            rejectDone(new Error('转码挂死(输出45s无增长)，保留原文件'));
+          }
+        }
+      }, 500);
       await done;
     } catch (e) {
       failure = e instanceof Error ? e : new Error((e as Error).message);
@@ -1305,7 +1341,7 @@ export class MediaConverter {
       }
       if (transcoder !== null) {
         try {
-          await transcoder.release();
+          await MediaConverter.raceTimeout(transcoder.release(), 5000, 'release');
         } catch (e) {
           logWarn(`transcoder.release 失败: ${(e as Error).message}`);
         }

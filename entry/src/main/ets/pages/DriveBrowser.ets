@@ -179,7 +179,7 @@ export struct DriveBrowser {
           }.layoutWeight(1).padding({ left: 16, right: 16 })
         }
       }
-    }.width('100%').height('100%').padding({ bottom: Immersive.navBarHeightVp })
+    }.width('100%').height('100%').padding({ bottom: Immersive.navBarHeightVp + 24 })
   }
 
   /** 生成授权链接（PKCE）。r751：全程局部变量 + 序号守卫，成功后一次性

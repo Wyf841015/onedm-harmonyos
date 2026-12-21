@@ -290,7 +290,7 @@ export struct TextViewer {
           }
         }).systemMaterial(Theme.material()).backgroundColor(Theme.glass()).fontColor(Theme.text()).backgroundBlurStyle(BlurStyle.Thin)
         Blank()
-        Button(this.wrap ? '换行：开' : '换行：关').border({ width: 1, color: Theme.controlBorder() }).padding({ left: 18, right: 18 }).onClick(() => {
+        Button(this.wrap ? '换行：开' : '换行：关').border({ width: 1, color: this.wrap ? Theme.accent() : Theme.controlBorder() }).fontColor(this.wrap ? Theme.accent() : Theme.muted()).padding({ left: 18, right: 18 }).onClick(() => {
           this.wrap = !this.wrap;
         }).systemMaterial(Theme.material())
       }.padding({ left: 16, right: 16, bottom: 8 })

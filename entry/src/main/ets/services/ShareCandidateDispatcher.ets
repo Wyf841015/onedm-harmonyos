@@ -138,7 +138,7 @@ export class ShareCandidateDispatcher {
       all.push(i);
     }
     let grouped: boolean = false;
-    if (r.platform === '推特') {
+    if (r.platform === '推特' || r.platform === 'YouTube') {
       for (const c of r.candidates) {
         if (c.twGroup >= 0) {
           grouped = true;
@@ -333,6 +333,11 @@ export class ShareCandidateDispatcher {
       return 'failed';
     }
     const c: ShareCandidate = r.candidates[index];
+    // r759：录制选档候选不走直链下载（派发层拦截开录），误入直接跳过防建空任务
+    if (c.recordQuality > 0) {
+      logWarn(`分享候选录制档误入直链派发，已跳过 label=${c.label}`);
+      return 'skipped';
+    }
     // 抖音背景音乐 / 纯音频候选直接跳过，不建任务（口径见文件头）
     if (c.platform === '抖音' &&
       (c.kind === 'audio' || ShareParser.isDouyinAudioUrl(c.url))) {
@@ -365,9 +370,18 @@ export class ShareCandidateDispatcher {
       outcome = 'skipped';
     } else {
       try {
+        // r753：透传解析已知大小（扣掉分离音频轨）——googlevideo 探测被
+        // 403 时引擎靠它切 Range 分段，不再整段 GET 撞 403。
+        // r787：估算大小不冒充任务总大小透传（推特/YouTube 码率估算
+        // 等，GPT 审 P1：估算不得决定 Range 切段边界）；弹窗实测写回/
+        // 解析精确 contentLength 正常透传，引擎探测失败时兜底总大小。
+        // googlevideo 无 clen/精确值时引擎改 Range 探测取真实总长。
+        const knownSize: number = !c.sizeEstimated
+          ? Math.max(0, c.sizeBytes - c.audioSizeBytes) : 0;
         const task: DownloadTaskInfo = await DownloadEngine.getInstance().addTask(c.url, c.fileName,
           c.referer, c.cookies, c.headers.length > 0 ? c.headers : undefined,
-          undefined, undefined, undefined, ctx, c.audioUrl);
+          undefined, undefined, undefined, ctx, c.audioUrl,
+          undefined, undefined, undefined, knownSize > 0 ? knownSize : undefined);
         DownloadEngine.getInstance().startTask(task.id).catch((e: Error) => {
           logWarn(`下载失败: ${e.message}`);
         });

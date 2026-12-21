@@ -22,7 +22,27 @@ import { ShareParser, ShareParseResult, DouyinShareTarget, TwHttpOutcome, TwGqlO
 import { logInfo, redactUrlForLog } from '../utils/Logger';
 
 /** 隐藏 Web 提取函数签名：给落点地址，返回组装好的解析结果 */
-export type ShareWebExtractor = (url: string) => Promise<ShareParseResult>;
+export type ShareWebExtractor = (url: string, quality?: number, estSize?: number) => Promise<ShareParseResult>;
+
+/** r785 P2：YouTube 录制宿主注册表——HomeTab 根层常驻宿主登记其
+ * extractor，BrowserLite 等其它入口优先用宿主（弹窗关闭不中断录制），
+ * 宿主未登记时各入口回退弹窗本地 extractor（旧路径保留） */
+let hostYtExtractor: ShareWebExtractor | null = null;
+
+export function registerHostYtExtractor(fn: ShareWebExtractor): void {
+  hostYtExtractor = fn;
+}
+
+export function getHostYtExtractor(): ShareWebExtractor | null {
+  return hostYtExtractor;
+}
+
+/** 宿主卸载注销（身份核对，旧实例不清新登记） */
+export function unregisterHostYtExtractor(fn: ShareWebExtractor | null): void {
+  if (fn !== null && hostYtExtractor === fn) {
+    hostYtExtractor = null;
+  }
+}
 
 export class ShareParseSession {
   /** 抖音 Web 提取（解析弹窗注册） */
@@ -98,37 +118,58 @@ export class ShareParseSession {
       throw new Error(outcome.errorMessage);
     }
     // YouTube：HTTP 客户端轨优先，失败转 Web 登录态兜底（借浏览器里
-    // 已登录账号的 cookie 读播放页数据）；正常视频 HTTP 命中即返回
+    // 已登录账号的 cookie 读播放页数据）；正常视频 HTTP 命中即返回。
+    // r756：探活全失败的兜底候选（MWEB 带 n 直链下载全 403）不再冒充
+    // 成功——已登录时转 Web 轨 SABR 边播边录（页面同 profile 能播），
+    // Web 失败退回 HTTP 兜底候选交用户决断；未登录不启动 Web 录制。
     if (url.length > 0 && ShareParser.detectPlatform(url) === 'youtube') {
+      const ytExtractor: ShareWebExtractor | null = this.ytExtractor;
+      const watchUrl: string = ShareParser.youtubeWatchUrl(url);
+      let httpResult: ShareParseResult | null = null;
       try {
-        return await ShareParser.parse(text);
+        httpResult = await ShareParser.parse(text);
       } catch (e) {
         const httpMsg: string = (e as Error).message;
-        // 年龄门放弃 SABR Web 录制：受 attestation 保护只能录残缺
-        // 片段，给半截文件不诚实，直接抛清晰的年龄验证限制提示
+        // r756：已登录仍被年龄门挡（账号未过验证口径）转 Web 录制试一次，
+        // 页面能播就能录；Web 失败保留原年龄引导。未登录引导不转 Web。
+        if (httpMsg.indexOf('当前登录账号未通过年龄验证') >= 0 && ytExtractor !== null) {
+          // r759：录制前先弹分辨率选择，选了再建录制任务，不直接开录
+          logInfo(`ShareParse youtube 已登录年龄门弹录制选档 url=${redactUrlForLog(watchUrl)}`);
+          return ShareParser.youtubeRecordFallbackResult(watchUrl);
+        }
+        if (httpMsg.indexOf('请先在 App 浏览器登录') >= 0) {
+          throw e as Error;
+        }
         if (httpMsg.indexOf('年龄认证') >= 0 || httpMsg.indexOf('年龄验证') >= 0) {
           throw new Error('该视频受年龄验证限制，当前无法下载。请先在浏览页签登录' +
             '已通过年龄验证的 YouTube 账号后重试。');
         }
-        const ytExtractor: ShareWebExtractor | null = this.ytExtractor;
-        if (ytExtractor === null) {
+        // r756：通用异常转 Web 也以已登录为门槛，未登录不进 SABR 长录制
+        if (ytExtractor === null || !ShareParser.youtubeLoginPresent()) {
           throw e as Error;
         }
-        const watchUrl: string = ShareParser.youtubeWatchUrl(url);
-        logInfo(`ShareParse youtube HTTP失败转Web登录态兜底 msg=${httpMsg} ` +
+        logInfo(`ShareParse youtube HTTP失败弹录制选档 msg=${httpMsg} ` +
           `url=${redactUrlForLog(watchUrl)}`);
-        try {
-          return await ytExtractor(watchUrl);
-        } catch (webErr) {
-          // Web 轨也失败：年龄门 / 登录墙给 Web 的引导文案，其余保留 HTTP 原错误
-          const webMsg: string = (webErr as Error).message;
-          if (webMsg.length > 0 &&
-            (webMsg.indexOf('登录') >= 0 || webMsg.indexOf('年龄') >= 0)) {
-            throw webErr as Error;
-          }
-          throw e as Error;
-        }
+        return ShareParser.youtubeRecordFallbackResult(watchUrl);
       }
+      const result: ShareParseResult = httpResult as ShareParseResult;
+      if (!result.youtubeProbeFailed || !result.youtubeLogin || ytExtractor === null) {
+        return result;
+      }
+      // r759：探活全失败已登录先弹分辨率选择（1080/720/480/360 标预估大小），
+      // 用户选档后派发层建录制任务开录，不再直接开录
+      if (result.youtubeRecordTiers.length > 0) {
+        for (const c of result.youtubeRecordTiers) { c.recordWatchUrl = watchUrl; }
+        result.candidates = result.youtubeRecordTiers;
+        const labels: string[] = [];
+        for (const c of result.candidates) { labels.push(`${c.label}/${c.sizeBytes}`); }
+        logInfo(`ShareParse youtube 探活全失败已登录弹录制选档 tiers=[${labels.join(',')}] ` +
+          `url=${redactUrlForLog(watchUrl)}`);
+        return result;
+      }
+      // r759：tiers 为空也弹选档兜底，绝不直接开录
+      logInfo(`ShareParse youtube 探活全失败已登录弹录制选档兜底 url=${redactUrlForLog(watchUrl)}`);
+      return ShareParser.youtubeRecordFallbackResult(watchUrl);
     }
     return await ShareParser.parse(text);
   }

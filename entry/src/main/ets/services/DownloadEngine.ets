@@ -41,6 +41,7 @@ import { MediaHelper } from './MediaHelper';
 import { ThumbnailService } from './ThumbnailService';
 import { MediaConverter } from './MediaConverter';
 import promptAction from '@ohos.promptAction';
+import webview from '@ohos.web.webview';
 import { HttpClient, StreamResult, StreamStopDecision, ERR_RANGE_UNSUPPORTED, ERR_SHORT_READ, ERR_REMOTE_CHANGED, ERR_WEBVIEW_UNAVAILABLE, isWebViewUnavailableError, ERR_STREAM_PAUSED, ERR_STREAM_CANCELED, ERR_STREAM_RANGE_INVALID, StreamToFileOptions } from '../utils/HttpClient';
 import { WebViewFetcher } from './WebViewFetcher';
 import { guessFileName, sanitizeFileName, isM3u8ContentType, maskUrlPassword, resolveUrl, isHashLikeName, isGenericMediaName, fallbackMediaName, hostOf, originOf, formatSize } from '../utils/UrlUtils';
@@ -48,6 +49,7 @@ import { TaskMetricsStore, MetricEvent } from './TaskMetricsStore';
 import { CapturedLinksStore } from './CapturedLinksStore';
 import { logInfo, logWarn } from '../utils/Logger';
 import { PublicDownloadDir } from './PublicDownloadDir';
+import { PikPakShare } from './PikPakShare';
 import common from '@ohos.app.ability.common';
 import preferences from '@ohos.data.preferences';
 import util from '@ohos.util';
@@ -60,6 +62,57 @@ const ERR_PAGE_NO_MEDIA: string = '这是网页，未找到可下载的媒体';
 const SEGMENT_SIZE = 4 * 1024 * 1024;
 const MIN_SEGMENT_SIZE = 256 * 1024;
 const MAX_SEGMENTS = 16;
+/** r814：PikPak 并行 Range 被拒（416/429）信号——不判任务失败，
+ * runSegmented 收到后切单连接续传，单连接跑满预算再自动探多段。 */
+const ERR_PIKPAK_PARALLEL_REJECTED: string = 'PIKPAK_PARALLEL_REJECTED';
+/** r815：PikPak 固定偏移 416 终局判定——小步长探活/换对齐偏移/刷新
+ * 直链全试过仍 416，判定服务端该文件区间损坏：明确文案、不进自动
+ * 重试（此前每轮重复多段→单连接→刷新直链，耗尽 3 次才失败，
+ * 2026-12-21 真机日志分段 9 固定偏移 416 实证）。手动重试不受限。 */
+const ERR_PIKPAK_RANGE_DAMAGED: string =
+  'PikPak 服务器该文件区间损坏（固定位置返回 416），已停止自动重试；' +
+  '可稍后手动重试，或重新从分享链接添加该文件';
+/** r814：PikPak 自适应状态（仅本轮运行内存态，不落库——
+ * 下一个文件/下一轮运行重新先试多段）。 */
+class PikPakAdaptiveState {
+  /** 当前是否单连接模式 */
+  single: boolean = false;
+  /** 本轮已尝试的并行阶段次数（封顶后单连接跑完，不再反复被拒） */
+  parallelAttempts: number = 0;
+  /** 本阶段停止信号：并行被拒时叫停其它 worker（子块间停、进度已落盘），
+   * 单连接预算跑满时停下来切回并行探活 */
+  stopPhase: boolean = false;
+  /** 本阶段是否发生过并行被拒 */
+  rejected: boolean = false;
+  /** 单连接阶段剩余字节预算（<=0 不限）；跑满切回并行再探 */
+  budgetLeft: number = -1;
+  /** 本阶段 worker 数；=1 时 416 走刷新直链路，不算并行被拒 */
+  workers: number = 1;
+}
+
+/** r815：PikPak 416 探活的一种请求形态（起点可早于卡点做重叠拉取） */
+class PikPakProbeAttempt {
+  start: number = 0;
+  end: number = 0;
+  label: string = '';
+
+  constructor(start: number, end: number, label: string) {
+    this.start = start;
+    this.end = end;
+    this.label = label;
+  }
+}
+
+/** r814：单连接管道预取的在途子块（写当前块时下一块已在拉）。
+ * 进度先缓冲、被消费时才上报，丢弃预取不虚报已下载字节。 */
+class ChunkPrefetch {
+  from: number = 0;
+  to: number = 0;
+  base: number = 0;
+  received: number = 0;
+  active: boolean = false;
+  promise: Promise<ArrayBuffer> | null = null;
+}
 
 function newTaskId(): string {
   // r558：换 UUID——旧口径毫秒时间戳+5 位随机同毫秒连发理论可碰撞，
@@ -171,6 +224,8 @@ export class DownloadEngine {
    * 只清一次（首次真切网照清），叫醒重试不受影响 */
   private lastPoolClearAt: number = 0;
   private retryTimers: Map<string, number> = new Map<string, number>();
+  /** r786：等待重试每秒倒计时定时器（卡/详情/通知一致更新） */
+  private retryCountdownTimers: Map<string, number> = new Map<string, number>();
   /** r629：自动重试 Regrab 在途任务（保活判据 + 防重入）。 */
   private autoRegrabInFlight: Set<string> = new Set<string>();
   /** r636：后处理在途任务（FFmpeg 合并/转码/移动/相册登记/去重搬移）。
@@ -222,9 +277,14 @@ export class DownloadEngine {
    * 让代次失效（删除或递增），定时器到点先对代次再重跑，防复活错任务。
    * 任务真正跑完一轮（runOnce 正常返回）或落真失败时清零。 */
   private hostBusyWaits: Map<string, number> = new Map<string, number>();
-  /** r491：定时开始检查的定时器（init 后常驻，30 秒一轮）与防重入标记 */
+  /** r491：定时开始检查的定时器（init 后常驻，30 秒一轮）与防重入标记。
+   * Batch 优化第一轮：本表是全 App 唯一常驻调度表——Scheduler 的
+   * 定时下载检查（原独立 60 秒表）改为注册进来、每隔一拍执行，
+   * 两套定时语义与粒度（30s/60s）不变，后台常驻唤醒减半。 */
   private scheduleTimer: number = -1;
   private scheduleChecking: boolean = false;
+  private scheduleTickCount: number = 0;
+  private externalSchedulePollers: Array<() => void> = [];
   /** 定时到期执行期间用户取消定时的请求集（checkScheduledTasks 复核用） */
   private scheduleClearRequested: Set<string> = new Set<string>();
   /** moveTask 在途集（防并发移动同一任务） */
@@ -285,6 +345,12 @@ export class DownloadEngine {
   /** 走过 WebView 兜底的任务 id（和 HLS 一致）：原生被 CDN 按指纹拦过一次后，
    * 后续分段默认直接走 WebView，不再浪费时间原生重试。 */
   private webViewPreferredTasks: Set<string> = new Set<string>();
+  /** r814：PikPak 自适应多段/单连接状态（任务id→状态，runSegmented 入口重置） */
+  private pikpakModes: Map<string, PikPakAdaptiveState> = new Map<string, PikPakAdaptiveState>();
+  /** r816：PikPak 全局串行闸——同时只跑 1 个 PikPak 任务（其余排队），
+   * 防多任务×多 worker 并行 Range 互打触发限流/整批超时（2026-12-21
+   * 真机三任务同跑 12 连接、60% 处 416/超时实证）。空串=闸空闲。 */
+  private pikpakActiveTaskId: string = '';
   /** r751：YouTube 合并代次守卫（任务id→代次），超时后旧合并不得提交 */
   private youtubeMergeGuards: Map<string, number> = new Map<string, number>();
   // r247：Aria2 桥接模块缓存（动态 import，.so 缺失/加载失败时为 null，不抛错）。
@@ -339,12 +405,21 @@ export class DownloadEngine {
     const allSegments: Map<string, SegmentInfo[]> = await this.store.getAllSegments();
     const pendingUpdates: Promise<void>[] = [];
     for (const task of tasks) {
+      if (task.webPageSourceUrl.length > 0) {
+        this.webPageSourceUrls.set(task.id, task.webPageSourceUrl);
+      }
       if (task.status === TaskStatus.DOWNLOADING || task.status === TaskStatus.QUEUED) {
         // 上次是被关掉应用打断的（不是用户点的暂停）：打上标记，供“启动自动续传”判断。
         // 用户主动暂停的任务库里本来就是 PAUSED，走不到这里，所以下次启动不会被偷偷续上。
         task.interruptedByRestart = true;
-        task.status = TaskStatus.PAUSED;
-        task.errorMessage = '';
+        if (task.url.startsWith('youtube-sabr://')) {
+          // r758：录制会话随进程消失，残留卡标失败可重试重录，不进普通续传
+          task.status = TaskStatus.FAILED;
+          task.errorMessage = '录制中断（应用重启），点重试重新录制';
+        } else {
+          task.status = TaskStatus.PAUSED;
+          task.errorMessage = '';
+        }
         pendingUpdates.push(this.store.updateTask(task));
       }
       if (!task.isM3u8) {
@@ -401,8 +476,27 @@ export class DownloadEngine {
     if (this.scheduleTimer < 0) {
       this.scheduleTimer = setInterval(() => {
         this.checkScheduledTasks();
+        this.scheduleTickCount++;
+        if (this.scheduleTickCount % 2 === 0) {
+          for (const poller of this.externalSchedulePollers.slice()) {
+            poller();
+          }
+        }
       }, 30000);
     }
+  }
+
+  /** 注册外部定时检查（Scheduler 定时下载用）：随本表每 60 秒跑一轮。
+   * 同一函数重复注册只留一份；注销传同一函数引用。 */
+  registerSchedulePoller(poller: () => void): void {
+    if (!this.externalSchedulePollers.includes(poller)) {
+      this.externalSchedulePollers.push(poller);
+    }
+  }
+
+  unregisterSchedulePoller(poller: () => void): void {
+    this.externalSchedulePollers =
+      this.externalSchedulePollers.filter((p) => p !== poller);
   }
 
   /** 任务列表（返回副本：页面拿到的对象不能反写引擎状态） */
@@ -871,6 +965,106 @@ export class DownloadEngine {
   }
 
   /**
+   * r758：外部录制任务（YouTube SABR 边播边录）——录制开始即建 DOWNLOADING
+   * 任务卡，进度由录制宿主推送，完成/失败在此收尾。url 沿用
+   * youtube-sabr://<watchUrl> 前缀标识，重试分流靠它识别。
+   */
+  async startExternalTask(url: string, fileName: string, totalSize: number = -1): Promise<string> {
+    if (!this.store) {
+      throw new Error('DownloadEngine 未初始化');
+    }
+    const task: DownloadTaskInfo = new DownloadTaskInfo();
+    task.id = newTaskId();
+    task.url = url;
+    task.fileName = fileName;
+    task.filePath = '';
+    task.totalSize = totalSize > 0 ? totalSize : -1;
+    task.downloadedSize = 0;
+    task.status = TaskStatus.DOWNLOADING;
+    task.createdAt = Date.now();
+    task.errorMessage = '';
+    await this.store.insertTask(task);
+    this.tasks.set(task.id, task);
+    this.emitStatus(task);
+    logInfo(`外部录制任务已建: ${fileName} id=${task.id}`);
+    return task.id;
+  }
+
+  /** r758：外部录制进度推送（终态/已删忽略；速度走 emitProgress 窗口） */
+  updateExternalProgress(taskId: string, downloaded: number, total: number): void {
+    const task: DownloadTaskInfo | undefined = this.tasks.get(taskId);
+    if (!task || task.status !== TaskStatus.DOWNLOADING) {
+      return;
+    }
+    task.downloadedSize = Math.max(0, downloaded);
+    // r767：总大小只在未设时填一次，之后固定不漂移
+    if (total > 0 && task.totalSize <= 0) {
+      task.totalSize = total;
+    }
+    if (task.totalSize > 0) {
+      task.downloadedSize = Math.min(task.downloadedSize, task.totalSize);
+    }
+    this.emitProgress(task, false);
+  }
+
+  /** r758：外部任务当前状态（-1=不存在/已删），录制宿主感知取消/暂停 */
+  externalTaskStatus(taskId: string): number {
+    const task: DownloadTaskInfo | undefined = this.tasks.get(taskId);
+    return task ? task.status : -1;
+  }
+
+  /** r758：外部录制完成收尾（修正真实大小/路径；已取消则不复活） */
+  async completeExternalTask(taskId: string, fileName: string, filePath: string,
+    size: number, partial: boolean): Promise<void> {
+    const task: DownloadTaskInfo | undefined = this.tasks.get(taskId);
+    if (!task || task.status === TaskStatus.CANCELED ||
+      task.status === TaskStatus.COMPLETED || task.status === TaskStatus.FAILED) {
+      return;
+    }
+    task.fileName = fileName;
+    task.filePath = filePath;
+    task.totalSize = size;
+    task.downloadedSize = size;
+    task.speed = 0;
+    if (partial) {
+      task.status = TaskStatus.FAILED;
+      task.errorMessage = '未录完，已保存部分录制';
+    } else {
+      task.status = TaskStatus.COMPLETED;
+      task.errorMessage = '';
+    }
+    DownloadEngine.recordArtifact(task, filePath, 'primary');
+    await this.persistTask(task);
+    this.emitStatus(task);
+    logInfo(`外部录制任务收尾 status=${task.status} ${fileName} (${size}B)`);
+    // r769：外部录制补完成/失败通知（此前只有普通下载有）
+    if (partial) {
+      DownloadNotifier.getInstance().notifyFailed(taskId, fileName, '未录完，已保存部分录制')
+        .catch((e: Error): void => { logWarn(`外部录制失败通知异常: ${e.message}`); });
+    } else {
+      DownloadNotifier.getInstance().notifyComplete(taskId, fileName)
+        .catch((e: Error): void => { logWarn(`外部录制完成通知异常: ${e.message}`); });
+    }
+  }
+
+  /** r758：外部录制失败收尾（已取消/已完成不覆盖） */
+  async failExternalTask(taskId: string, message: string): Promise<void> {
+    const task: DownloadTaskInfo | undefined = this.tasks.get(taskId);
+    if (!task || task.status === TaskStatus.CANCELED ||
+      task.status === TaskStatus.COMPLETED) {
+      return;
+    }
+    task.status = TaskStatus.FAILED;
+    task.errorMessage = message;
+    task.speed = 0;
+    await this.persistTask(task);
+    this.emitStatus(task);
+    logWarn(`外部录制任务失败: ${task.fileName} ${message}`);
+    DownloadNotifier.getInstance().notifyFailed(taskId, task.fileName, message)
+      .catch((e: Error): void => { logWarn(`外部录制失败通知异常: ${e.message}`); });
+  }
+
+  /**
    * 新建下载任务：探测后写入数据库，不自动开始。
    *
    * HLS 判定不能只看地址后缀：嗅探层（r81 起）已经按清单正文 / Content-Type 认无后缀的流地址，
@@ -882,7 +1076,7 @@ export class DownloadEngine {
     additionalHeaders?: string, playlistText?: string, isHls?: boolean,
     contentType?: string, uiContext?: common.UIAbilityContext,
     audioUrl?: string, qualityKey?: string, qualityBandwidth?: number,
-    qualityHeight?: number): Promise<DownloadTaskInfo> {
+    qualityHeight?: number, knownTotalSize?: number): Promise<DownloadTaskInfo> {
     if (!this.store || !this.context) {
       throw new Error('DownloadEngine 未初始化');
     }
@@ -919,7 +1113,7 @@ export class DownloadEngine {
       return await this.addTaskLocked(url, fileName, referer, cookies,
         additionalHeaders, playlistText, isHls, contentType, uiContext,
         audioUrl, qualityKey, qualityBandwidth, qualityHeight,
-        dedupeKey, dedupeFp);
+        dedupeKey, dedupeFp, knownTotalSize);
     } finally {
       release();
     }
@@ -960,7 +1154,7 @@ export class DownloadEngine {
     isHls?: boolean, contentType?: string, uiContext?: common.UIAbilityContext,
     audioUrl?: string, qualityKey?: string, qualityBandwidth?: number,
     qualityHeight?: number, dedupeKey: string = '',
-    dedupeFp: string = ''): Promise<DownloadTaskInfo> {
+    dedupeFp: string = '', knownTotalSize?: number): Promise<DownloadTaskInfo> {
     if (!this.store || !this.context) {
       throw new Error('DownloadEngine 未初始化');
     }
@@ -990,7 +1184,7 @@ export class DownloadEngine {
         }
         // r711：同址 URL（r580）或同清单正文（r711）任一命中即判重复；
         // 网页来源页同址也算（真链已换、来源页未变）。
-        const sourceUrl: string = this.webPageSourceUrls.get(existing.id) ?? '';
+        const sourceUrl: string = this.webPageSourceUrls.get(existing.id) ?? existing.webPageSourceUrl;
         const sameUrl: boolean = dedupeKey.length > 0 &&
           (DownloadEngine.normalizedUrlKey(existing.url) === dedupeKey ||
             (sourceUrl.length > 0 &&
@@ -1100,6 +1294,35 @@ export class DownloadEngine {
     // 下载时走 Aria2 的 FTP 客户端（runOnce 的 aria2 尝试已放开到 ftp://）。
     if (isMpd) {
       logInfo('DASH 任务跳过 HTTP 探测，下载时解析 MPD');
+    } else if (!isM3u8 && DownloadEngine.isGoogleVideoUrl(url)) {
+      // r753：googlevideo 对 HEAD/整段 GET 常 403，探测只会白撞并把任务
+      // 打成无大小单流。大小取候选透传的 contentLength，其次直链 clen，
+      // 直接切 Range 分段（每段 ≤4MB，yt-dlp 同款分块口径）原生拉取。
+      const known: number = Math.max(0, knownTotalSize ?? 0);
+      const clen: number = DownloadEngine.googleVideoClen(url);
+      // r787：clen 是直链精确总长，优先于候选透传（估算 known 不得
+      // 覆盖精确值切错 Range 分段）；known 仅 clen 缺失时兜底。
+      task.totalSize = clen > 0 ? clen : known;
+      if (task.totalSize <= 0) {
+        // r787：无 clen 无精确 known（估算已在派发层拦截）时 Range
+        // 探测取 Content-Range 真实总长再切段，探不到保持未知单流，
+        // 绝不拿估算值切段（估小缺尾/估大 416）。
+        try {
+          const probe = await HttpClient.probe(url,
+            HttpClient.buildDownloadHeaders(task.referer, task.cookies,
+              task.additionalHeaders, task.url));
+          if (probe.totalSize > 0) {
+            task.totalSize = probe.totalSize;
+          }
+        } catch (e) {
+          logWarn(`YouTube 直链 Range 探测大小失败，按未知大小处理: ${(e as Error).message}`);
+        }
+      }
+      if (task.totalSize > 0) {
+        task.segments = DownloadEngine.splitSegments(task.totalSize);
+      }
+      logInfo(`YouTube 直链跳过探测 totalSize=${task.totalSize} ` +
+        `segments=${task.segments.length} known=${known} clen=${clen}: ${task.fileName}`);
     } else if (!isM3u8 && url.toLowerCase().startsWith('ftp://')) {
       logInfo('FTP 任务跳过 HTTP 探测');
     } else if (!isM3u8) {
@@ -1152,6 +1375,16 @@ export class DownloadEngine {
       } catch (e) {
         logWarn(`探测失败，按单次拉取处理: ${(e as Error).message}`);
         task.totalSize = -1;
+      }
+      // r787：引擎探测无大小（失败/429/挑战页）但候选已带实测/精确
+      // 大小（弹窗回填写回、解析 contentLength）时以 known 兜底
+      // totalSize，任务卡总大小与候选显示一致；地址已被网页嗅探
+      // 换掉时 known 对应旧文件，不兜底。估算 known 派发层已拦截。
+      const knownFallback: number = Math.max(0, knownTotalSize ?? 0);
+      if (task.totalSize <= 0 && knownFallback > 0 && task.url === url &&
+        task.status !== TaskStatus.FAILED) {
+        task.totalSize = knownFallback;
+        logInfo(`探测无大小，以候选已知大小兜底 totalSize=${knownFallback}: ${task.fileName}`);
       }
     }
     if (task.recoveryText === '正在创建…') {
@@ -1214,6 +1447,7 @@ export class DownloadEngine {
     const chosenIsHls: boolean = DownloadEngine.isHlsMediaUrl(chosen);
     logInfo(`网页嗅探到媒体，替换下载目标: ${maskUrlPassword(pageUrl).substring(0, 100)} -> ${maskUrlPassword(chosen).substring(0, 100)}`);
     this.webPageSourceUrls.set(task.id, pageUrl);
+    task.webPageSourceUrl = pageUrl;
     task.url = chosen;
     task.referer = pageUrl;
     task.isM3u8 = chosenIsHls;
@@ -1509,7 +1743,18 @@ export class DownloadEngine {
 
   private async acquireSlot(task: DownloadTaskInfo): Promise<boolean> {
     const limit: number = Math.max(1, SettingsStore.getInstance().maxParallelTasks);
-    while (this.activeCount >= limit) {
+    // r816：PikPak 全局串行——已有 PikPak 任务在跑时本任务排队等待
+    // （不占任务槽位、状态 QUEUED），闸释放后由 wakeWaiters 唤醒复检。
+    const isPikPak: boolean = DownloadEngine.isPikPakTask(task);
+    let pikpakQueueLogged: boolean = false;
+    while (this.activeCount >= limit ||
+      (isPikPak && this.pikpakActiveTaskId.length > 0 &&
+        this.pikpakActiveTaskId !== task.id)) {
+      if (isPikPak && this.pikpakActiveTaskId.length > 0 &&
+        this.pikpakActiveTaskId !== task.id && !pikpakQueueLogged) {
+        pikpakQueueLogged = true;
+        logInfo(`[r816] pikpak 全局串行排队等待: ${task.fileName}`);
+      }
       if (this.pauseFlags.has(task.id) || this.cancelFlags.has(task.id)) {
         return false;
       }
@@ -1525,8 +1770,10 @@ export class DownloadEngine {
         await this.persistTask(task);
         this.emitStatus(task);
       }
-      if (this.activeCount < limit || this.pauseFlags.has(task.id) ||
-        this.cancelFlags.has(task.id)) {
+      if ((this.activeCount < limit &&
+          !(isPikPak && this.pikpakActiveTaskId.length > 0 &&
+            this.pikpakActiveTaskId !== task.id)) ||
+        this.pauseFlags.has(task.id) || this.cancelFlags.has(task.id)) {
         const idx: number = this.waiters.indexOf(wake);
         if (idx >= 0) {
           this.waiters.splice(idx, 1);
@@ -1540,6 +1787,9 @@ export class DownloadEngine {
     }
     this.activeCount++;
     this.slotHolders.add(task.id);
+    if (isPikPak) {
+      this.pikpakActiveTaskId = task.id;
+    }
     // 取得槽位后才激活极速优先配额登记
     SpeedLimiter.getInstance().setTaskPriority(task.id, task.priority, true);
     return true;
@@ -1548,14 +1798,17 @@ export class DownloadEngine {
   private releaseSlot(taskId: string = ''): void {
     if (taskId.length > 0) {
       this.slotHolders.delete(taskId);
+      // r816：释放 PikPak 全局串行闸
+      if (this.pikpakActiveTaskId === taskId) {
+        this.pikpakActiveTaskId = '';
+      }
     }
     if (this.activeCount > 0) {
       this.activeCount--;
     }
-    const next: (() => void) | undefined = this.waiters.shift();
-    if (next) {
-      next();
-    }
+    // r816：唤醒全部排队者复检（队首可能是被 PikPak 闸挡住的任务，
+    // 只唤醒队首会让后面可跑的任务干等）；醒来各自复检槽位与闸。
+    this.wakeWaiters();
   }
 
   /** 唤醒所有排队中的任务（暂停/取消时用，让它们重新判断标志位退出等待） */
@@ -1767,6 +2020,12 @@ export class DownloadEngine {
   async startTask(taskId: string): Promise<void> {
     const task: DownloadTaskInfo | undefined = this.tasks.get(taskId);
     if (!task) {
+      return;
+    }
+    // r762：SABR 录制任务不是直链，引擎层拦截（任一调用方误拉都不进下载器，
+    // 不再 Unsupported protocol 后自动重试 3 次）；重试走解析宿主补合成/重录。
+    if (task.url.startsWith('youtube-sabr://')) {
+      logWarn(`SABR 录制任务不进入下载引擎: ${task.fileName}`);
       return;
     }
     // 593修复(1259)：首次异步等待前原子登记启动占用，并发启动同一任务
@@ -2163,19 +2422,24 @@ export class DownloadEngine {
           nextFrom = to + 1;
           const expected: number = to - from + 1;
           try {
-            const buffer: ArrayBuffer = await HttpClient.fetchRange(url, from, to,
-              headers, undefined, '', task.totalSize);
-            if (buffer.byteLength !== expected) {
-              throw new Error(`Range 补齐长度不符（期望 ${expected}，实际 ${buffer.byteLength}）`);
-            }
-            let written: number = 0;
-            while (written < expected) {
-              const n: number = fs.writeSync(fd, buffer,
-                { offset: from + written, length: expected - written });
-              if (n <= 0) {
-                throw new Error('Range 补齐写盘零写入');
+            // r813：缩短 206 子区间逐段续拉本块剩余，不留空洞
+            let offset: number = from;
+            while (offset <= to) {
+              const buffer: ArrayBuffer = await HttpClient.fetchRange(url, offset, to,
+                headers, undefined, '', task.totalSize);
+              if (buffer.byteLength <= 0 || buffer.byteLength > to - offset + 1) {
+                throw new Error(`Range 补齐长度不符（区间 ${offset}-${to}，实际 ${buffer.byteLength}）`);
               }
-              written += n;
+              let written: number = 0;
+              while (written < buffer.byteLength) {
+                const n: number = fs.writeSync(fd, buffer,
+                  { offset: offset + written, length: buffer.byteLength - written });
+                if (n <= 0) {
+                  throw new Error('Range 补齐写盘零写入');
+                }
+                written += n;
+              }
+              offset += buffer.byteLength;
             }
             filled += expected;
             task.downloadedSize = size + filled;
@@ -2597,8 +2861,9 @@ export class DownloadEngine {
     }
     task.segments = [];
     if (this.store) {
-      await this.store.resetSegments(task.id, []).catch(() => {
-        // 忽略
+      await this.store.resetSegments(task.id, []).catch((e: Error) => {
+        // r782 P0：分段清库失败打日志（内存已清，重启可能残留旧分段记录）
+        logWarn(`Aria2 完成清分段落库失败 ${task.fileName}: ${e.message}`);
       });
     }
     await this.persistTask(task);
@@ -2674,6 +2939,87 @@ export class DownloadEngine {
       } catch (e) {
         logWarn(`接管 Aria2 半成品失败，按原生从头下载: ${(e as Error).message}`);
       }
+    }
+  }
+
+  /** r753：是否 googlevideo 签名直链（YouTube 逐格式直链/分离音频轨） */
+  static isGoogleVideoUrl(url: string): boolean {
+    const host: string = hostOf(url).toLowerCase();
+    return host === 'googlevideo.com' || host.endsWith('.googlevideo.com');
+  }
+
+  /** r813：PikPak 任务判定（qualityKey 存 share/file id，或直链 host） */
+  static isPikPakTask(task: DownloadTaskInfo): boolean {
+    if (task.qualityKey.startsWith('pikpak://share/')) {
+      return true;
+    }
+    const host: string = hostOf(task.url).toLowerCase();
+    return host === 'mypikpak.com' || host === 'mypikpak.net' ||
+      host.endsWith('.mypikpak.com') || host.endsWith('.mypikpak.net');
+  }
+
+  /** r753：googlevideo 直链 query 里的 clen（文件总大小，探测被 403 时的可靠来源） */
+  static googleVideoClen(url: string): number {
+    const m: RegExpExecArray | null = /[?&]clen=(\d+)/.exec(url);
+    if (m && m[1]) {
+      const n: number = parseInt(m[1], 10);
+      return isNaN(n) ? 0 : n;
+    }
+    return 0;
+  }
+
+  /**
+   * r753：googlevideo 任务开跑前补齐——旧任务（候选没带大小/Cookie 建的）
+   * 重试时按 clen 补总大小与 Range 分段，网页客户端签发的直链补浏览器
+   * 登录 Cookie（年龄限制直链绑定登录会话）。UA/Referer/Origin 对齐在
+   * HttpClient.buildDownloadHeaders 按 c= 现场完成。
+   */
+  private async prepareGoogleVideoTask(task: DownloadTaskInfo): Promise<void> {
+    if (!DownloadEngine.isGoogleVideoUrl(task.url) || task.isM3u8) {
+      return;
+    }
+    let changed: boolean = false;
+    if (task.totalSize <= 0) {
+      const clen: number = DownloadEngine.googleVideoClen(task.url);
+      if (clen > 0) {
+        task.totalSize = clen;
+        changed = true;
+      }
+    }
+    if (task.totalSize > 0 && task.segments.length === 0) {
+      task.segments = DownloadEngine.splitSegments(task.totalSize);
+      changed = true;
+      if (this.store) {
+        await this.store.saveSegments(task.id, task.segments).catch((): void => {
+          // 落库失败不阻塞，内存分段已就绪
+        });
+      }
+    }
+    const clientMatch: RegExpExecArray | null = /[?&]c=([A-Za-z0-9_]+)/.exec(task.url);
+    const client: string = clientMatch && clientMatch[1] ? clientMatch[1] : '';
+    const isWebClient: boolean = client === 'WEB' || client === 'MWEB' ||
+      client === 'WEB_EMBEDDED' || client === '';
+    if (isWebClient && task.cookies.length === 0) {
+      try {
+        let cookie: string =
+          webview.WebCookieManager.fetchCookieSync('https://www.youtube.com/');
+        if (cookie.length === 0) {
+          cookie = webview.WebCookieManager.fetchCookieSync('https://m.youtube.com/');
+        }
+        if (cookie.length > 0) {
+          task.cookies = cookie;
+          changed = true;
+        }
+      } catch (e) {
+        // 取不到 Cookie 照常下载，Range+对齐 UA 仍可能放行
+      }
+    }
+    if (changed) {
+      logInfo(`YouTube 直链开跑补齐 totalSize=${task.totalSize} ` +
+        `segments=${task.segments.length} cookie=${task.cookies.length > 0}: ${task.fileName}`);
+      await this.persistTask(task).catch((): void => {
+        // 落库失败不阻塞下载
+      });
     }
   }
 
@@ -2763,6 +3109,14 @@ export class DownloadEngine {
     // Phase 4：有备用源的直链任务优先走原生多镜像分段（aria2 桥单 URL、
     // 不支持多 URI，见 Aria2Bridge.download 签名；用户手动加了备用源即明确意图）。
     // 探测不到大小/不支持 Range 时返回 false，落回 aria2 单源路。
+    await this.prepareGoogleVideoTask(task);
+    // r813/r814：PikPak 原生自适应下载（先多段、被拒切单连接、再自动探
+    // 多段，见 runSegmented），不走镜像/aria2 多连接兜底
+    if (DownloadEngine.isPikPakTask(task)) {
+      await this.runNativeDirect(task);
+      this.metric('route_selected', task, 'pikpak-adaptive');
+      return;
+    }
     const mirrors: string[] = DownloadEngine.parseMirrorUrls(task);
     if (mirrors.length > 0 && !task.url.toLowerCase().startsWith('ftp://')) {
       if (await this.runMirrorSegmented(task, mirrors)) {
@@ -2781,7 +3135,10 @@ export class DownloadEngine {
       directPath.endsWith('.mov') || directPath.endsWith('.mkv') ||
       directPath.endsWith('.webm') || directPath.endsWith('.m4v');
     let nativeError: Error | null = null;
-    if (!isVideoDirect &&
+    // r753：googlevideo 必须原生 Range 分段优先（整段 GET/aria2 多连接
+    // 都被 403，11:07 真机实证），不按扩展名走视频 aria2 优先路。
+    const isGoogleVideo: boolean = DownloadEngine.isGoogleVideoUrl(task.url);
+    if ((!isVideoDirect || isGoogleVideo) &&
       (lowerDirect.startsWith('http://') || lowerDirect.startsWith('https://'))) {
       try {
         await this.runNativeDirect(task);
@@ -3135,7 +3492,10 @@ export class DownloadEngine {
       }
       task.segments = segs;
       if (this.store) {
-        await this.store.resetSegments(task.id, segs).catch(() => {});
+        await this.store.resetSegments(task.id, segs).catch((e: Error) => {
+          // r782 P0：分段落库失败打日志，内存分段继续本轮、重启按无分段重探
+          logWarn(`多镜像分段落库失败 ${task.fileName}: ${e.message}`);
+        });
       }
     }
     if (this.pauseFlags.has(task.id) || this.cancelFlags.has(task.id) ||
@@ -3461,11 +3821,37 @@ export class DownloadEngine {
       // r640：单次流式在途请求一并秒断（此前删除只掐 HLS/DASH/Aria2，
       // singleShot 直链还会对着已删临时目录继续写）
       this.killActiveStreamRequest(taskId, '删除');
+      // r782 P0：直播删任务联动停录（此前只置 isCanceled，HLS 轮询/FLV 流
+      // 还会对着已删正本继续写）；先 requestStop 再等录制退出才删文件
+      if (LiveRecorder.isRecording(taskId)) {
+        LiveRecorder.requestStop(taskId);
+      }
       HlsDownloader.getInstance().cancel(taskId);
     DashDownloader.cancel(taskId);
       // r465：直链任务同步掐断在途的 Aria2 下载，别让它对着已删文件白下
       this.cancelDirectAria2Run(taskId);
       this.wakeWaiters();
+    }
+    // r783：UI 先移除——取消标志/requestStop 已置位后立即从任务表摘除并
+    // emitRemoved，卡片当场消失；直播停录等待/删库/删文件在后台继续，
+    // 文件仍等录制退出后才删。emitProgress/emitStatus 已有 tasks.has
+    // 守卫，摘除后迟到进度/状态不会把卡片推回列表。
+    this.tasks.delete(taskId);
+    this.emitRemoved(taskId);
+    if (wasRunning && LiveRecorder.isRecording(taskId)) {
+      // 等录制循环退出释放 fd/连接后才删文件（r783：UI 已先移除，
+      // 这里后台等到底不设上限——在途分片请求未返回时绝不先删文件；
+      // 轮询等待可打断后正常停录为 100ms 级检查间隔）
+      const waitStart: number = Date.now();
+      while (LiveRecorder.isRecording(taskId) || this.running.has(taskId)) {
+        await new Promise<void>((resolve: () => void) => {
+          setTimeout(resolve, 50);
+        });
+        if (Date.now() - waitStart > 15000 && (Date.now() - waitStart) % 15000 < 60) {
+          logWarn(`删除直播任务等停录中（已等 ${Math.round((Date.now() - waitStart) / 1000)}s）: ${task.fileName}`);
+        }
+      }
+      logInfo(`删除直播任务已停录: ${task.fileName} 等待${Date.now() - waitStart}ms`);
     }
     this.tasks.delete(taskId);
     if (!wasRunning) {
@@ -3878,6 +4264,14 @@ export class DownloadEngine {
     if (!task) {
       return;
     }
+    // r762：录制任务不走引擎重试（不清计数不改状态）；手动入口提示走列表重试
+    if (task.url.startsWith('youtube-sabr://')) {
+      logWarn(`SABR 录制任务不走引擎重试: ${task.fileName}`);
+      if (resetCount) {
+        promptAction.showToast({ message: '录制任务请在下载列表点重试（先补合成，失败再重录）' });
+      }
+      return;
+    }
     // r432：“网页无媒体”的任务重试也还是同一个网页，直接拦下（要在清 errorMessage 之前判）
     if (this.pageNoMediaTasks.has(taskId) || task.errorMessage === ERR_PAGE_NO_MEDIA) {
       logWarn(`网页无媒体的任务不重试: ${task.fileName}`);
@@ -4271,6 +4665,7 @@ export class DownloadEngine {
     }
     this.htmlLandingRetried.add(task.id);
     this.webPageSourceUrls.set(task.id, task.url);
+    task.webPageSourceUrl = task.url;
     logInfo(`r669：改用 HTML 内真链重试: ${maskUrlPassword(chosen).substring(0, 120)}`);
     this.removeHtmlLandingFile(task);
     task.url = chosen;
@@ -5568,8 +5963,12 @@ export class DownloadEngine {
     // 确定性 403/404/410 最多自动重试 1 次（首轮内已做 Aria2/403 自愈
     // A/B/WebView 兜底，再整轮重演 3 次只是刷日志）；手动重试不受限。
     const deterministic: boolean = DownloadEngine.deterministicHttpCode(error) > 0;
+    // r815：PikPak 区间损坏已探活/刷新全试过，自动重试只会重演
+    // 同一剧本耗尽次数——终局失败明确文案，手动重试不受限
+    const pikpakDamaged: boolean = error.startsWith(ERR_PIKPAK_RANGE_DAMAGED);
     const willAutoRetry: boolean = task.status === TaskStatus.FAILED &&
-      settings.autoRetry && !noMediaTerminal &&
+      settings.autoRetry && !noMediaTerminal && !pikpakDamaged &&
+      !task.url.startsWith('youtube-sabr://') &&
       (unlimited || task.failCount <= settings.retryCount) &&
       (!deterministic || task.failCount <= 1);
     const http400: boolean = DownloadEngine.isHttp400(error);
@@ -5625,7 +6024,9 @@ export class DownloadEngine {
         // 后台进程被冻结，12s 退避拖到回前台才触发（11:02:34→11:07:28）。
         this.refreshBackgroundState();
       } else {
-        if (settings.autoRetry && !noMediaTerminal) {
+        if (pikpakDamaged) {
+          logWarn(`PikPak 服务端区间损坏，停止自动重试（可手动重试）: ${task.fileName}`);
+        } else if (settings.autoRetry && !noMediaTerminal) {
           logWarn(deterministic && task.failCount > 1
             ? `确定性 HTTP 错误自动重试已达 1 次上限，停止重试: ${task.fileName}`
             : `自动重试已达上限（${settings.retryCount} 次），停止重试: ${task.fileName}`);
@@ -5650,21 +6051,71 @@ export class DownloadEngine {
       clearTimeout(timer);
       this.retryTimers.delete(taskId);
     }
+    const countdown: number | undefined =
+      this.retryCountdownTimers.get(taskId);
+    if (countdown !== undefined) {
+      clearInterval(countdown);
+      this.retryCountdownTimers.delete(taskId);
+    }
   }
 
   /** r629：排自动重试定时器（切网可提前叫醒，触发后清表）。 */
   private scheduleAutoRetry(taskId: string, delaySec: number): void {
-    const oldTimer: number | undefined = this.retryTimers.get(taskId);
-    if (oldTimer !== undefined) {
-      clearTimeout(oldTimer);
+    this.clearAutoRetry(taskId);
+    // r762：录制任务永不排自动重试（双保险，遗留定时器一并清掉）
+    const guardTask: DownloadTaskInfo | undefined = this.tasks.get(taskId);
+    if (guardTask && guardTask.url.startsWith('youtube-sabr://')) {
+      logWarn(`SABR 录制任务不排自动重试: ${guardTask.fileName}`);
+      return;
     }
     const timer: number = setTimeout(() => {
-      this.retryTimers.delete(taskId);
+      this.clearAutoRetry(taskId);
       this.runAutoRetry(taskId).catch((e: Error) => {
         logWarn(`自动重试失败: ${e.message}`);
       });
     }, delaySec * 1000);
     this.retryTimers.set(taskId, timer);
+    // r786：所有等待重试每秒倒数——recoveryText 里的秒数按 deadline
+    // 重算（防漂移），emitStatus 刷任务卡+详情，通知同文案强制更新
+    if (delaySec > 1) {
+      const deadlineMs: number = Date.now() + delaySec * 1000;
+      const countdown: number = setInterval(() => {
+        const task: DownloadTaskInfo | undefined = this.tasks.get(taskId);
+        if (!task || task.status === TaskStatus.DOWNLOADING ||
+          task.status === TaskStatus.COMPLETED ||
+          !/\d+秒后/.test(task.recoveryText)) {
+          // 只停倒数不清 retryTimer：文案被覆盖不代表重试失效，
+          // 到点 runAutoRetry 自行判状态（GPT P1 返工）
+          const cd: number | undefined =
+            this.retryCountdownTimers.get(taskId);
+          if (cd !== undefined) {
+            clearInterval(cd);
+            this.retryCountdownTimers.delete(taskId);
+          }
+          return;
+        }
+        const remain: number = Math.max(0,
+          Math.ceil((deadlineMs - Date.now()) / 1000));
+        const next: string = task.recoveryText.replace(/\d+秒后/,
+          `${remain}秒后`);
+        if (next !== task.recoveryText) {
+          task.recoveryText = next;
+          this.emitStatus(task);
+          DownloadNotifier.getInstance().notifyProgress(task.id,
+            task.fileName, task.downloadedSize, task.totalSize, 0, -1, '',
+            next, true).catch(() => {});
+        }
+        if (remain <= 0) {
+          const cd: number | undefined =
+            this.retryCountdownTimers.get(taskId);
+          if (cd !== undefined) {
+            clearInterval(cd);
+            this.retryCountdownTimers.delete(taskId);
+          }
+        }
+      }, 1000);
+      this.retryCountdownTimers.set(taskId, countdown);
+    }
   }
 
   /**
@@ -5702,6 +6153,7 @@ export class DownloadEngine {
         const why: string = body.length === 0 ? '正文缺失' : '正文形状异常';
         if (CdpFetcher.isCapturingPlaylist()) {
           logInfo(`自动重试延后：已有清单捕获进行中，5 秒后再判: ${task.fileName}`);
+          this.setRecoveryText(taskId, '等待重试（清单捕获中，5秒后继续）');
           this.scheduleAutoRetry(taskId, 5);
           this.refreshBackgroundState();
           return;
@@ -6009,42 +6461,127 @@ export class DownloadEngine {
     const file: fs.File = fs.openSync(task.filePath, fs.OpenMode.READ_WRITE | fs.OpenMode.CREATE);
     const fd: number = file.fd;
     try {
-      let nextIndex = 0;
-      const pending: SegmentInfo[] = task.segments.filter((s) => s.status !== SegmentStatus.DONE);
-      const workers: Promise<void>[] = [];
-      const errors: WorkerError[] = [];
       const threadSetting: number = SettingsStore.getInstance().maxThreads;
       const maxThreads: number = Math.max(1, Math.min(8, threadSetting));
-      // r187 M-43：高级下载方式开着时分片排队逐个下载（并发 1），不开时按 maxThreads 并行
-      // Phase 4：多镜像路并发封顶 4（防多域名同时打爆连接/触发风控）
-      const workerCount: number = SettingsStore.getInstance().advanceDownloadMethod ?
-        1 : Math.min(scheduler ? Math.min(4, maxThreads) : maxThreads, pending.length);
-      for (let w = 0; w < workerCount; w++) {
-        workers.push((async () => {
-          while (true) {
-            if (this.pauseFlags.has(task.id) || this.cancelFlags.has(task.id)) {
-              return;
-            }
-            const seg: SegmentInfo | undefined = pending[nextIndex++];
-            if (!seg) {
-              return;
-            }
-            try {
-              await this.downloadSegment(task, seg, fd, scheduler);
-            } catch (e) {
-              // 记下来但不立刻抛出：让其它 worker 把当前段安全写完再统一报错
-              errors.push(new WorkerError(e as Error));
-              return;
-            }
+      // r814/r816：PikPak 自适应——2 worker 低并发起步（原 4 并行到
+      // 第三波分段 9/10 必触发限流 416），被拒切单连接，单连接跑满
+      // 96MiB 预算只再探 1 次多段（并行尝试封顶 2 次，之后单连接
+      // 跑完，不再每 24MiB 反复撞墙）；状态仅本轮内存，下一个文件
+      // 重新先试。高级下载方式开着时尊重用户设置恒单连接。
+      const pikpakAdaptive: boolean = DownloadEngine.isPikPakTask(task) && !scheduler &&
+        !SettingsStore.getInstance().advanceDownloadMethod;
+      let pikpakState: PikPakAdaptiveState | null = null;
+      if (pikpakAdaptive) {
+        pikpakState = new PikPakAdaptiveState();
+        this.pikpakModes.set(task.id, pikpakState);
+      }
+      try {
+        while (true) {
+          const pending: SegmentInfo[] =
+            task.segments.filter((s) => s.status !== SegmentStatus.DONE);
+          if (pending.length === 0) {
+            break;
           }
-        })());
-      }
-      await Promise.all(workers);
-      if (this.pauseFlags.has(task.id) || this.cancelFlags.has(task.id)) {
-        return;
-      }
-      if (errors.length > 0) {
-        throw errors[0].error;
+          let workerCount: number;
+          if (pikpakState !== null) {
+            pikpakState.stopPhase = false;
+            pikpakState.rejected = false;
+            if (pikpakState.single) {
+              workerCount = 1;
+              // 还有并行尝试额度才设预算探活；额度用完单连接跑到底
+              pikpakState.budgetLeft = pikpakState.parallelAttempts < 2 ?
+                96 * 1024 * 1024 : -1;
+            } else {
+              pikpakState.parallelAttempts++;
+              pikpakState.budgetLeft = -1;
+              workerCount = Math.min(2, maxThreads, pending.length);
+              logInfo(`[r816] pikpak 多段并行 workers=${workerCount} ` +
+                `attempt=${pikpakState.parallelAttempts} pending=${pending.length}: ${task.fileName}`);
+            }
+          } else {
+            // r187 M-43：高级下载方式开着时分片排队逐个下载（并发 1），不开时按 maxThreads 并行
+            // Phase 4：多镜像路并发封顶 4（防多域名同时打爆连接/触发风控）
+            workerCount = SettingsStore.getInstance().advanceDownloadMethod ?
+              1 : Math.min(scheduler ? Math.min(4, maxThreads) : maxThreads, pending.length);
+          }
+          if (pikpakState !== null) {
+            pikpakState.workers = workerCount;
+          }
+          let nextIndex = 0;
+          const workers: Promise<void>[] = [];
+          const errors: WorkerError[] = [];
+          for (let w = 0; w < workerCount; w++) {
+            workers.push((async () => {
+              while (true) {
+                if (this.pauseFlags.has(task.id) || this.cancelFlags.has(task.id)) {
+                  return;
+                }
+                if (pikpakState !== null && pikpakState.stopPhase) {
+                  return;
+                }
+                const seg: SegmentInfo | undefined = pending[nextIndex++];
+                if (!seg) {
+                  return;
+                }
+                try {
+                  await this.downloadSegment(task, seg, fd, scheduler);
+                } catch (e) {
+                  const err: Error = e as Error;
+                  if (pikpakState !== null &&
+                    err.message.startsWith(ERR_PIKPAK_PARALLEL_REJECTED)) {
+                    // 并行被拒不是任务失败：叫停其它 worker，切单连接
+                    pikpakState.rejected = true;
+                    pikpakState.stopPhase = true;
+                    return;
+                  }
+                  if (pikpakState !== null && pikpakState.rejected &&
+                    pikpakState.stopPhase) {
+                    // 降级收尾期间其它 worker 的连带错误不判死，
+                    // 单连接阶段会重试本段，真失败那时再报
+                    logWarn(`[r814] pikpak 降级收尾忽略连带错误: ${err.message}`);
+                    return;
+                  }
+                  // 记下来但不立刻抛出：让其它 worker 把当前段安全写完再统一报错
+                  errors.push(new WorkerError(err));
+                  return;
+                }
+              }
+            })());
+          }
+          await Promise.all(workers);
+          if (this.pauseFlags.has(task.id) || this.cancelFlags.has(task.id)) {
+            return;
+          }
+          if (errors.length > 0) {
+            throw errors[0].error;
+          }
+          if (pikpakState === null) {
+            break;
+          }
+          const remaining: boolean =
+            task.segments.some((s) => s.status !== SegmentStatus.DONE);
+          if (!remaining) {
+            break;
+          }
+          if (!pikpakState.single && pikpakState.rejected) {
+            pikpakState.single = true;
+            logWarn(`[r814] pikpak 多段被拒，切单连接续传: ${task.fileName}`);
+            // 短暂冷却再单连接，避免刚被限流立刻再打
+            await DownloadEngine.sleep(2000);
+            continue;
+          }
+          if (pikpakState.single && pikpakState.parallelAttempts < 2) {
+            // 单连接预算跑满：下一段再探多段，服务端放开即自动提速
+            pikpakState.single = false;
+            logInfo(`[r814] pikpak 单连接预算跑满，再探多段: ${task.fileName}`);
+            continue;
+          }
+          break;
+        }
+      } finally {
+        if (pikpakState !== null) {
+          this.pikpakModes.delete(task.id);
+        }
       }
       const allDone: boolean = task.segments.every((s) => s.status === SegmentStatus.DONE);
       if (!allDone) {
@@ -6183,27 +6720,95 @@ export class DownloadEngine {
   private async pullChunks(task: DownloadTaskInfo, seg: SegmentInfo, fd: number,
     sourceUrl: string, headers: Record<string, string>, ifRange: string,
     trackProgress: (received: number) => void): Promise<number> {
-    const CHUNK: number = 1024 * 1024;
+    // r814：PikPak 单连接子块 256KiB→4MiB（请求/落库/限速开销摊薄，
+    // 单连接约 500KB/s 的主因是小块往返与逐块提交）；并行阶段 1MiB
+    // （被拒时在途浪费小、停得快）。开了限速按约 1 秒额度封顶防突发。
+    const pikpakState: PikPakAdaptiveState | undefined = this.pikpakModes.get(task.id);
+    const pikpakSingle: boolean = DownloadEngine.isPikPakTask(task) &&
+      (pikpakState === undefined || pikpakState.single || pikpakState.workers <= 1);
+    let chunkSize: number = 1024 * 1024;
+    if (pikpakSingle) {
+      chunkSize = 4 * 1024 * 1024;
+      let limitKBps: number = 0;
+      try {
+        limitKBps = SettingsStore.getInstance().speedLimitKBps;
+      } catch (e) {
+        limitKBps = 0;
+      }
+      if (limitKBps > 0) {
+        chunkSize = Math.max(256 * 1024, Math.min(chunkSize, limitKBps * 1024));
+      }
+    }
+    const CHUNK: number = chunkSize;
     let totalWritten: number = 0;
     let receivedBase: number = 0;
+    let prefetch: ChunkPrefetch | null = null;
+    const startPrefetch = (from: number, base: number): ChunkPrefetch => {
+      const pf: ChunkPrefetch = new ChunkPrefetch();
+      pf.from = from;
+      pf.to = Math.min(seg.end, from + CHUNK - 1);
+      pf.base = base;
+      pf.promise = HttpClient.fetchRange(sourceUrl, pf.from, pf.to,
+        headers, (received: number): void => {
+          pf.received = received;
+          if (pf.active) {
+            trackProgress(pf.base + received);
+          }
+        }, ifRange, task.totalSize);
+      // 写盘期间预取失败先吞 unhandled，消费时 await 原 Promise 照常抛
+      pf.promise.catch((): void => {});
+      return pf;
+    };
     while (seg.start + seg.downloaded <= seg.end) {
       if (this.pauseFlags.has(task.id) || this.cancelFlags.has(task.id)) {
         break;
       }
+      if (pikpakState !== undefined && pikpakState.stopPhase) {
+        break;
+      }
       const from: number = seg.start + seg.downloaded;
       const to: number = Math.min(seg.end, from + CHUNK - 1);
-      const expected: number = to - from + 1;
-      const baseAtChunk: number = receivedBase;
-      const buffer: ArrayBuffer = await HttpClient.fetchRange(sourceUrl, from, to,
-        headers, (received: number): void => {
-          trackProgress(baseAtChunk + received);
-        }, ifRange, task.totalSize);
-      if (buffer.byteLength !== expected) {
-        throw new Error(`${ERR_SHORT_READ}: 子块长度不符（区间 ${from}-${to}，期望 ${expected}，实际 ${buffer.byteLength}）`);
+      let buffer: ArrayBuffer;
+      if (prefetch !== null && prefetch.from === from && prefetch.promise !== null) {
+        const pf: ChunkPrefetch = prefetch;
+        prefetch = null;
+        pf.active = true;
+        trackProgress(pf.base + pf.received);
+        buffer = await (pf.promise as Promise<ArrayBuffer>);
+      } else {
+        prefetch = null;
+        const baseAtChunk: number = receivedBase;
+        buffer = await HttpClient.fetchRange(sourceUrl, from, to,
+          headers, (received: number): void => {
+            trackProgress(baseAtChunk + received);
+          }, ifRange, task.totalSize);
       }
-      await this.finishSegment(task, seg, fd, buffer, from, expected);
-      totalWritten += expected;
-      receivedBase += expected;
+      // r813：接受缩短的 206 子区间，写实际字节，下一块从 end+1 继续
+      const actual: number = buffer.byteLength;
+      if (actual <= 0 || actual > to - from + 1) {
+        throw new Error(`${ERR_SHORT_READ}: 子块长度不符（区间 ${from}-${to}，实际 ${actual}）`);
+      }
+      // r814 管道预取：写盘/落库/限速等待期间下一块已在拉，
+      // 连接不空转等提交。暂停/取消/阶段切换时不预取（丢弃浪费封顶一块）。
+      const nextFrom: number = from + actual;
+      if (pikpakSingle && nextFrom <= seg.end &&
+        !this.pauseFlags.has(task.id) && !this.cancelFlags.has(task.id) &&
+        !(pikpakState !== undefined && pikpakState.stopPhase) &&
+        !(pikpakState !== undefined && pikpakState.budgetLeft > 0 &&
+          pikpakState.budgetLeft - actual <= 0)) {
+        prefetch = startPrefetch(nextFrom, receivedBase + actual);
+      }
+      await this.finishSegment(task, seg, fd, buffer, from, actual);
+      totalWritten += actual;
+      receivedBase += actual;
+      // r814：单连接预算扣减，跑满停阶段切回并行探活
+      if (pikpakState !== undefined && pikpakState.single &&
+        pikpakState.budgetLeft > 0) {
+        pikpakState.budgetLeft -= actual;
+        if (pikpakState.budgetLeft <= 0) {
+          pikpakState.stopPhase = true;
+        }
+      }
     }
     return totalWritten;
   }
@@ -6233,6 +6838,74 @@ export class DownloadEngine {
     return totalWritten;
   }
 
+  /** r815：PikPak 固定偏移 416 探活绕行。服务端曾在某缓存边界截断
+   * 206 子区间，此后从截断终点+1 起的 Range 恒 416（单连接/新直链
+   * 都救不回）。依次换请求形态试：1 字节、64KiB 小步长、到 MiB
+   * 对齐边界、8MiB 大块、MiB 对齐起点重叠拉取（丢弃已写前缀只写
+   * 后缀）——任一形态拿到新字节即写盘推进、返回推进字节数；全部 416 返回
+   * 0（上层刷新直链再探一轮，仍全 416 判区间损坏）；出现非 416
+   * 错误返回 -1（交回普通重试，不误判损坏）。 */
+  private async tryPikPak416Bypass(task: DownloadTaskInfo, seg: SegmentInfo,
+    fd: number, sourceUrl: string, headers: Record<string, string>,
+    ifRange: string): Promise<number> {
+    const from: number = seg.start + seg.downloaded;
+    const mib: number = 1024 * 1024;
+    const alignedStart: number = Math.floor(from / mib) * mib;
+    const alignedEnd: number = Math.ceil((from + 1) / mib) * mib - 1;
+    // 重叠拉取起点在 from 之前，写盘时切后缀
+    const attempts: PikPakProbeAttempt[] = [
+      new PikPakProbeAttempt(from, from, '1字节'),
+      new PikPakProbeAttempt(from,
+        Math.min(seg.end, from + 64 * 1024 - 1), '64KiB小步长'),
+      new PikPakProbeAttempt(from, Math.min(seg.end, alignedEnd),
+        'MiB对齐终点'),
+      new PikPakProbeAttempt(from,
+        Math.min(seg.end, from + 8 * mib - 1), '8MiB大块'),
+    ];
+    if (alignedStart < from && alignedStart >= seg.start) {
+      attempts.push(new PikPakProbeAttempt(alignedStart,
+        Math.min(seg.end, from + mib - 1), 'MiB对齐起点重叠'));
+    }
+    let sawOtherError: boolean = false;
+    for (const attempt of attempts) {
+      if (this.pauseFlags.has(task.id) || this.cancelFlags.has(task.id)) {
+        return -1;
+      }
+      const start: number = attempt.start;
+      const end: number = attempt.end;
+      const label: string = attempt.label;
+      if (end < start || end < from) {
+        continue;
+      }
+      try {
+        logWarn(`[r815] 分段 ${seg.index} PikPak 416 探活 ${label}: ` +
+          `bytes=${start}-${end}（卡点 ${from}）`);
+        const buffer: ArrayBuffer = await HttpClient.fetchRange(
+          sourceUrl, start, end, headers, undefined, ifRange, task.totalSize);
+        const skip: number = from - start;
+        if (buffer.byteLength <= skip) {
+          // 缩短子区间只给到卡点之前，没有新字节，换下一形态
+          logWarn(`[r815] 分段 ${seg.index} 探活 ${label} 无新字节` +
+            `（返回 ${buffer.byteLength}，需越过 ${skip}）`);
+          continue;
+        }
+        const suffix: ArrayBuffer = skip > 0 ?
+          buffer.slice(skip) : buffer;
+        await this.finishSegment(task, seg, fd, suffix, from, suffix.byteLength);
+        logInfo(`[r815] 分段 ${seg.index} PikPak 416 探活 ${label} 成功，` +
+          `推进 ${suffix.byteLength} 字节到 ${seg.start + seg.downloaded}`);
+        return suffix.byteLength;
+      } catch (e) {
+        const msg: string = (e as Error).message;
+        logWarn(`[r815] 分段 ${seg.index} 探活 ${label} 失败: ${msg}`);
+        if (!msg.includes('HTTP 416')) {
+          sawOtherError = true;
+        }
+      }
+    }
+    return sawOtherError ? -1 : 0;
+  }
+
   private async downloadSegment(task: DownloadTaskInfo, seg: SegmentInfo, fd: number,
     scheduler?: MirrorScheduler): Promise<void> {
     seg.status = SegmentStatus.DOWNLOADING;
@@ -6240,10 +6913,25 @@ export class DownloadEngine {
     let attempt = 0;
     // 本段是否已试过 WebView 兜底（只试一次；成功后记到 webViewPreferredTasks，后续分段直接走 WebView）
     let webViewTried: boolean = false;
+    let pikpakRefreshes: number = 0;
+    // r815/r816：固定偏移 416 探活轮数（每换一条 medias 节点直链
+    // 再探一轮，封顶 4）；已试直链集合防换回同一节点
+    let pikpakProbeRounds: number = 0;
+    const pikpakTriedUrls: Set<string> = new Set<string>();
+    // r816：PikPak 单连接超时只重试本段的连续计数（有实质推进清零）
+    let pikpakTimeouts: number = 0;
     // Phase 4：多镜像时重试次数按源数放宽，保证剔除坏源后还有机会落到健康源
     const maxAttempt: number = scheduler ? Math.max(MAX_RETRY, scheduler.sources.length * 2) : MAX_RETRY;
     while (attempt < maxAttempt) {
       if (this.pauseFlags.has(task.id) || this.cancelFlags.has(task.id)) {
+        seg.status = SegmentStatus.PENDING;
+        return;
+      }
+      // r814：阶段切换叫停（并行被拒/单连接预算跑满）——已写进度保留，
+      // 本段回 PENDING 由下一阶段续拉，不算失败不重试
+      const pikpakState0: PikPakAdaptiveState | undefined = this.pikpakModes.get(task.id);
+      if (pikpakState0 !== undefined && pikpakState0.stopPhase &&
+        (seg.status as SegmentStatus) !== SegmentStatus.DONE) {
         seg.status = SegmentStatus.PENDING;
         return;
       }
@@ -6284,9 +6972,14 @@ export class DownloadEngine {
         } else {
           await this.pullChunks(task, seg, fd, sourceUrl, headers, ifRange, trackProgress);
         }
+        const pikpakState1: PikPakAdaptiveState | undefined = this.pikpakModes.get(task.id);
         if ((seg.status as SegmentStatus) !== SegmentStatus.DONE &&
-          !this.pauseFlags.has(task.id) && !this.cancelFlags.has(task.id)) {
+          !this.pauseFlags.has(task.id) && !this.cancelFlags.has(task.id) &&
+          !(pikpakState1 !== undefined && pikpakState1.stopPhase)) {
           throw new Error('分段下载失败');
+        }
+        if ((seg.status as SegmentStatus) !== SegmentStatus.DONE) {
+          seg.status = SegmentStatus.PENDING;
         }
         if (scheduler) {
           scheduler.recordSuccess(sourceUrl);
@@ -6303,12 +6996,60 @@ export class DownloadEngine {
         task.downloadedSize = Math.max(0,
           task.downloadedSize - Math.max(0, lastReceived - writtenThisAttempt));
         lastReceived = writtenThisAttempt;
+        // r814：PikPak 并行阶段被拒（416/429）立即上抛切单连接，
+        // 不在这里退避刷新（那是单连接阶段的事）、不重试并行撞墙
+        const pikpakState2: PikPakAdaptiveState | undefined = this.pikpakModes.get(task.id);
+        if (pikpakState2 !== undefined && !pikpakState2.single &&
+          pikpakState2.workers > 1 &&
+          (msg.includes('HTTP 416') || msg.includes('HTTP 429'))) {
+          seg.status = SegmentStatus.PENDING;
+          logWarn(`分段 ${seg.index} PikPak 并行被拒（${msg}），切单连接`);
+          throw new Error(`${ERR_PIKPAK_PARALLEL_REJECTED}: ${msg}`);
+        }
+        // r816：PikPak 超时不整任务重试——并行阶段超时视为限流信号
+        // 立即切单连接；单连接阶段只重试本段（续传偏移保留）、退避
+        // 拉长，连续 8 次无实质推进才落普通失败。原先多 worker 整批
+        // 超时各耗 3 次后整任务失败、0 字节循环重试。
+        const isTimeout: boolean = msg.includes('2300028') ||
+          msg.toLowerCase().includes('operation timeout') ||
+          msg.toLowerCase().includes('timed out');
+        if (isTimeout && DownloadEngine.isPikPakTask(task) &&
+          !this.pauseFlags.has(task.id) && !this.cancelFlags.has(task.id)) {
+          if (writtenThisAttempt >= 1024 * 1024) {
+            pikpakTimeouts = 0;
+          }
+          const pikpakStateT: PikPakAdaptiveState | undefined =
+            this.pikpakModes.get(task.id);
+          if (pikpakStateT !== undefined && !pikpakStateT.single &&
+            pikpakStateT.workers > 1) {
+            seg.status = SegmentStatus.PENDING;
+            logWarn(`[r816] 分段 ${seg.index} PikPak 并行超时，切单连接`);
+            throw new Error(`${ERR_PIKPAK_PARALLEL_REJECTED}: ${msg}`);
+          }
+          pikpakTimeouts++;
+          if (pikpakTimeouts <= 8) {
+            const backoffMs: number =
+              Math.min(30000, 5000 * Math.pow(2, pikpakTimeouts - 1));
+            logWarn(`[r816] 分段 ${seg.index} PikPak 超时只重试本段 ` +
+              `第 ${pikpakTimeouts}/8 次，退避 ${Math.round(backoffMs / 1000)} 秒`);
+            seg.status = SegmentStatus.PENDING;
+            await DownloadEngine.sleep(backoffMs);
+            if (this.pauseFlags.has(task.id) ||
+              this.cancelFlags.has(task.id)) {
+              return;
+            }
+            seg.status = SegmentStatus.DOWNLOADING;
+            continue;
+          }
+          logWarn(`[r816] 分段 ${seg.index} PikPak 连续超时 8 次，落普通失败`);
+        }
         // 原生被 CDN 拦（连接直接挂住直到超时 / 403）且浏览器页还在、本段还没试过 WebView：
         // 改走 WebView 再拉一次（浏览器指纹），不用等 3 次原生重试都耗完。
         if (scheduler && scheduler.recordError(sourceUrl)) {
           logWarn(`多镜像源剔除: ${hostOf(sourceUrl)} 连续报错，分片改走健康源（剩 ${scheduler.aliveCount()} 源）`);
         }
         if (!webViewTried && sourceUrl === task.url &&
+          !DownloadEngine.isPikPakTask(task) &&
           (HttpClient.isConnectionError(e as Error) || HttpClient.is403(e as Error)) &&
           WebViewFetcher.hasWebController()) {
           webViewTried = true;
@@ -6332,6 +7073,77 @@ export class DownloadEngine {
             task.downloadedSize = Math.max(0,
               task.downloadedSize - Math.max(0, webReceived - webWritten));
             logWarn(`分段 ${seg.index} WebView 兜底也失败: ${(webErr as Error).message}`);
+          }
+        }
+        // r815：PikPak 单连接固定偏移 416——先小步长探活/换对齐偏移
+        // 绕边界（拿到新字节直接续传）；全形态 416 再退避刷新直链探
+        // 第二轮；仍全 416 判服务端区间损坏终局抛出，不再逐轮重复
+        // 多段→单连接→刷新耗尽自动重试。探活遇非 416 错误不误判，
+        // 落回下方普通重试。
+        if (msg.includes('HTTP 416') && DownloadEngine.isPikPakTask(task) &&
+          !this.pauseFlags.has(task.id) && !this.cancelFlags.has(task.id)) {
+          if (pikpakProbeRounds < 4) {
+            pikpakProbeRounds++;
+            const probe: number = await this.tryPikPak416Bypass(
+              task, seg, fd, sourceUrl, headers, ifRange);
+            if (probe > 0) {
+              // 探活实质推进（≥64KiB）才清零计数，正常续传、新位置
+              // 再卡死重走探活；只推进几字节不清零，防 1 字节爬行
+              // 无限探活，轮数耗尽判损坏
+              if (probe >= 64 * 1024) {
+                pikpakProbeRounds = 0;
+                pikpakRefreshes = 0;
+                pikpakTriedUrls.clear();
+              }
+              continue;
+            }
+            if (probe === 0 && pikpakRefreshes < 3 &&
+              task.qualityKey.startsWith('pikpak://share/')) {
+              pikpakRefreshes++;
+              // r816：判损坏前先换 medias 节点——收集全部直链，挑一条
+              // 没试过的换上再探；节点全试过仍 416 才判区间损坏。
+              pikpakTriedUrls.add(task.url);
+              logWarn(`分段 ${seg.index} PikPak 探活全 416，` +
+                `退避10秒换节点直链再探（第 ${pikpakRefreshes} 次）`);
+              await DownloadEngine.sleep(10000);
+              if (this.pauseFlags.has(task.id) ||
+                this.cancelFlags.has(task.id)) {
+                seg.status = SegmentStatus.PENDING;
+                return;
+              }
+              const links: string[] = await PikPakShare.refreshDirectLinks(
+                task.qualityKey, task.fileName);
+              let fresh: string = '';
+              for (const link of links) {
+                if (!pikpakTriedUrls.has(link)) {
+                  fresh = link;
+                  break;
+                }
+              }
+              if (fresh.length > 0) {
+                task.url = fresh;
+                await this.persistTask(task).catch((): void => {});
+                logInfo(`[r816] 分段 ${seg.index} PikPak 已换节点直链` +
+                  `（候选 ${links.length} 条），单连接续传`);
+                continue;
+              }
+              logWarn(`分段 ${seg.index} PikPak 无未试节点直链，判区间损坏`);
+            }
+            if (probe === 0) {
+              seg.status = SegmentStatus.FAILED;
+              if (this.store) {
+                await this.store.updateSegment(task.id, seg);
+              }
+              logWarn(`[r815] 分段 ${seg.index} PikPak 固定偏移 ` +
+                `${seg.start + seg.downloaded} 探活/刷新全 416，判服务端区间损坏`);
+              throw new Error(ERR_PIKPAK_RANGE_DAMAGED);
+            }
+          } else {
+            seg.status = SegmentStatus.FAILED;
+            if (this.store) {
+              await this.store.updateSegment(task.id, seg);
+            }
+            throw new Error(ERR_PIKPAK_RANGE_DAMAGED);
           }
         }
         attempt++;
@@ -6657,6 +7469,15 @@ export class DownloadEngine {
    * strategy=2 Referer/Origin 改目标主域名根。大小写变体一并清，防快照头残留。 */
   private static headersFor403Strategy(base: Record<string, string>, url: string,
     strategy: number): Record<string, string> {
+    // r753：googlevideo 的 403 不是防盗链 Referer 问题，剥 Referer/Origin
+    // 只会更像伪造客户端——身份头原样保留，靠 Range 分段与对齐 UA 放行。
+    if (DownloadEngine.isGoogleVideoUrl(url)) {
+      const keep: Record<string, string> = {};
+      for (const key of Object.keys(base)) {
+        keep[key] = base[key];
+      }
+      return keep;
+    }
     const out: Record<string, string> = {};
     for (const key of Object.keys(base)) {
       const lower: string = key.toLowerCase();
@@ -6851,11 +7672,7 @@ export class DownloadEngine {
     // 清掉所有待执行的退避定时器，立即重试这些任务（保留 failCount，不当成功清账）
     const pendingIds: string[] = Array.from(this.retryTimers.keys());
     for (const id of pendingIds) {
-      const timer: number | undefined = this.retryTimers.get(id);
-      if (timer !== undefined) {
-        clearTimeout(timer);
-      }
-      this.retryTimers.delete(id);
+      this.clearAutoRetry(id);
       const t: DownloadTaskInfo | undefined = this.tasks.get(id);
       if (t && (t.status === TaskStatus.FAILED || t.status === TaskStatus.QUEUED) && !this.pageNoMediaTasks.has(id)) {
         logInfo(`切网重连：立即重试 ${t.fileName}`);

@@ -204,10 +204,12 @@ import { buildFtpUri, formatSize, hostOf, sanitizeFileName } from '../utils/UrlU
 import { PageMediaCandidate, PageMediaProbe } from '../services/PageMediaProbe';
 import { readFully, writeTextFully } from '../utils/FsIo';
 import { QualityOption } from '../services/QualityProbe';
+import { ShareWebExtractor, unregisterHostYtExtractor } from '../services/ShareParseSession';
 import { redactUrlForLog } from '../utils/Logger';
 import util from '@ohos.util';
 import { MediaConverter } from '../services/MediaConverter';
 import { DownloadEngine } from '../services/DownloadEngine';
+import { SniffBackgroundKeepAlive } from '../services/SniffBackgroundKeepAlive';
 
 /**
  * r316：抖音 Web 提取用的微信安卓 UA（仅提取 Web 用，应用默认 UA / BrowserLite 不动）。
@@ -254,13 +256,25 @@ const TW_WEB_LOGIN_WALL_MESSAGE: string = '推特解析失败：内置浏览器�
 const YT_WEB_UA: string =
   'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36';
 const YT_WEB_FAIL_MESSAGE: string = 'YouTube 网页端未给出可下载地址：该视频可能需要登录且账号已通过年龄验证——请先在浏览页签登录 YouTube 再重试';
+/** r762：合成失败保留的原始双轨清单（filesDir/sabr-pending-merge.json），
+ * 下次同链接解析先补合成，免整片重录。 */
+interface SabrPendingMerge {
+  watchUrl: string;
+  title: string;
+  taskId: string;
+  stamp: number;
+  videoPath: string;
+  audioPath: string;
+  incomplete: boolean;
+  fallbackPath: string;
+}
 /**
  * r605：YouTube 播放页轮询脚本。优先读 window.ytInitialPlayerResponse（含 streamingData /
  * videoDetails / captions），JSON 化回传；同时兜底扫 <video> 元素的 currentSrc 与
  * performance 资源里的 googlevideo/videoplayback 明文直链（播放器 decipher 后的真实地址）。
  */
 const YT_POLL_SCRIPT: string = `(function(){
-var out={pr:'',v:'',title:'',status:'',url:'',mse:'',net:'',cur:0,dur:0,ended:0,paused:1,hint:''};
+var out={pr:'',v:'',title:'',status:'',url:'',mse:'',net:'',cur:0,dur:0,ended:0,paused:1,hint:'',q:''};
 try{out.url=location.href||'';}catch(e){}
 /* r615：读 <video> 播放进度，供端侧判定「录到片尾」；顺带静音+倍速驱动播放，
    让 SABR 播放器持续请求后续分片（隐藏 WebView 里视频常处于暂停/低缓冲态）。 */
@@ -274,10 +288,28 @@ try{out.dur=vv.duration||0;}catch(e){}
 try{out.ended=vv.ended?1:0;}catch(e){}
 try{out.paused=vv.paused?1:0;}catch(e){}
 try{out.hint=(vv.readyState||0)+'/'+(vv.networkState||0)+'/'+(vv.buffered?vv.buffered.length:0);}catch(e){}
-/* 只在 r615 录制驱动开启时行动：静音→设倍速→play，均 best-effort */
-if(window.__sabDrive){
+try{var __be=0;if(vv.buffered){for(var __bi=0;__bi<vv.buffered.length;__bi++){if(vv.buffered.end(__bi)>__be)__be=vv.buffered.end(__bi);}}out.buf=__be;}catch(e){}
+/* r756：页面一就绪就尝试锁定 hd1080（赶在首个 MSE 分片前，防低档分片混入），
+   只设一次、失败不阻塞；回传当前画质供日志。无 1080 档时播放器自回落。 */
+try{
+var mp=document.getElementById('movie_player');
+if(mp&&!window.__sabQSet){
+var qok=false;
+if(mp.setPlaybackQualityRange){mp.setPlaybackQualityRange('hd1080','hd1080');qok=true;}
+else if(mp.setPlaybackQuality){mp.setPlaybackQuality('hd1080');qok=true;}
+if(qok)window.__sabQSet=1;
+}
+var qq='';
+if(mp&&mp.getPlaybackQuality)qq=mp.getPlaybackQuality()||'';
+if(!qq&&vv&&vv.videoWidth)qq=vv.videoWidth+'x'+vv.videoHeight;
+out.q=qq;
+}catch(e){}
+/* r758：静音无条件生效（驱动开启前页面自动播放也不出声，锁屏媒体会话不发声）；倍速/play 只在驱动开启时 */
 try{if(!vv.muted){vv.muted=true;}}catch(e){}
-try{if(vv.playbackRate<4){vv.playbackRate=4;}}catch(e){}
+try{if(vv.volume!==0){vv.volume=0;}}catch(e){}
+try{var __mp=document.getElementById('movie_player');if(__mp){if(__mp.mute)__mp.mute();if(__mp.setVolume)__mp.setVolume(0);}}catch(e){}
+if(window.__sabDrive){
+try{var rt=(window.__sabRate===2)?2:4;if(rt===2){if(vv.playbackRate!==2){vv.playbackRate=2;}}else if(vv.playbackRate<4){vv.playbackRate=4;}}catch(e){}
 try{if(vv.paused){var pp=vv.play();if(pp&&pp.catch)pp.catch(function(e){});}}catch(e){}
 /* r621：撤销 r620 的机械 seek——硬改 currentTime 不会让 SABR 客户端发下一批请求，
    反而把播放器状态搞崩（真机 cur=0.0/0.0s）。改为「保活」：分享解析用的是隐藏 WebView，
@@ -291,7 +323,7 @@ Object.defineProperty(document,'visibilityState',{get:function(){return 'visible
 window.__sabKA=setInterval(function(){
 try{document.dispatchEvent(new Event('visibilitychange'));}catch(e){}
 try{window.dispatchEvent(new Event('focus'));}catch(e){}
-try{var v=document.querySelector('video');if(v&&v.paused&&window.__sabDrive){var q=v.play();if(q&&q.catch)q.catch(function(e){});}}catch(e){}
+try{var v=document.querySelector('video');if(v){try{v.muted=true;v.volume=0;}catch(e){}if(v.paused&&window.__sabDrive){var q=v.play();if(q&&q.catch)q.catch(function(e){});}}}catch(e){}
 },1000);
 }
 }catch(e){}
@@ -364,8 +396,8 @@ xm:_np.lastMethod||'',xp:_np.lastPath||'',xs:_np.lastStatus||0,bl:_np.bodyLen||0
    用于确认 SABR 播放器是否把 fMP4 分片喂进 SourceBuffer（是则未来可从这里旁路拼视频）。 */
 try{
 if(!window.__mseProbe){
-window.__mseProbe={n:0,bytes:0,mime:'',heads:[],chunks:[],tracks:{}};
-window.__sbTk=new WeakMap();window.__sbSeq=0;
+window.__mseProbe={n:0,bytes:0,mime:'',heads:[],chunks:[],tracks:{},dropped:0};
+window.__sbTk=new WeakMap();window.__sbSeq=0;window.__sbId=new WeakMap();
 var SA=window.SourceBuffer;
 if(SA&&SA.prototype&&SA.prototype.appendBuffer){
 var oa=SA.prototype.appendBuffer;
@@ -385,9 +417,48 @@ window.__sbTk.set(this,tk);
 var m0='';try{m0=this.mimeType||'';}catch(e2){}
 p.tracks[tk]=m0;
 }
+/* r762：轨身份按 init 段 CodecID 定 tv/ta，跨 pass 重载不漂移（旧 t0/t1 按
+   首片顺序编号，重载后音视频顺序互换即混轨，merge 必报 Invalid data）。
+   身份未定前的非 init 片不入队；init 本身照常入队，Ark 侧负责写/跳过。
+   未知 CodecID 不退回顺序编号（跨 pass 必混轨），丢弃并计 dropped。 */
+var __id=window.__sbId.get(this);
+if(!__id){
+var __u0=new Uint8Array(dt);
+var __n0=Math.min(__u0.length,4096);
+var __isInit=(__n0>=4&&__u0[0]===0x1A&&__u0[1]===0x45&&__u0[2]===0xDF&&__u0[3]===0xA3)||
+(__n0>=8&&__u0[4]===0x66&&__u0[5]===0x74&&__u0[6]===0x79&&__u0[7]===0x70);
+if(__isInit){
+var __cs='';
+for(var __ci=0;__ci<__n0;__ci++){__cs+=String.fromCharCode(__u0[__ci]);}
+if(__cs.indexOf('V_VP9')>=0||__cs.indexOf('V_VP8')>=0||__cs.indexOf('V_AV1')>=0||__cs.indexOf('V_MPEG4')>=0||
+__cs.indexOf('vp09')>=0||__cs.indexOf('av01')>=0||__cs.indexOf('avc1')>=0||__cs.indexOf('hev1')>=0||__cs.indexOf('hvc1')>=0){__id='tv';}
+else if(__cs.indexOf('A_OPUS')>=0||__cs.indexOf('A_VORBIS')>=0||__cs.indexOf('A_AAC')>=0||__cs.indexOf('A_MPEG')>=0||
+__cs.indexOf('mp4a')>=0||__cs.indexOf('Opus')>=0){__id='ta';}
+if(__id){
+var __oldTk=tk;
+window.__sbId.set(this,__id);
+window.__sbTk.set(this,__id);
+tk=__id;
+try{var __mm=p.tracks[__oldTk]||'';delete p.tracks[__oldTk];p.tracks[__id]=__mm;}catch(em){}
+}else{
+/* 未知 CodecID 绝不退回顺序编号（跨 pass 必混轨）：丢弃并标记，Ark 侧标不完整 */
+p.dropped=(p.dropped||0)+1;
+try{p.tracks[tk]='unknown-codec';}catch(em){}
+return __ret;
+}
+}else{
+/* 身份未定前的非 init 片一律不入队（MSE 每轨首片必为 init，正常不触发） */
+p.dropped=(p.dropped||0)+1;
+return __ret;
+}
+}
 /* r614：拷进普通数组（drain 侧用 slice，不能用 subarray）；最多 1200 片防内存爆 */
-if(p.chunks.length<1200&&(p.cachedBytes||0)+dt.byteLength<=268435456){
-try{p.chunks.push({b:Array.prototype.slice.call(new Uint8Array(dt)),t:tk});p.cachedBytes=(p.cachedBytes||0)+dt.byteLength;}catch(e){}
+if(p.chunks.length<4000&&(p.cachedBytes||0)+dt.byteLength<=268435456){
+/* r757：入队预切<=512KB小片——超大单片会堵死drain队首（批次预算至少带1片，
+   单片超IPC上限时同批无限重试）；同轨字节流顺序落盘，切片不影响合成 */
+try{var __u=new Uint8Array(dt);for(var __o=0;__o<__u.length;__o+=524288){
+p.chunks.push({b:Array.prototype.slice.call(__u.subarray(__o,Math.min(__o+524288,__u.length))),t:tk});}
+p.cachedBytes=(p.cachedBytes||0)+dt.byteLength;}catch(e){}
 }else{p.overflow=1;}
 }
 if(!p.mime){try{if(this.mimeType)p.mime=this.mimeType;}catch(e){}}
@@ -405,14 +476,15 @@ return __ret;
 try{
 var pp=window.__mseProbe||{};
 out.mse=JSON.stringify({n:pp.n||0,bytes:pp.bytes||0,mime:pp.mime||'',heads:pp.heads||[],
-cap:(pp.chunks||[]).length,tracks:pp.tracks||{}});
+cap:(pp.chunks||[]).length,tracks:pp.tracks||{},dropped:pp.dropped||0});
 }catch(e){}
 try{
 var pr=window.ytInitialPlayerResponse;
 if(pr&&typeof pr==='object'){
 try{if(pr.playabilityStatus)out.status=pr.playabilityStatus.status||'';}catch(e){}
 try{if(pr.videoDetails)out.title=pr.videoDetails.title||'';}catch(e){}
-try{out.pr=JSON.stringify({videoDetails:pr.videoDetails,streamingData:pr.streamingData,captions:pr.captions,playabilityStatus:pr.playabilityStatus});}catch(e){}
+/* r758：录制驱动开启后跳过 pr 全量序列化——每700ms回传streamingData大JSON挤占runJavaScript IPC，疑与drain/ACK回调挂死相关 */
+if(!window.__sabDrive){try{out.pr=JSON.stringify({videoDetails:pr.videoDetails,streamingData:pr.streamingData,captions:pr.captions,playabilityStatus:pr.playabilityStatus});}catch(e){}}
 }
 }catch(e){}
 if(!out.v){try{var vs=document.querySelectorAll('video');for(var i=0;i<vs.length;i++){
@@ -442,8 +514,20 @@ if(!p||!p.chunks){return JSON.stringify(o);}
 var chunks=p.chunks;
 o.gtotal=window.__sabGTotal||0;
 o.overflow=p.overflow?1:0;
+/* r759：毒批次自愈——队列空时建的 pending n=0 会让后续 parts 恒空、drain 永久停摆
+   （真机落盘29片后停、cap涨384无ACK日志）；n=0 的 pending 直接清除重建 */
+if(window.__sabPendingBatch&&window.__sabPendingBatch.n===0){window.__sabPendingBatch=null;}
+if(chunks.length===0){o.remaining=0;return JSON.stringify(o);}
 if(window.__sabPendingBatch===undefined||window.__sabPendingBatch===null){
-window.__sabPendingBatch={id:(window.__sabBatchSeq=(window.__sabBatchSeq||0)+1),n:Math.min(chunks.length,64)};
+/* r757：批次按字节预算截断（<=1.5MB 且 <=16 片，至少1片）——64片base64载荷可达
+   数十MB，超 ArkWeb runJavaScript IPC 上限后静默挂死/解析失败，drain 永久停摆 */
+var __bn=0;var __bb=0;
+while(__bn<chunks.length&&__bn<16){
+var __bl=(chunks[__bn].b||[]).length;
+if(__bn>0&&__bb+__bl>1572864)break;
+__bb+=__bl;__bn++;
+}
+window.__sabPendingBatch={id:(window.__sabBatchSeq=(window.__sabBatchSeq||0)+1),n:__bn};
 }
 var pend=window.__sabPendingBatch;
 o.batch=pend.id;
@@ -464,6 +548,9 @@ o.remaining=chunks.length;
 }catch(e){}
 return JSON.stringify(o);
 })();`;
+/** r759：SABR 录制忙碌的模块级共享标志——录制在 hostOnly 常驻宿主实例，
+ * 解析弹窗是另一实例，submitParse 超时续期查本标志（查自己字段恒 false 误报超时） */
+let ytSabrBusyGlobal: boolean = false;
 /**
  * r338：cleanapi 详情请求用的桌面 Chrome UA（与 ShareParser 的 DESKTOP_UA
  * 同串；r336 探针阶段曾借它加载主站，探针已撤、常量留给 cleanapi 用）。
@@ -1642,6 +1729,12 @@ function spDetailVideoUrl(root: Object | null): string {
   return ShareParser.sanitizeDouyinPlayUrl(url);
 }
 
+function spDetailVideoDurMs(detail: Record<string, Object> | null): number {
+  const v: Record<string, Object> | null = detail !== null ? spRecOf(detail['video']) : null;
+  const d: Object | undefined = v !== null ? v['duration'] : undefined;
+  return typeof d === 'number' ? d as number : -1;
+}
+
 /** r338：cleanapi 换图结果（urls 是换好的全量地址，sub 是实际换掉的张数） */
 class CleanApiOutcome {
   urls: string[] = [];
@@ -1737,7 +1830,7 @@ function spCleanApiApply(winners: string[], root: Object | null): CleanApiOutcom
     const hasLiveField: boolean = detail['live_photo'] !== undefined ||
       detail['is_live_photo'] !== undefined || detail['live_photo_type'] !== undefined ||
       detail['is_live'] !== undefined || detail['live_video_type'] !== undefined;
-    if (detailVideoRec !== null && (hasLiveField || (durMs > 0 && durMs <= 10000))) {
+    if (detailVideoRec !== null) {
       let dv: string = spLivePlayUrl(detailVideoRec);
       if (dv.length === 0) {
         const brs: Object[] | null = spArrOf(detailVideoRec['bit_rate']);
@@ -1766,7 +1859,8 @@ function spCleanApiApply(winners: string[], root: Object | null): CleanApiOutcom
           }
         }
       }
-      if (dv.startsWith('http') && !ShareParser.sameDouyinMediaUrl(dv, musicFirst)) {
+      if (dv.startsWith('http') && !ShareParser.sameDouyinMediaUrl(dv, musicFirst) &&
+          (hasLiveField || durMs <= 10000)) {
         candLive[0] = dv;
         logInfo(`ShareParse live-photo detail.video assigned durMs=${durMs} url=${spTrunc(dv, 120)}`);
       }
@@ -1839,22 +1933,6 @@ function spFullListFileName(template: string, idx: number): string {
   return `${stem}_${idx}.${ext}`;
 }
 
-/** r621：背景音乐候选（kind=audio，文件名带音乐名/扩展名，带抖音下载请求头） */
-function spDouyinMusicCandidate(result: ShareParseResult, url: string, musicTitle: string): ShareCandidate {
-  const c: ShareCandidate = new ShareCandidate();
-  c.kind = 'audio';
-  c.url = url;
-  c.label = '背景音乐';
-  const ext: string = ShareParser.douyinAudioExt(url);
-  const stem: string = result.candidates.length > 0 ?
-    result.candidates[0].fileName.replace(/_[0-9]+\.[^.]+$/, '').replace(/\.[^.]+$/, '') : result.title;
-  c.fileName = `${stem}_背景音乐.${ext}`;
-  c.platform = result.platform;
-  c.referer = result.referer;
-  c.headers = ShareParser.DOUYIN_DL_HEADERS;
-  return c;
-}
-
 /** r623：抖音页面类型识别（仅抖音分支）——slides/is_slides 优先归图集实况类 */
 function spDouyinPageType(url: string): string {
   if (url.indexOf('/share/slides/') >= 0 || url.indexOf('/slides/') >= 0 ||
@@ -1906,28 +1984,38 @@ function spAppendDouyinMixed(result: ShareParseResult, videoUrl: string,
   }
   if (cleanVideo.startsWith('http')) {
     let dup: boolean = false;
+    let imageCount: number = 0;
+    let liveImageCount: number = 0;
+    let singleImage: ShareCandidate | null = null;
     for (const c of result.candidates) {
-      if (c.url === cleanVideo || c.liveVideoUrl === cleanVideo) {
+      if (c.url === cleanVideo || c.liveVideoUrl === cleanVideo ||
+        ShareParser.sameDouyinMediaUrl(cleanVideo, c.liveVideoUrl) ||
+        (c.kind === 'video' && c.isLive && ShareParser.sameDouyinMediaUrl(cleanVideo, c.url))) {
         dup = true;
-        break;
+      }
+      if (c.kind === 'image') {
+        imageCount++;
+        singleImage = c;
+        if (c.liveVideoUrl.length > 0 || c.isLive) {
+          liveImageCount++;
+        }
       }
     }
-    if (!dup) {
+    // r774 单张实况：唯一图片尚无实况地址时，并存流就是它的动图，挂上展开
+    // 成静图+视频两行，不再当背景音乐/独立视频吞掉或错位。
+    if (!dup && imageCount === 1 && singleImage !== null &&
+      singleImage.liveVideoUrl.length === 0 && !singleImage.isLive) {
+      singleImage.liveVideoUrl = cleanVideo;
+      result.candidates = spExpandLiveCandidates(result.candidates);
+      logInfo('ShareParse live-photo single image attached stream');
+    } else if (!dup && !(imageCount > 0 && liveImageCount === imageCount)) {
       result.candidates.push(spDouyinVideoCandidate(result, cleanVideo));
+    } else if (!dup) {
+      // r774 全实况图集：并存流是首张实况的播放流，与展开的实况视频重复，丢弃
+      logInfo(`ShareParse live-photo extra video dropped images=${imageCount} live=${liveImageCount}`);
     }
   }
-  if (musicUrl.startsWith('http')) {
-    let dupMusic: boolean = false;
-    for (const c of result.candidates) {
-      if (c.url === musicUrl) {
-        dupMusic = true;
-        break;
-      }
-    }
-    if (!dupMusic) {
-      result.candidates.push(spDouyinMusicCandidate(result, musicUrl, musicTitle));
-    }
-  }
+  // r774 用户定：抖音/小红书不嗅探背景音乐，musicUrl 仅作防冒充识别，不交付候选
 }
 
 /** r623：结算 reason 按实际候选归类（视频+图片=success-mixed） */
@@ -2002,6 +2090,49 @@ function spAttachRouterLive(result: ShareParseResult, data: DouyinWebData): void
   result.candidates = spDedupeCandidates(spExpandLiveCandidates(result.candidates));
 }
 
+/**
+ * r774：抖音候选定稿——去掉背景音乐候选；全实况时丢与实况视频重复的
+ * 非实况并存视频（CDN 地址不同精确去重抓不到，靠全实况口径兜底）；
+ * 再展开实况并去重。真混合（有静态图）保留独立视频。
+ */
+function spFinalizeDouyinCandidates(candidates: ShareCandidate[]): ShareCandidate[] {
+  let imageCount: number = 0;
+  let liveImageCount: number = 0;
+  const liveUrls: string[] = [];
+  for (const c of candidates) {
+    if (c.kind === 'image') {
+      imageCount++;
+      if (c.liveVideoUrl.length > 0 || c.isLive) {
+        liveImageCount++;
+      }
+      if (c.liveVideoUrl.length > 0) {
+        liveUrls.push(c.liveVideoUrl);
+      }
+    }
+  }
+  const kept: ShareCandidate[] = [];
+  for (const c of candidates) {
+    if (c.kind === 'audio' && c.label === '背景音乐') {
+      continue;
+    }
+    if (c.kind === 'video' && !c.isLive && liveImageCount > 0) {
+      let dupLive: boolean = false;
+      for (const lv of liveUrls) {
+        if (ShareParser.sameDouyinMediaUrl(c.url, lv)) {
+          dupLive = true;
+          break;
+        }
+      }
+      if (dupLive || liveImageCount === imageCount) {
+        logInfo(`ShareParse live-photo finalize drop extra video images=${imageCount} live=${liveImageCount}`);
+        continue;
+      }
+    }
+    kept.push(c);
+  }
+  return spDedupeCandidates(spExpandLiveCandidates(kept));
+}
+
 function spExpandLiveCandidates(candidates: ShareCandidate[]): ShareCandidate[] {
   const out: ShareCandidate[] = [];
   let imageNo: number = 0;
@@ -2066,12 +2197,14 @@ export struct NewDownloadDialog {
   onConfirm: (url: string, fileName: string) => Promise<string> =
     async (url: string, fileName: string): Promise<string> => '';
   /** 解析段回调（宿主 HomeTab 提供，与独立解析弹窗同口径） */
+  /** r772：嵌入解析段点取消通知宿主作废代次（迟到结果不污染下一轮） */
+  onShareParseCancel: () => void = () => {};
   onParseShare: (text: string) => Promise<boolean> =
     async (text: string): Promise<boolean> => false;
   registerWebExtractor: (fn: (url: string) => Promise<ShareParseResult>) => void = () => {};
   registerXhsWebExtractor: (fn: (url: string) => Promise<ShareParseResult>) => void = () => {};
   registerTwWebExtractor: (fn: (url: string) => Promise<ShareParseResult>) => void = () => {};
-  registerYtWebExtractor: (fn: (url: string) => Promise<ShareParseResult>) => void = () => {};
+  registerYtWebExtractor: (fn: (url: string, quality?: number, estSize?: number) => Promise<ShareParseResult>) => void = () => {};
   /** 解析成功后取结果切候选段 */
   onShareResultReady: () => ShareParseResult | null = () => null;
   onDownloadOne: (index: number) => boolean = (index: number): boolean => false;
@@ -2095,6 +2228,19 @@ export struct NewDownloadDialog {
   /** 创建轮次令牌：取消/超时/关窗后递增，迟到完成不再复位新一轮状态 */
   private createToken: number = 0;
   private createTimer: number = -1;
+  private stageSwitchTimer: number = -1;
+
+  /** r785：同弹窗切段先空一帧关净旧段再挂新段，防材质/旧内容重影叠加 */
+  private switchStage(next: string): void {
+    if (this.stageSwitchTimer >= 0) {
+      clearTimeout(this.stageSwitchTimer);
+    }
+    this.stage = 'blank';
+    this.stageSwitchTimer = setTimeout(() => {
+      this.stageSwitchTimer = -1;
+      this.stage = next;
+    }, 80);
+  }
   /** 开始嗅探自动收键盘（官方 TextInputController.stopEditing） */
   private urlInputController: TextInputController = new TextInputController();
   private fileNameInputController: TextInputController = new TextInputController();
@@ -2106,6 +2252,10 @@ export struct NewDownloadDialog {
 
   aboutToDisappear(): void {
     this.createToken++;
+    if (this.stageSwitchTimer >= 0) {
+      clearTimeout(this.stageSwitchTimer);
+      this.stageSwitchTimer = -1;
+    }
     if (this.createTimer >= 0) {
       clearTimeout(this.createTimer);
       this.createTimer = -1;
@@ -2143,7 +2293,7 @@ export struct NewDownloadDialog {
     this.urlInputController.stopEditing();
     this.fileNameInputController.stopEditing();
     const token: number = ++this.createToken;
-    this.busyText = '正在创建…（点按取消）';
+    this.busyText = 'busy'; // r771：仅作忙碌标记，界面只显示取消按钮
     logInfo(`新建下载提交 mode=${this.mode}`);
     // 全链路总超时 30 秒：探测/解析任一环挂起都不再无限转圈，
     // 超时复位按钮并作废本轮代次，迟到结果被调用方丢弃
@@ -2163,7 +2313,7 @@ export struct NewDownloadDialog {
       if (token === this.createToken && toParseUrl.length > 0) {
         // 同弹窗内切解析段：不关窗、不转移焦点，键盘不动（手动控制）
         this.parseUrl = toParseUrl;
-        this.stage = 'parse';
+        this.switchStage('parse');
         logInfo('新建下载同弹窗切解析段（键盘已自动收起）');
       }
     } catch (e) {
@@ -2185,9 +2335,14 @@ export struct NewDownloadDialog {
 
   build() {
     Column({ space: 8 }) {
-      Text(this.stage === 'parse' ? '解析分享链接' :
-        (this.mode === 'm3u8' ? '新建 M3U8 下载' : (this.mode === 'ftp' ? '新建 FTP 下载' : '新建下载')))
-        .fontSize(18).fontWeight(FontWeight.Bold).fontColor(Theme.text())
+      // r768：结果段单标题——宿主标题让位，面板视频名即唯一标题（图二同款）
+      if (this.stage !== 'result' && this.stage !== 'blank') {
+        Text(this.stage === 'parse' ? '解析分享链接' :
+          (this.mode === 'm3u8' ? '新建 M3U8 下载' : (this.mode === 'ftp' ? '新建 FTP 下载' : '新建下载')))
+          .fontSize(18).fontWeight(FontWeight.Bold).fontColor(Theme.text())
+          .width('100%').textAlign(TextAlign.Start)
+      }
+      if (this.stage !== 'result') {
       TextInput({ placeholder: this.mode === 'm3u8' ? 'M3U8 链接' : (this.mode === 'ftp' ? 'ftp://服务器/路径/文件' : '下载链接'), text: this.localUrl, controller: this.urlInputController }).height(44).borderRadius(22).padding({ left: 16, right: 16 })
         .id('newDownloadUrlInput')
         // 打开自动获焦弹输入法（官方 defaultFocus+enableKeyboardOnFocus）；
@@ -2202,6 +2357,7 @@ export struct NewDownloadDialog {
         .onChange((v: string) => {
           this.localUrl = v;
         })
+      }
       if (this.stage === 'edit' && this.mode === 'ftp') {
         TextInput({ placeholder: '用户名（可空 = 匿名）', text: this.localUser }).height(44).borderRadius(22).padding({ left: 16, right: 16 })
           .height(40)
@@ -2223,7 +2379,9 @@ export struct NewDownloadDialog {
             this.localPass = v;
           })
       }
-      // 编辑段常驻挂载仅显隐：切段销毁持焦按钮/输入框会失焦收键盘
+      // r785：编辑段非 edit 段直接卸载（旧 Visibility.None 常驻是重影源之一；
+      // 链接输入框在上方恒挂载，键盘口径不变）
+      if (this.stage === 'edit') {
       Column({ space: 8 }) {
       TextInput({ placeholder: '文件名（空 = 自动）', text: this.localFileName, controller: this.fileNameInputController }).height(44).borderRadius(22).padding({ left: 16, right: 16 })
         .height(40)
@@ -2238,21 +2396,50 @@ export struct NewDownloadDialog {
       // 见结构体头注），走内容区玻璃配方（与结果弹窗行内钮同款：
       // systemMaterial + glass + BlurStyle.Thin + 描边）；全宽、高 56、
       // 圆角 28，提交走 confirmStart 原样。r439 起居中弹窗内原样保留。
-      // r290：「取消」按钮已按用户要求删除，取消走点弹窗外/侧滑（autoCancel 默认开）
-      Button(this.busyText.length > 0 ? this.busyText : '开始下载')
-        .border({ width: 1, color: Theme.controlBorder() })
-        .systemMaterial(Theme.material())
-        .width('100%').height(56).borderRadius(28)
-        .fontSize(15)
-        .backgroundColor(Theme.glass()).backgroundBlurStyle(BlurStyle.Thin)
-        .fontColor($r('sys.color.font_primary'))
-        .focusable(false)
-        .onClick(() => {
-          this.confirmStart();
-        })
+      // r771：只能点取消关闭；开始嗅探/创建后只显示取消按钮（无忙碌文案钮），
+      // 点取消停本轮并关窗；未忙碌时取消+开始下载双胶囊同款黑字白底
+      if (this.busyText.length > 0) {
+        Button('取消')
+          .border({ width: 1, color: Theme.controlBorder() })
+          .systemMaterial(Theme.material())
+          .width('100%').height(48).borderRadius(24)
+          .fontSize(15)
+          .backgroundColor(Theme.glass()).backgroundBlurStyle(BlurStyle.Thin)
+          .fontColor(Theme.text())
+          .focusable(false)
+          .onClick(() => {
+            this.confirmStart();
+            this.controller?.close();
+          })
+      } else {
+        Row({ space: 12 }) {
+          Button('取消')
+            .border({ width: 1, color: Theme.controlBorder() })
+            .systemMaterial(Theme.material())
+            .layoutWeight(1).height(48).borderRadius(24)
+            .fontSize(15)
+            .backgroundColor(Theme.glass()).backgroundBlurStyle(BlurStyle.Thin)
+            .fontColor(Theme.text())
+            .focusable(false)
+            .onClick(() => {
+              this.controller?.close();
+            })
+          Button('下载')
+            .border({ width: 1, color: Theme.controlBorder() })
+            .systemMaterial(Theme.material())
+            .layoutWeight(1).height(48).borderRadius(24)
+            .fontSize(15)
+            .backgroundColor(Theme.glass()).backgroundBlurStyle(BlurStyle.Thin)
+            .fontColor(Theme.text())
+            .focusable(false)
+            .onClick(() => {
+              this.confirmStart();
+            })
+        }.width('100%')
       }
-      .visibility(this.stage === 'edit' ? Visibility.Visible : Visibility.None)
-      if (this.stage !== 'edit') {
+      }
+      }
+      if (this.stage === 'parse') {
         ShareParsePanel({
           initialText: this.parseUrl,
           autoParse: true,
@@ -2263,21 +2450,25 @@ export struct NewDownloadDialog {
           registerXhsWebExtractor: this.registerXhsWebExtractor,
           registerTwWebExtractor: this.registerTwWebExtractor,
           registerYtWebExtractor: this.registerYtWebExtractor,
+          onCancelRequest: () => {
+            this.onShareParseCancel();
+            this.controller?.close();
+          },
           onRequestClose: () => {
             const r: ShareParseResult | null = this.onShareResultReady();
             if (r !== null) {
               this.parseResult = r;
-              this.stage = 'result';
+              this.switchStage('result');
               logInfo('新建下载同弹窗切候选段');
             }
           },
           onDismiss: () => {}
         })
-        .visibility(this.stage === 'parse' ? Visibility.Visible : Visibility.None)
       }
       if (this.stage === 'result' && this.parseResult !== null) {
         ShareResultPanel({
           embedded: true,
+          showCancel: true, // r781：加号流程候选保留取消钮
           result: this.parseResult as ShareParseResult,
           onDownloadOne: this.onDownloadOne,
           onDownloadAll: this.onDownloadAll,
@@ -2289,6 +2480,7 @@ export struct NewDownloadDialog {
         })
       }
     }
+    .alignItems(HorizontalAlign.Start)
     .padding(16)
     .width('100%')
     // r439：撤 r435 的根不透明卡面底——那是为底页材质透入蓝污点铺的，
@@ -2315,25 +2507,173 @@ export struct QualitySelectDialog {
   onPick: (indices: number[]) => void = (indices: number[]): void => {};
   onCancel: () => void = (): void => {};
   onDismiss: () => void = (): void => {};
+  /** r785 P2：与 options 等长对齐的候选（可空=不回填）；大小未知者弹窗
+   * 打开后后台探测回填行内，不阻塞弹窗（分享候选同款口径） */
+  sizeCandidates: PageMediaCandidate[] = [];
   @State selectedIndices: number[] = [0];
   @State creating: boolean = false;
+  @State probedSizes: number[] = [];
+  @State sizeProbeDone: boolean[] = [];
+  private dialogAlive: boolean = false;
 
   aboutToAppear(): void {
-    // 默认勾每组首档（最高档/首个候选）
-    const picked: number[] = [];
-    const seenGroups: Set<string> = new Set<string>();
+    // r766：多组多选候选默认全不选（用户定）；单组画质确认保留默认最高档
+    this.selectedIndices = this.groupCount() <= 1 && this.options.length > 0 ? [0] : [];
+    this.dialogAlive = true;
+    const sizes: number[] = [];
+    const done: boolean[] = [];
     for (let i: number = 0; i < this.options.length; i++) {
-      const group: string = this.groupOf(i);
-      if (!seenGroups.has(group)) {
-        seenGroups.add(group);
-        picked.push(i);
-      }
+      // r794：可直链探测的行不先展示码率估算（峰值估算可虚高数倍，
+      // 探到真实大小再回填会从 200MB 跳到 60MB）；探明前标获取中，
+      // 探不到标待确认，估算值只留在 option 里不进展示。HLS/DASH
+      // 不可探，清单估算照常标「约」。
+      const probeable: boolean = this.sizeCandidates.length === this.options.length &&
+        this.sizeCandidates[i].url.startsWith('http') && !this.sizeCandidates[i].sizeExact &&
+        !this.sizeCandidates[i].isHls && !this.sizeCandidates[i].isDash;
+      sizes.push(probeable ? 0 :
+        (this.options[i].estimatedBytes > 0 ? this.options[i].estimatedBytes : 0));
+      done.push(!probeable);
     }
-    this.selectedIndices = picked;
+    this.probedSizes = sizes;
+    this.sizeProbeDone = done;
+    this.probeOptionSizes();
   }
 
   aboutToDisappear(): void {
+    this.dialogAlive = false;
     this.onDismiss();
+  }
+
+  /** 后台探测缺大小的直链候选（批4、单条8s竞速；HLS/DASH 不探，
+   * 大小靠清单估算/待下载时确认）；完成整表新数组赋值触发行刷新 */
+  private async probeOptionSizes(): Promise<void> {
+    if (this.sizeCandidates.length !== this.options.length) {
+      return;
+    }
+    // 同 URL 多行只探一次、结果回填全部对应行；已知大小未知分辨率也入队补探
+    const groups: Map<string, number[]> = new Map<string, number[]>();
+    for (let i: number = 0; i < this.sizeCandidates.length; i++) {
+      const c: PageMediaCandidate = this.sizeCandidates[i];
+      // r785：直链视频/音频一律后台探真实 Content-Length 覆盖估算值
+      const needSize: boolean = !c.sizeExact; // r812 精确大小不复探
+      const needHeight: boolean = c.height <= 0 && !c.isAudio;
+      // r787：图片候选同分享弹窗一并探真实 Content-Length 回填，
+      // 不再只标「大小待下载时确认」（批4/8s 与去重口径不变）
+      if ((needSize || needHeight) && !c.isHls && !c.isDash &&
+        c.url.startsWith('http')) {
+        const group: number[] | undefined = groups.get(c.url);
+        if (group !== undefined) {
+          group.push(i);
+        } else {
+          groups.set(c.url, [i]);
+        }
+      }
+    }
+    const pending: number[][] = [];
+    groups.forEach((group: number[]) => {
+      pending.push(group);
+    });
+    // r787：视频/音频大小优先回填，图片排后（防大量慢图堵住视频行）
+    pending.sort((a: number[], b: number[]) => {
+      const aImg: number = PageMediaProbe.kindOf(this.sizeCandidates[a[0]]) === 'image' ? 1 : 0;
+      const bImg: number = PageMediaProbe.kindOf(this.sizeCandidates[b[0]]) === 'image' ? 1 : 0;
+      return aImg - bImg;
+    });
+    for (let start: number = 0; start < pending.length; start += 4) {
+      if (!this.dialogAlive) {
+        return;
+      }
+      const batch: number[][] = pending.slice(start, start + 4);
+      await Promise.all(batch.map(async (group: number[]): Promise<void> => {
+        const src: PageMediaCandidate = this.sizeCandidates[group[0]];
+        // 副本探测（estimatedBytes 清零强制探真实 Content-Length，
+        // 探不到不丢原估算）
+        const c: PageMediaCandidate = new PageMediaCandidate();
+        c.url = src.url;
+        c.referer = src.referer;
+        c.cookies = src.cookies;
+        c.headersJson = src.headersJson;
+        c.isAudio = src.isAudio;
+        c.format = src.format;
+        c.kind = src.kind;
+        let timerId: number = -1;
+        const timeoutPromise: Promise<boolean> = new Promise<boolean>(
+          (resolve: (value: boolean) => void) => {
+            timerId = setTimeout(() => {
+              resolve(false);
+            }, 8000);
+          });
+        try {
+          await Promise.race([
+            PageMediaProbe.probeDirectCandidate(c).then((): boolean => true),
+            timeoutPromise]);
+        } catch (e) {
+          // 探不到走兜底文案
+        } finally {
+          if (timerId >= 0) {
+            clearTimeout(timerId);
+          }
+        }
+        if (!this.dialogAlive) {
+          return;
+        }
+        const nextSizes: number[] = this.probedSizes.slice();
+        const nextDone: boolean[] = this.sizeProbeDone.slice();
+        for (const i of group) {
+          const item: PageMediaCandidate = this.sizeCandidates[i];
+          if (c.estimatedBytes > 0) {
+            item.estimatedBytes = c.estimatedBytes;
+            nextSizes[i] = c.estimatedBytes;
+          }
+          if (c.height > 0) {
+            item.height = c.height;
+            item.width = c.width;
+          }
+          nextDone[i] = true;
+        }
+        this.probedSizes = nextSizes;
+        this.sizeProbeDone = nextDone;
+      }));
+    }
+  }
+
+  /** 行副标题：直读 probedSizes/sizeProbeDone（@Builder 只传下标，
+   * 状态变化才刷新）；探到大小替换「大小待下载时确认」，探测中标获取中 */
+  private optionSubLabel(index: number): string {
+    let base: string = this.options[index].subLabel;
+    if (this.sizeCandidates.length === this.options.length) {
+      const c: PageMediaCandidate = this.sizeCandidates[index];
+      if (c.height > 0 && base.indexOf(`${c.height}p`) < 0 && base.indexOf('×') < 0) {
+        const res: string = c.width > 0 ? `${c.width}×${c.height}` : `${c.height}p`;
+        base = base.length > 0 ? `${res} · ${base}` : res;
+      }
+    }
+    const size: number = index < this.probedSizes.length ? this.probedSizes[index] : 0;
+    if (size > 0 && size !== this.options[index].estimatedBytes) {
+      // 实测真实大小：替换原估算文案（约 X / 大小待确认），不标约
+      const text: string = formatSize(size);
+      const replaced: string = base.replace(/约\s*[\d.]+\s*(?:[KMGTPE]i?B|B)/i, text)
+        .replace('大小待下载时确认', text);
+      return replaced !== base ? replaced
+        : (base.length > 0 ? `${text} · ${base}` : text);
+    }
+    const probeable: boolean = this.sizeCandidates.length === this.options.length &&
+      this.sizeCandidates[index].url.startsWith('http') && !this.sizeCandidates[index].sizeExact &&
+      !this.sizeCandidates[index].isHls && !this.sizeCandidates[index].isDash;
+    if (probeable && size <= 0) {
+      // r794：探明前/探不到都不露虚高估算，统一占位文案不跳变
+      const placeholder: string = index < this.sizeProbeDone.length &&
+        !this.sizeProbeDone[index] ? '大小获取中…' : '大小待下载时确认';
+      const replaced: string = base.replace(/约\s*[\d.]+\s*(?:[KMGTPE]i?B|B)/i, placeholder)
+        .replace('大小待下载时确认', placeholder);
+      if (replaced !== base) {
+        return replaced;
+      }
+      // r817：base 已含同占位文案时不重复拼接（曾显示两遍大小待确认）
+      return base.indexOf(placeholder) >= 0 ? base
+        : (base.length > 0 ? `${placeholder} · ${base}` : placeholder);
+    }
+    return base;
   }
 
   private groupOf(index: number): string {
@@ -2415,7 +2755,7 @@ export struct QualitySelectDialog {
       if (option.subLabel.length > 0) {
         row += option.subLabel.length > 26 ? 34 : 18;
       }
-      total += row + 4;
+      total += row + 8;
     }
     return Math.min(Math.max(total, 72), 400);
   }
@@ -2436,25 +2776,23 @@ export struct QualitySelectDialog {
   @Builder
   private optionRow(index: number) {
     Row({ space: 10 }) {
-      SymbolGlyph(this.isSelected(index) ? $r('sys.symbol.checkmark_circle_fill') :
-        $r('sys.symbol.circle')).fontSize(22)
-        .fontColor([this.isSelected(index) ? '#007AFF' : Theme.muted()])
       Column({ space: 2 }) {
         Text(this.options[index].label).fontSize(15).fontColor(Theme.text())
           .maxLines(2).textOverflow({ overflow: TextOverflow.Ellipsis }).width('100%')
-        if (this.options[index].subLabel.length > 0) {
+        if (this.optionSubLabel(index).length > 0) {
           // 副标题含分辨率/大小/时长，允许换行完整显示，不再单行截断
-          Text(this.options[index].subLabel).fontSize(12).fontColor(Theme.muted())
+          Text(this.optionSubLabel(index)).fontSize(12).fontColor(Theme.muted())
             .maxLines(3).textOverflow({ overflow: TextOverflow.Ellipsis }).width('100%')
             .lineHeight(16)
         }
       }.layoutWeight(1).alignItems(HorizontalAlign.Start)
-      Text(this.isSelected(index) ? '✓ 已选' : '选择').fontSize(13)
-        .fontColor(this.isSelected(index) ? '#007AFF' : Theme.muted())
-        .flexShrink(0).maxLines(1)
-    }.width('100%').padding({ left: 8, right: 18, top: 10, bottom: 10 })
-    .borderRadius(12)
-    .backgroundColor(this.isSelected(index) ? 'rgba(0,122,255,0.10)' : Color.Transparent)
+      // r773：勾选圆移尾部右端，去蓝底与「✓ 已选」文字，未选空心圆
+      SymbolGlyph(this.isSelected(index) ? $r('sys.symbol.checkmark_circle_fill') :
+        $r('sys.symbol.circle')).fontSize(22)
+        .fontColor([this.isSelected(index) ? '#007AFF' : Theme.muted()]).flexShrink(0)
+    }.width('100%').padding({ left: 12, right: 14, top: 10, bottom: 10 })
+    .borderRadius(16)
+    .backgroundColor(Theme.rowBg())
     .onClick(() => {
       this.toggleIndex(index);
     })
@@ -2462,7 +2800,7 @@ export struct QualitySelectDialog {
 
   build() {
     Column({ space: 10 }) {
-      Text(this.title).fontSize(18).fontWeight(FontWeight.Bold).fontColor(Theme.text())
+      Text(this.title).fontSize(18).fontWeight(FontWeight.Bold).fontColor(Theme.text()).width('100%').textAlign(TextAlign.Start)
         .maxLines(2).textOverflow({ overflow: TextOverflow.Ellipsis }).width('100%')
       if (this.noteText.length > 0) {
         Text(this.noteText).fontSize(12).fontColor(Theme.muted()).width('100%')
@@ -2485,9 +2823,9 @@ export struct QualitySelectDialog {
             .onClick(() => {
               this.toggleAll();
             })
-        }.width('100%')
+        }.width('100%').padding({ right: 32 })
       }
-      List({ space: 4 }) {
+      List({ space: 8 }) {
         ForEach(this.options, (option: QualityOption, i: number) => {
           ListItem() {
             this.optionRow(i)
@@ -2496,30 +2834,37 @@ export struct QualitySelectDialog {
       }
       .width('100%')
       .height(this.listHeight())
+      // r777：右预留滚动条槽18，滑轨离行约14不压行；副行右padding32对齐勾选圆
+      .padding({ right: 18 })
       .scrollBar(BarState.Auto)
       .scrollBarWidth(4)
-      Row({ space: 10 }) {
-        Button('取消').border({ width: 1, color: Theme.controlBorder() })
-          .systemMaterial(Theme.material()).layoutWeight(1).height(48).borderRadius(24)
-          .fontSize(15).backgroundColor(Theme.glass()).backgroundBlurStyle(BlurStyle.Thin)
-          .fontColor(Theme.text())
-          .onClick(() => {
-            this.onCancel();
-            this.controller?.close();
-          })
-        Button(this.creating ? '正在创建…' :
-          (this.errorText.length > 0 ? this.fallbackText :
-            `开始下载（${this.selectedIndices.length}）`))
-          .border({ width: 1, color: Theme.controlBorder() })
-          .systemMaterial(Theme.material()).layoutWeight(2).height(48).borderRadius(24)
-          .fontSize(15).backgroundColor(Theme.glass()).backgroundBlurStyle(BlurStyle.Thin)
-          .fontColor($r('sys.color.font_primary'))
-          .enabled(!this.creating &&
-            (this.selectedIndices.length > 0 || this.errorText.length > 0))
-          .onClick(() => {
-            this.confirmPick();
-          })
-      }.width('100%')
+      // r781：加号流程画质确认保留取消钮（点空白不关，侧滑=取消）；创建中不显示底钮
+      if (!this.creating) {
+        Row({ space: 12 }) {
+          Button('取消')
+            .border({ width: 1, color: Theme.controlBorder() })
+            .systemMaterial(Theme.material()).layoutWeight(1).height(48).borderRadius(24)
+            .fontSize(15).backgroundColor(Theme.glass()).backgroundBlurStyle(BlurStyle.Thin)
+            .fontColor(Theme.text()).focusable(false)
+            .onClick(() => {
+              this.onCancel();
+              this.controller?.close();
+            })
+          Button(this.errorText.length > 0 ? this.fallbackText :
+            '下载')
+            .border({ width: 1, color: Theme.controlBorder() })
+            .systemMaterial(Theme.material()).layoutWeight(1).height(48).borderRadius(24)
+            .fontSize(15).backgroundColor(Theme.glass()).backgroundBlurStyle(BlurStyle.Thin)
+            .fontColor(Theme.text()).focusable(false)
+            .onClick(() => {
+              if (this.selectedIndices.length === 0 && this.errorText.length === 0) {
+                promptAction.showToast({ message: '请先勾选' });
+                return;
+              }
+              this.confirmPick();
+            })
+        }.width('100%')
+      }
     }
     .padding(16)
     .width('100%')
@@ -2578,8 +2923,15 @@ export struct ShareParsePanel {
   embedded: boolean = false;
   /** 嵌入形态的受控链接文本（宿主输入框当前值，失败改链接后重试用新值） */
   @Watch('onEmbeddedTextChanged') @Prop embeddedText: string = '';
+  /** r758：常驻宿主形态（HomeTab 根层隐藏挂载，只承载 YouTube 录制 Web，不渲染表单） */
+  hostOnly: boolean = false;
+  private hostYtFn: ShareWebExtractor | null = null;
+  /** r758：录制任务卡已建通知（调用方关解析弹窗） */
+  onYtRecordingStarted: () => void = () => {};
   /** 解析成功请求关闭/切段（独立弹窗=关窗，嵌入=宿主切候选段） */
   onRequestClose: () => void = () => {};
+  /** r771：点取消关窗（嵌入=关宿主弹窗；宿主必须显式接线） */
+  onCancelRequest: () => void = () => {};
   private autoParseTried: boolean = false;
   onParse: (text: string) => Promise<boolean> = async (text: string): Promise<boolean> => false;
   /** r313：弹窗把自己的 Web 提取函数注册给调用方（入参是跟跳后的最终分享地址） */
@@ -2589,7 +2941,7 @@ export struct ShareParsePanel {
   /** r506：HomeTab 在弹窗打开时把推特 Web 提取函数注册进来（syndication 落墓碑 / 404 时兜底用） */
   registerTwWebExtractor: (fn: (url: string) => Promise<ShareParseResult>) => void = () => {};
   /** r605：HomeTab 把 YouTube 年龄门 Web 提取函数注册进来（HTTP 轨失败时兜底，带浏览器登录态） */
-  registerYtWebExtractor: (fn: (url: string) => Promise<ShareParseResult>) => void = () => {};
+  registerYtWebExtractor: (fn: (url: string, quality?: number, estSize?: number) => Promise<ShareParseResult>) => void = () => {};
   onDismiss: () => void = () => {};
   @State localText: string = '';
   /** r505：本次打开是否已发起剪贴板预填（只发起一次；r507 起首次读空内部重试一次，见 prefillFromClipboard） */
@@ -2814,6 +3166,8 @@ export struct ShareParsePanel {
   private ytHitLogged: boolean = false;
   /** r611：MSE 探针日志节流——分片数变化时打一行，避免每轮刷屏 */
   private ytMseLoggedN: number = -1;
+  /** r756：录制画质日志去重（变化才打一行） */
+  private ytLastQuality: string = '';
   /** r612：SABR 分片录制状态。cap>=阈值时把分片取回落盘，验证拼接合法性（不登记相册） */
   private ytSabrRecording: boolean = false;
   private ytSabrDrained: boolean = false;
@@ -2829,28 +3183,86 @@ export struct ShareParsePanel {
   private ytSabrTrackFds: Map<string, number> = new Map<string, number>();
   private ytSabrTrackBytes: Map<string, number> = new Map<string, number>();
   private ytSabrTrackPaths: Map<string, string> = new Map<string, string>();
+  /** r762：true=合成失败保留原始轨文件待重试合成，cleanup 不删保留集内轨 */
+  private ytSabrKeepTracks: boolean = false;
+  private ytSabrKeepTrackPaths: Set<string> = new Set<string>();
+  /** r762：补合成进行中（挡轮询/导航与新录制并发） */
+  private ytSabrResuming: boolean = false;
   /** 已 drain 的分片序号游标（JS 侧 __sabDrainIdx 的端侧镜像，防重复追加） */
   private ytSabrDrainIdx: number = 0;
   /** r615：增量 drain 防重入（async 未被 poll await，700ms 一轮可能重叠） */
   private ytSabrDraining: boolean = false;
+  /** 看门狗：本轮 drain 启动时刻(ms) 与启动代次（旧 promise 的 finally 不得清掉重建后的新锁） */
+  private ytSabrDrainStartAt: number = 0;
+  private ytSabrDrainGen: number = 0;
+  /** 看门狗进度时刻：每批落盘/ACK 后刷新；无进展超阈值才强制解锁，防误杀长 drain */
+  private ytSabrDrainProgressAt: number = 0;
+  /** r759：用户所选录制档位高度（锁档用） */
+  private ytRecordQuality: number = 1080;
+  /** r767：选档预估总大小（固定总大小，不按进度反推漂移） */
+  private ytRecordEstSize: number = 0;
+  private ytSabrWatchdogLogAt: number = 0;
+  /** r758：录制任务卡 id（空=未建卡，走旧弹窗口径） */
+  private ytSabrTaskId: string = '';
   /** 播放进度：上次分片数、连续无增长轮数、录制开始时刻、上次进度日志时刻 */
   private ytSabrLastCap: number = 0;
   private ytSabrStallRounds: number = 0;
   private ytSabrRecStart: number = 0;
   private ytSabrLastProgressLog: number = 0;
+  /** 弹窗进度文案：录制中 cur/dur 秒（百分比）；@Builder 按值传参不刷新，文案必须在 build 内直接读本 @State */
+  @State ytSabrProgressText: string = '';
   /** 视频总时长(秒)/当前进度(秒)，来自 <video>，用于判定片尾 */
   private ytVideoDuration: number = 0;
   private ytVideoCurrent: number = 0;
+  private ytVideoBufferedEnd: number = 0;
   private ytVideoEnded: boolean = false;
   /** r616：cur 推进检测——分片停滞但 cur 仍在涨 = 播放器在消化缓冲，SABR 稍后会补片，不该判 stalled */
   private ytLastCur: number = 0;
   private ytCurStallRounds: number = 0;
+  /** 保守恢复分类型节流时间戳（各自 ≥5s，防刷屏） */
+  private ytCurBoostAt: number = 0;
+  private ytCurNudgeAt: number = 0;
+  /** r759：缓冲耗尽前跳状态（60s 墙：buffered 耗尽后小步 seek 逼 SABR 请求下一批） */
+  private ytCurExhaustSeekAt: number = 0;
+  private ytCurExhaustFail: number = 0;
+  private ytCurSeekDrainIdx: number = -1;
+  private ytCurExhaustOff: boolean = false;
+  /** r760：大步前跳跳过未缓冲区间=内容有空洞，收尾标不完整（GPT P1） */
+  private ytCurSeekGap: boolean = false;
+  /** r761：分段重载续录状态（60s 墙 seek 被拒且崩播放器，改带 t 参数重载续录） */
+  private ytSabrPassStartBufEnd: number = 0;
+  /** r764：连续短推进计数（单段 advanced<20 不再永久熔断，连续2次才停） */
+  private ytCurShortAdvCount: number = 0;
+  /** r764：熔断时 bufEnd 快照，熔断后涨>=20s 自愈恢复 */
+  private ytCurExhaustBufEnd: number = 0;
+  /** r764：paused 助推次数上限，超限强制分段重载防饿死（GPT P1） */
+  private ytCurPausedBoostCount: number = 0;
+  /** r768：SABR 录制后台保活持有标志（AVSession+audioPlayback，settle 统一释放防重复） */
+  private ytSabrKeepAliveHeld: boolean = false;
+  /** r772：录制检查点清单已写标记（stamp|taskId，防每轮 drain 重写） */
+  private ytSabrCheckpointKey: string = '';
+  /** r768：paused 助推时 bufEnd 快照，缓冲仍推进则不误重载倒退 */
+  private ytPausedBufEndSnapshot: number = -1;
+  /** r768：录制进度单调地板（按 max(cur,bufEnd) 显示，后台 cur 冻结不显不动/不倒退） */
+  private ytSabrShownRatioFloor: number = 0;
+  private ytSabrLastReloadAt: number = 0;
+  private ytSabrDrainIdxOffset: number = 0;
+  private ytSabrPassInitDone: Set<string> = new Set<string>();
+  /** r763：接缝去重——重载提前5s重叠，drain按cluster时间戳丢重叠段，防每段丢约1s */
+  private ytSabrSeamMs: number = 0;
+  private ytSabrSeamPending: Map<string, Uint8Array> = new Map<string, Uint8Array>();
+  private ytSabrSeamDone: Set<string> = new Set<string>();
+  private ytSabrSeamDropped: Map<string, number> = new Map<string, number>();
+  /** r763：各轨 TimestampScale(ns)，默认1ms；init段解析，cluster ts换算用 */
+  private ytSabrTsScale: Map<string, number> = new Map<string, number>();
   /** r620：seek 驱动累计次数，来自注入脚本 window.__sabSeekCount */
   private ytSabrSeekCount: number = 0;
   /** r621：SABR 网络诊断——播放器向端点发出的 XHR/fetch 次数与最近时刻 */
   private ytSabNetXhr: number = 0;
   private ytSabNetFetch: number = 0;
   private ytSabNetLastXhr: number = 0;
+  private ytSabNetLastFetch: number = 0;
+  private ytSabrLastMseN: number = 0;
   private ytSabNetHost: string = '';
   private ytSabNetDiag: string = '';
   private ytVideoHint: string = '';
@@ -2893,10 +3305,15 @@ export struct ShareParsePanel {
   }
 
   aboutToAppear(): void {
+    if (this.hostOnly) {
+      this.hostYtFn = (url: string, quality?: number, estSize?: number): Promise<ShareParseResult> => this.extractYtViaWeb(url, quality ?? 1080, estSize ?? 0);
+      this.registerYtWebExtractor(this.hostYtFn);
+      return;
+    }
     this.registerWebExtractor((url: string): Promise<ShareParseResult> => this.extractDouyinViaWeb(url));
     this.registerXhsWebExtractor((url: string): Promise<ShareParseResult> => this.extractXhsViaWeb(url));
     this.registerTwWebExtractor((url: string): Promise<ShareParseResult> => this.extractTwViaWeb(url));
-    this.registerYtWebExtractor((url: string): Promise<ShareParseResult> => this.extractYtViaWeb(url));
+    this.registerYtWebExtractor((url: string, quality?: number, estSize?: number): Promise<ShareParseResult> => this.extractYtViaWeb(url, quality ?? 1080, estSize ?? 0));
     // 独立形态输入框 defaultFocus 打开自动弹键盘（autoParse 除外）；
     // 嵌入形态宿主链接框已获焦，切段不转移焦点。
     if (this.embedded && this.embeddedText.length > 0) {
@@ -2935,6 +3352,22 @@ export struct ShareParsePanel {
   /** 解析轮次令牌：取消/超时后递增，迟到结果不再关窗/弹错 */
   private parseToken: number = 0;
 
+  private ytFormatProgressText(): string {
+    const dur: number = this.ytVideoDuration;
+    const cur: number = this.ytVideoCurrent;
+    if (!Number.isFinite(dur) || !Number.isFinite(cur) || dur <= 0) {
+      return `录制中 ${cur.toFixed(1)}/0.0 秒（0%）`;
+    }
+    const c: number = Math.max(0, Math.min(cur, dur));
+    return `录制中 ${c.toFixed(1)}/${dur.toFixed(1)} 秒（${Math.round(c * 100 / dur)}%）`;
+  }
+
+  private clearYtSabrProgressText(): void {
+    if (this.ytSabrProgressText.length > 0) {
+      this.ytSabrProgressText = '';
+    }
+  }
+
   /** 提交解析（593修复 5497：onParse 抛错/拒绝也复位 parsing；
    * 解析中再点 = 取消；全链路 45 秒总超时，各源串行等待不再无限挂起） */
   private async submitParse(): Promise<void> {
@@ -2957,11 +3390,26 @@ export struct ShareParsePanel {
     this.parsing = true;
     logInfo('分享解析提交（键盘已自动收起）');
     let timerId: number = -1;
+    const parseStartAt: number = Date.now();
+    const HARD_LIMIT_MS: number = 15 * 60 * 1000;
+    const STEP_MS: number = 30 * 1000;
+    // 45s 总超时；若录制中/合成中（ytSabrRecording 或 ytSabrDrained）则不判超时，每次续 30s，总硬上限 15 分钟
     const timeoutPromise: Promise<boolean> = new Promise<boolean>(
       (resolve: (value: boolean) => void) => {
-        timerId = setTimeout(() => {
-          resolve(false);
-        }, 45000);
+        const arm: (ms: number) => void = (ms: number): void => {
+          timerId = setTimeout((): void => {
+            const elapsed: number = Date.now() - parseStartAt;
+            const busy: boolean = ytSabrBusyGlobal || this.ytSabrRecording || this.ytSabrFinalizing;
+            if (busy && elapsed < HARD_LIMIT_MS) {
+              const step: number = Math.min(STEP_MS, HARD_LIMIT_MS - elapsed);
+              logInfo(`分享解析总超时续期 +${Math.round(step / 1000)}s（录制/合成中，elapsed=${Math.round(elapsed / 1000)}s dur=${this.ytVideoDuration.toFixed(1)}s）`);
+              arm(step);
+              return;
+            }
+            resolve(false);
+          }, ms);
+        };
+        arm(45000);
       });
     try {
       const raced: Promise<boolean> = Promise.race([
@@ -3056,6 +3504,9 @@ export struct ShareParsePanel {
   }
 
   aboutToDisappear(): void {
+    if (this.hostOnly) {
+      unregisterHostYtExtractor(this.hostYtFn);
+    }
     this.clipboardPrefillDisposed = true;
     if (this.clipboardPrefillTimer >= 0) {
       clearTimeout(this.clipboardPrefillTimer);
@@ -3557,7 +4008,7 @@ export struct ShareParsePanel {
     logInfo(`ShareParse stage=cleanapi status=${statusText} code=${codeText} imgs=${imgsText} sub=${subText} live=${liveText} full=${fullText}`);
     // r399pre2：定稿后统一展开实况（换图分支与全量分支都经此处），静图与
     // 视频拆成独立候选行供用户在弹窗里分开选；无实况时原样透传。
-    result.candidates = spDedupeCandidates(spExpandLiveCandidates(result.candidates));
+    result.candidates = spFinalizeDouyinCandidates(result.candidates);
     let fVideo: number = 0;
     let fImage: number = 0;
     let fAudio: number = 0;
@@ -3591,7 +4042,6 @@ export struct ShareParsePanel {
     let codeText: string = '-';
     let built: ShareParseResult | null = null;
     let detail: Record<string, Object> | null = null;
-    let rescueBgmUrl: string = '';
     const request: http.HttpRequest = http.createHttp();
     this.webCleanApiRequest = request;
     try {
@@ -3647,8 +4097,10 @@ export struct ShareParsePanel {
           }
           if (detailIsLive) {
             codeText = 'live-photo';
-          } else if (pureNoteDetail) {
-            rescueBgmUrl = detailVideo;
+          } else if (pureNoteDetail && !(built.candidates.length === 1 &&
+            ((detail !== null && (detail['live_photo'] !== undefined ||
+              detail['is_live_photo'] !== undefined || detail['is_live'] !== undefined)) ||
+             spDetailVideoDurMs(detail) <= 10000))) {
             codeText = 'note-bgm';
           } else {
             spAppendDouyinMixed(built, detailVideo, '', '');
@@ -3693,34 +4145,8 @@ export struct ShareParsePanel {
       request.destroy();
     }
     if (built !== null && res !== null) {
-      // r621：detail 背景音乐一并交付（图文作品 music.play_url）
-      if (detail !== null || rescueBgmUrl.startsWith('http')) {
-        const music: Record<string, Object> | null = detail !== null ? spRecOf(detail['music']) : null;
-        const playUrl: Record<string, Object> | null = music !== null ? spRecOf(music['play_url']) : null;
-        let musicUrl: string = '';
-        const mList: Object[] | null = playUrl !== null ? spArrOf(playUrl['url_list']) : null;
-        if (mList !== null) {
-          for (const e of mList) {
-            if (typeof e === 'string' && (e as string).startsWith('http')) {
-              musicUrl = e as string;
-              break;
-            }
-          }
-        }
-        if (musicUrl.length === 0 && playUrl !== null && typeof playUrl['uri'] === 'string' &&
-          (playUrl['uri'] as string).startsWith('http')) {
-          musicUrl = playUrl['uri'] as string;
-        }
-        if (!musicUrl.startsWith('http') && rescueBgmUrl.startsWith('http')) {
-          musicUrl = rescueBgmUrl;
-          logInfo(`ShareParse stage=cleanapi BGM reclassified kind=audio url=${spTrunc(musicUrl, 120)}`);
-        }
-        if (musicUrl.startsWith('http')) {
-          built.candidates.push(spDouyinMusicCandidate(built, musicUrl,
-            music !== null && typeof music['title'] === 'string' ? music['title'] as string : ''));
-        }
-      }
-      built.candidates = spDedupeCandidates(spExpandLiveCandidates(built.candidates));
+      // r774：不嗅探背景音乐，候选不含背景音乐组
+      built.candidates = spFinalizeDouyinCandidates(built.candidates);
       logInfo(`ShareParse stage=cleanapi rescue hit n=${built.candidates.length} status=${statusText} code=${codeText}`);
       // r638：视频直取只有 1 个候选，文案按候选 kind 分清「个/张」，不再一律报「张」
       const unit: string = built.candidates.length > 0 && built.candidates[0].kind === 'video' ? '个' : '张';
@@ -4269,7 +4695,7 @@ export struct ShareParsePanel {
   // ==================== r605 YouTube 年龄门 Web 轨（带浏览器登录态） ====================
 
   /** r605：YouTube 登录态提取入口。加载 watch 页，注入轮询脚本读 ytInitialPlayerResponse。 */
-  private extractYtViaWeb(url: string): Promise<ShareParseResult> {
+  private extractYtViaWeb(url: string, quality: number = 1080, estSize: number = 0): Promise<ShareParseResult> {
     return new Promise<ShareParseResult>((resolve, reject) => {
       this.ytResolve = resolve;
       this.ytReject = reject;
@@ -4287,6 +4713,10 @@ export struct ShareParsePanel {
       this.ytSabrTitle = '';
       this.ytSabrFinalizePaths.clear();
       this.ytSabrIncomplete = false;
+      this.ytSabrCheckpointKey = '';
+      this.ytSabrKeepTracks = false;
+      this.ytSabrKeepTrackPaths.clear();
+      this.ytSabrResuming = false;
       if (this.ytSabrHardTimer >= 0) {
         clearTimeout(this.ytSabrHardTimer);
         this.ytSabrHardTimer = -1;
@@ -4299,7 +4729,12 @@ export struct ShareParsePanel {
       this.ytSawData = false;
       this.ytHitLogged = false;
       this.ytMseLoggedN = -1;
+      this.ytLastQuality = '';
       this.ytSabrRecording = false;
+      ytSabrBusyGlobal = false;
+      this.ytRecordQuality = quality > 0 ? quality : 1080;
+      this.ytRecordEstSize = estSize > 0 ? estSize : 0;
+      this.ytSabrTaskId = '';
       this.ytSabrDrained = false;
       this.ytSawMse = false;
       this.ytSabrVideoPath = '';
@@ -4314,6 +4749,8 @@ export struct ShareParsePanel {
       this.ytSabrDrainIdx = 0;
       this.ytSabrLastCap = 0;
       this.ytSabrStallRounds = 0;
+      this.ytSabrLastMseN = 0;
+      this.ytSabNetLastFetch = 0;
       this.ytSabrRecStart = 0;
       this.ytSabrLastProgressLog = 0;
       this.ytVideoDuration = 0;
@@ -4321,11 +4758,27 @@ export struct ShareParsePanel {
       this.ytVideoEnded = false;
       this.ytLastCur = 0;
       this.ytCurStallRounds = 0;
+      this.ytCurExhaustSeekAt = 0;
+      this.ytCurExhaustFail = 0;
+      this.ytCurSeekDrainIdx = -1;
+      this.ytCurExhaustOff = false;
+      this.ytCurSeekGap = false;
+      this.ytCurShortAdvCount = 0;
+      this.ytCurExhaustBufEnd = 0;
+      this.ytCurPausedBoostCount = 0;
+      this.ytSabrPassStartBufEnd = 0;
+      this.ytSabrLastReloadAt = 0;
+      this.ytSabrDrainIdxOffset = 0;
+      this.ytSabrPassInitDone.clear();
+      this.ytSabrSeamMs = 0;
+      this.ytSabrSeamPending.clear();
+      this.ytSabrSeamDone.clear();
+      this.ytSabrSeamDropped.clear();
       this.ytSabrSeekCount = 0;
       try {
         // r615：默认不开驱动；判定为 SABR 录制后由 pollYtWeb 置 __sabDrive=1
         // r620：复位 seek 驱动状态
-        this.webController.runJavaScript('try{window.__sabDrainIdx=0;window.__sabDrive=0;window.__sabLastCur=-1;window.__sabStallTicks=0;window.__sabSeekCount=0;window.__sabSeekStep=5;window.__sabNetProbe=null;window.__sabKeepAlive=0;if(window.__sabKA){clearInterval(window.__sabKA);window.__sabKA=0;}}catch(e){}');
+        this.webController.runJavaScript('try{window.__sabDrainIdx=0;window.__sabDrive=0;window.__sabLastCur=-1;window.__sabStallTicks=0;window.__sabSeekCount=0;window.__sabSeekStep=5;window.__sabNetProbe=null;window.__sabKeepAlive=0;window.__sabQSet=0;window.__sabRate=4;if(window.__sabKA){clearInterval(window.__sabKA);window.__sabKA=0;}}catch(e){}');
       } catch (e) {
         // 控制器未挂载，忽略
       }
@@ -4334,33 +4787,91 @@ export struct ShareParsePanel {
       } catch (e) {
         // 控制器未挂载时抛，忽略（挂载回调会补发导航）
       }
-      logInfo(`ShareParseWeb yt start url=${url}`);
-      this.tryStartYtLoad();
+      logInfo(`ShareParseWeb yt start url=${url} recordQuality=${this.ytRecordQuality}p`);
+      // r762：同链接有保留双轨（上次合成失败）先补合成，成功直接入库不重录；
+      // 补合成期间 drained=true 挡 deadline，失败落回正常加载重录（轨仍保留）。
+      // r772：先补合成保留双轨；无则查录制检查点（进程被杀时已录部分）
+      const pending: SabrPendingMerge | null = this.readSabrPendingMerge(url) ??
+        this.readSabrCheckpoint(url);
+      if (pending !== null) {
+        this.ytSabrDrained = true;
+        this.ytSabrResuming = true;
+        this.ytSabrKeepTracks = true;
+        this.ytSabrKeepTrackPaths = new Set<string>([pending.videoPath, pending.audioPath]);
+        this.ytSabrTaskId = pending.taskId.length > 0 &&
+          DownloadEngine.getInstance().externalTaskStatus(pending.taskId) !== -1 ?
+          pending.taskId : '';
+        logInfo(`ShareParseWeb yt SABR 发现保留双轨，先补合成 stamp=${pending.stamp}`);
+        this.tryResumeSabrPendingMerge(pending, ytGen).then((ok: boolean): void => {
+          if (ytGen !== this.ytExtractGen || ok) {
+            return;
+          }
+          this.ytSabrDrained = false;
+          this.ytSabrResuming = false;
+          this.ytSabrKeepTracks = false;
+          this.ytSabrKeepTrackPaths.clear();
+          this.ytSabrTaskId = '';
+          this.ytSabrIncomplete = false;
+          logWarn('ShareParseWeb yt SABR 补合成失败，落回重录（保留轨仍在）');
+          this.tryStartYtLoad();
+        }).catch((e: Error): void => {
+          if (ytGen !== this.ytExtractGen) {
+            return;
+          }
+          this.ytSabrDrained = false;
+          this.ytSabrResuming = false;
+          this.ytSabrKeepTracks = false;
+          this.ytSabrKeepTrackPaths.clear();
+          this.ytSabrTaskId = '';
+          this.ytSabrIncomplete = false;
+          logWarn(`ShareParseWeb yt SABR 补合成异常，落回重录: ${e.message}`);
+          this.tryStartYtLoad();
+        });
+      } else {
+        this.tryStartYtLoad();
+      }
       // 页面自身 pageEnd 会触发一轮轮询；这里加定时兜底，防 pageEnd 早于脚本数据就绪
       this.ytPollTimer = setInterval(() => {
         if (ytGen === this.ytExtractGen) {
           this.pollYtWeb();
         }
       }, 700);
-      this.ytDeadlineTimer = setTimeout(() => {
-        if (ytGen === this.ytExtractGen && !this.ytSettled) {
-          // r615/r616：边播边录中、或已进入收尾合成入库（drained）时，20s deadline 都不收尾。
-          // 完整录制状态机全权负责 finish，避免录到一半被 stop，也避免异步 FFmpeg 合成+相册
-          // 登记期间（可达数秒）被误判 timeout、弹出「解析失败」——文件其实正在入库。
-          if (this.ytSabrRecording || this.ytSabrDrained) {
-            logInfo(`ShareParseWeb yt deadline 到达但 SABR 处理中(rec=${this.ytSabrRecording} drained=${this.ytSabrDrained})，交给状态机收尾`);
-            return;
-          }
-          this.logYtHit(this.ytSawData ? 'no-url' : 'no-render');
-          this.settleYtWeb(null, new Error(YT_WEB_FAIL_MESSAGE), 'timeout');
-        }
-      }, 20000);
+      this.armYtDeadline(ytGen);
     });
+  }
+
+  /** r771：20s deadline；no-render（页面没渲染）自动重载重试一次再判失败
+   * （真机首次 no-render 超时、手动重试同链接即通） */
+  private armYtDeadline(ytGen: number): void {
+    this.ytDeadlineTimer = setTimeout(() => {
+      if (ytGen !== this.ytExtractGen || this.ytSettled) {
+        return;
+      }
+      // r615/r616：边播边录中、或已进入收尾合成入库（drained）时，20s deadline 都不收尾。
+      if (this.ytSabrRecording || this.ytSabrDrained) {
+        logInfo(`ShareParseWeb yt deadline 到达但 SABR 处理中(rec=${this.ytSabrRecording} drained=${this.ytSabrDrained})，交给状态机收尾`);
+        return;
+      }
+      if (!this.ytSawData && !this.ytReloadIssued && this.ytTargetUrl.length > 0) {
+        this.ytReloadIssued = true;
+        logWarn(`ShareParseWeb yt no-render 自动重载重试 polls=${this.ytPollCount}`);
+        try {
+          this.webController.loadUrl(this.ytTargetUrl);
+        } catch (e) {
+          logWarn(`ShareParseWeb yt no-render 重载异常: ${(e as Error).message}`);
+        }
+        this.armYtDeadline(ytGen);
+        return;
+      }
+      this.logYtHit(this.ytSawData ? 'no-url' : 'no-render');
+      this.settleYtWeb(null, new Error(YT_WEB_FAIL_MESSAGE), 'timeout');
+    }, 20000);
   }
 
   /** r605：控制器挂上后才真发导航（与其余三轨同构） */
   private tryStartYtLoad(): void {
-    if (this.ytSettled || this.ytLoadIssued || this.ytTargetUrl.length === 0) {
+    if (this.ytSettled || this.ytLoadIssued || this.ytTargetUrl.length === 0 ||
+      this.ytSabrResuming) {
       return;
     }
     try {
@@ -4383,6 +4894,36 @@ export struct ShareParsePanel {
 
   /** r605：YouTube Web 收尾（只生效一次） */
   private settleYtWeb(result: ShareParseResult | null, error: Error | null, reason: string): void {
+    // r768：幂等入口——迟到重复 settle 不得清新录制的全局忙标志/重复释放保活（GPT P1）
+    if (this.ytSettled) {
+      return;
+    }
+    this.clearYtSabrProgressText();
+    // r758：录制任务卡失败收尾（已保存/取消不覆盖；completeExternal 已收尾的
+    // status 已终态，failExternal 内部忽略）
+    if (this.ytSabrTaskId.length > 0 && error !== null &&
+      error.message.indexOf('已保存') < 0 && error.message.indexOf('录制完成') < 0 &&
+      error.message.indexOf('录制已取消') < 0) {
+      const failId: string = this.ytSabrTaskId;
+      DownloadEngine.getInstance().failExternalTask(failId,
+        `录制失败：${error.message}`).catch(() => {});
+      // 文案统一带「录制失败」标记，会话层据此不退回候选弹窗
+      if (error.message.indexOf('录制失败') < 0) {
+        error = new Error(`录制失败：${error.message}`);
+      }
+    }
+    // r758：录制结束恢复音量（best-effort，页面随后 stop/导航）
+    try {
+      this.webController.runJavaScript('try{var v=document.querySelector("video");if(v){v.muted=false;v.volume=1;}var mp=document.getElementById("movie_player");if(mp){if(mp.unMute)mp.unMute();if(mp.setVolume)mp.setVolume(100);}}catch(e){}');
+    } catch (e) {}
+    ytSabrBusyGlobal = false;
+    // r768：保活统一在 settle 释放（合成完成/失败/取消都汇入此处），标志先清防重复扣减；
+    // 合成中不提前 settle，保活覆盖录制+合成全程。release 内部引用计数+20s 合并窗口。
+    if (this.ytSabrKeepAliveHeld) {
+      this.ytSabrKeepAliveHeld = false;
+      SniffBackgroundKeepAlive.release();
+      logInfo('ShareParseWeb yt SABR录制后台保活已释放');
+    }
     if (this.ytSettled) {
       return;
     }
@@ -4450,11 +4991,14 @@ export struct ShareParsePanel {
 
   /** r605：一轮 YouTube 播放器数据轮询。pr 命中→组装；否则用 <video>/perf 明文直链兜底。 */
   private pollYtWeb(): void {
-    if (this.ytSettled) {
+    if (this.ytSettled || this.ytSabrResuming) {
       return;
     }
     try {
-      this.webController.runJavaScript(YT_POLL_SCRIPT).then((raw: string) => {
+      const qLabel: string = this.ytRecordQuality >= 1080 ? 'hd1080' :
+        this.ytRecordQuality >= 720 ? 'hd720' :
+        this.ytRecordQuality >= 480 ? 'large' : 'medium';
+      this.webController.runJavaScript(YT_POLL_SCRIPT.split('hd1080').join(qLabel)).then((raw: string) => {
         if (this.ytSettled) {
           return;
         }
@@ -4486,6 +5030,11 @@ export struct ShareParsePanel {
         const v: string = typeof d['v'] === 'string' ? d['v'] as string : '';
         const titleText: string = typeof d['title'] === 'string' ? d['title'] as string : '';
         const status: string = typeof d['status'] === 'string' ? d['status'] as string : '';
+        const qualityNow: string = typeof d['q'] === 'string' ? d['q'] as string : '';
+        if (qualityNow.length > 0 && qualityNow !== this.ytLastQuality) {
+          this.ytLastQuality = qualityNow;
+          logInfo(`ShareParseWeb yt 录制画质 q=${qualityNow}`);
+        }
         // r618：SABR/MSE 场景标记。播放器一旦走 SourceBuffer.appendBuffer，
         // 就说明是自适应流，<video>.currentSrc / playerResponse 里的 googlevideo 地址
         // 都是 SABR 协商端点，GET 只会回 31B sabr.malformed_config，绝不能当直链 settle。
@@ -4494,6 +5043,7 @@ export struct ShareParsePanel {
         try {
           this.ytVideoDuration = typeof d['dur'] === 'number' ? d['dur'] as number : 0;
           this.ytVideoCurrent = typeof d['cur'] === 'number' ? d['cur'] as number : 0;
+          this.ytVideoBufferedEnd = typeof d['buf'] === 'number' ? d['buf'] as number : 0;
           this.ytVideoEnded = d['ended'] === 1;
           this.ytVideoPaused = d['paused'] === 1;
           const hintRaw: string = typeof d['hint'] === 'string' ? d['hint'] as string : '';
@@ -4516,6 +5066,7 @@ export struct ShareParsePanel {
               this.ytSabNetXhr = typeof nrec['x'] === 'number' ? nrec['x'] as number : 0;
               this.ytSabNetFetch = typeof nrec['f'] === 'number' ? nrec['f'] as number : 0;
               this.ytSabNetLastXhr = typeof nrec['lx'] === 'number' ? nrec['lx'] as number : 0;
+              this.ytSabNetLastFetch = typeof nrec['lf'] === 'number' ? nrec['lf'] as number : 0;
               const nh: string = typeof nrec['h'] === 'string' ? nrec['h'] as string : '';
               if (nh.length > 0 && this.ytSabNetHost.length === 0) {
                 this.ytSabNetHost = nh;
@@ -4535,6 +5086,11 @@ export struct ShareParsePanel {
           if (mseObj !== null) {
             const mse: Record<string, Object> = mseObj as Record<string, Object>;
             const n: number = typeof mse['n'] === 'number' ? mse['n'] as number : 0;
+            const droppedN: number = typeof mse['dropped'] === 'number' ? mse['dropped'] as number : 0;
+            if (droppedN > 0 && !this.ytSabrIncomplete) {
+              this.ytSabrIncomplete = true;
+              logWarn(`ShareParseWeb yt SABR 未识别轨分片已丢弃 n=${droppedN}，标记不完整`);
+            }
             const cap: number = typeof mse['cap'] === 'number' ? mse['cap'] as number : 0;
             // r618：只要探针看到分片（n>0），即确认播放器在走 MSE 自适应流 ——
             // 这条视频不存在可直接 GET 的 progressive 直链，video-src 都是 SABR 协商端点。
@@ -4552,22 +5108,75 @@ export struct ShareParsePanel {
             // 把 SABR 端点当直链交出去（31B malformed_config）。降到 4 让录制尽早启动。
             if (cap >= 4 && !this.ytSabrRecording && !this.ytSabrDrained) {
               this.ytSabrRecording = true;
+              ytSabrBusyGlobal = true;
+              // r768：录制一启动就申请后台保活（AVSession+dataTransfer/audioPlayback 合并长时任务）。
+              // 真机日志：此前只有 dataTransfer，切后台播放器被系统暂停、cur 冻结显不动；
+              // 旁听/音频早已走此正门，SABR 录制漏接。settleYtWeb 统一释放。
+              if (!this.ytSabrKeepAliveHeld) {
+                this.ytSabrKeepAliveHeld = true;
+                SniffBackgroundKeepAlive.acquire();
+                logInfo('ShareParseWeb yt SABR录制后台保活已申请（AVSession+audioPlayback）');
+              }
+              this.ytSabrShownRatioFloor = 0;
+              this.ytPausedBufEndSnapshot = -1;
               this.ytSabrChunkTotal = cap;
               this.ytSabrRecStart = Date.now();
+              this.ytSabrTitle = titleText;
               this.ytSabrLastCap = cap;
+              this.ytSabrLastMseN = n;
               this.ytSabrStallRounds = 0;
               try { this.webController.runJavaScript('try{window.__sabDrive=1;}catch(e){}'); } catch (e) {}
               logInfo(`ShareParseWeb yt SABR增量录制启动 cap=${cap} —— 静音4x播放边播边录`);
+              this.ytSabrProgressText = this.ytFormatProgressText();
+              // r758：建下载任务卡并通知关弹窗，录制在常驻宿主后台继续
+              const recTitle: string = titleText.length > 0 ? titleText : 'YouTube视频';
+              DownloadEngine.getInstance().startExternalTask(
+                'youtube-sabr://' + this.ytTargetUrl,
+                sanitizeFileName(recTitle.substring(0, 80) + '.mp4'),
+                this.ytRecordEstSize).then((id: string) => {
+                this.ytSabrTaskId = id;
+                logInfo(`ShareParseWeb yt 录制任务卡已建 id=${id} title=${recTitle}`);
+                this.onYtRecordingStarted();
+              }).catch((e: Error) => {
+                logWarn(`ShareParseWeb yt 录制任务卡建失败（弹窗内继续录）: ${e.message}`);
+              });
               // 首轮先建轨文件并落已有的分片
               this.sabrIncrementalDrain();
             } else if (this.ytSabrRecording) {
+              // r758：任务卡取消/删除/暂停感知（暂停=停录保存部分，取消=丢弃）
+              if (this.ytSabrTaskId.length > 0) {
+                const extStatus: number =
+                  DownloadEngine.getInstance().externalTaskStatus(this.ytSabrTaskId);
+                if (extStatus === -1 || extStatus === 5) {
+                  logInfo('ShareParseWeb yt 录制任务已被取消/删除，停止录制');
+                  try { this.webController.runJavaScript('try{window.__sabDrive=0;}catch(e){}'); } catch (e) {}
+                  this.ytSabrRecording = false;
+                  ytSabrBusyGlobal = false;
+                  // r772：主动取消丢弃——检查点清单一并清，防重试补合成已取消残片
+                  this.clearSabrCheckpoint(this.ytTargetUrl, this.ytSabrRecStart);
+                  this.cleanupSabrTempFiles('', '');
+                  this.settleYtWeb(null, new Error('录制已取消'), 'sabr-canceled');
+                  return;
+                }
+                if (extStatus === 2 && !this.ytSabrFinalizing) {
+                  logInfo('ShareParseWeb yt 录制任务被暂停，停录保存已录部分');
+                  this.ytSabrIncomplete = true;
+                  this.sabrFinalize(titleText);
+                  return;
+                }
+              }
+              // r761：重载续录后新页面 __sabDrive 丢失，每轮幂等补置
+              try { this.webController.runJavaScript('try{window.__sabDrive=1;}catch(e){}'); } catch (e) {}
               // r615：后续每轮增量 drain 新分片，并推进收尾判定
               this.sabrIncrementalDrain();
-              if (cap <= this.ytSabrLastCap) {
+              // r757：stall 看 MSE 总片数 n 无新增，不看 cap（cap 是未取缓存，
+              // drain 正常时本就不涨，旧判定把正常消费误判成停滞）
+              if (n <= this.ytSabrLastMseN) {
                 this.ytSabrStallRounds++;
               } else {
                 this.ytSabrStallRounds = 0;
               }
+              this.ytSabrLastMseN = n;
               this.ytSabrLastCap = cap;
               this.sabrMaybeFinalize(titleText);
             }
@@ -4639,22 +5248,47 @@ export struct ShareParsePanel {
   }
 
   private sabrIncrementalDrain(): void {
+    // r759：无进展看门狗——录制中缓存有片但落盘进度 12s 未刷新（毒批次类停摆
+    // promise 秒退、旧看门狗永不触发），打日志并强制一轮 drain 自愈
+    if (this.ytSabrRecording && this.ytSabrLastCap > 0 &&
+      this.ytSabrDrainProgressAt > 0 && Date.now() - this.ytSabrDrainProgressAt > 12000 &&
+      Date.now() - this.ytSabrWatchdogLogAt > 12000) {
+      this.ytSabrWatchdogLogAt = Date.now();
+      logWarn(`ShareParseWeb yt SABR drain 无进展看门狗：cap=${this.ytSabrLastCap} ` +
+        `落盘停滞 ${Date.now() - this.ytSabrDrainProgressAt}ms，强制 drain 自愈`);
+      this.ytSabrDrainPromise = null;
+      this.ytSabrDraining = false;
+    }
+    // 看门狗：promise 非空且无进展超 12s（runJavaScript 卡死/异常路径），logWarn 强制清 promise 与 draining 后继续本轮
     if (this.ytSabrDrainPromise !== null) {
-      return;
+      const held: number = this.ytSabrDrainProgressAt > 0 ? Date.now() - this.ytSabrDrainProgressAt : 0;
+      if (held > 12000) {
+        logWarn(`ShareParseWeb yt SABR drain 看门狗：promise 挂起 ${held}ms 未清，强制解锁继续本轮`);
+        this.ytSabrDrainPromise = null;
+        this.ytSabrDraining = false;
+        this.ytSabrDrainStartAt = 0;
+      } else {
+        return;
+      }
     }
     const gen: number = this.ytSabrGen;
-    this.ytSabrDrainPromise = this.sabrDrainLoop(gen).finally(() => {
-      if (gen === this.ytSabrGen) {
+    const drainGen: number = ++this.ytSabrDrainGen;
+    this.ytSabrDrainStartAt = Date.now();
+    this.ytSabrDrainProgressAt = Date.now();
+    this.ytSabrDrainPromise = this.sabrDrainLoop(gen, drainGen).finally(() => {
+      // 代次校验：看门狗重建的新锁（drainGen 已变）不会被旧 promise 的 finally 清掉
+      if (drainGen === this.ytSabrDrainGen) {
         this.ytSabrDrainPromise = null;
+        this.ytSabrDrainStartAt = 0;
       }
     });
   }
 
   /** 分批 drain：每批落盘成功才 ACK 移除，字节预算内连续取批 */
-  private async sabrDrainLoop(gen: number): Promise<void> {
+  private async sabrDrainLoop(gen: number, drainGen: number): Promise<void> {
     let budget: number = 32 * 1024 * 1024;
-    while (budget > 0 && gen === this.ytSabrGen && !this.ytSabrFinalizing) {
-      const used: number = await this.sabrDrainInner(gen);
+    while (budget > 0 && gen === this.ytSabrGen && drainGen === this.ytSabrDrainGen && !this.ytSabrFinalizing) {
+      const used: number = await this.sabrDrainInner(gen, drainGen);
       if (used <= 0) {
         break;
       }
@@ -4662,36 +5296,53 @@ export struct ShareParsePanel {
     }
   }
 
-  private async sabrDrainInner(gen: number): Promise<number> {
+  private async sabrDrainInner(gen: number, drainGen: number): Promise<number> {
     const tag: string = 'ShareParseWeb yt SABR';
+    // r761 GPT P1：记下起始 pass，重载跨导航返回的旧页批次整批丢弃，防按新 pass 规则误写/误 ACK
+    const startPass: number = this.ytSabrPass;
     if (this.ytSabrDraining) {
       return 0;
     }
     this.ytSabrDraining = true;
     let raw: string = '';
     try {
-      raw = await this.webController.runJavaScript(YT_SABR_DRAIN_SCRIPT);
+      // r757：10s 超时兜底——runJavaScript 载荷过大时可能永不 resolve，
+      // 无超时会让 ytSabrDrainPromise 重入锁永久占用、drain 停摆。
+      // 超时后 pending batch 保留，下轮原样重取，pendingDoneParts 去重不丢片。
+      raw = await Promise.race([
+        this.webController.runJavaScript(YT_SABR_DRAIN_SCRIPT),
+        new Promise<string>((_resolve: (v: string) => void, reject: (e: Error) => void): void => {
+          setTimeout((): void => { reject(new Error('drain runJavaScript 10s 超时')); }, 10000);
+        })
+      ]);
     } catch (e) {
+      logWarn(`${tag} drain 取片失败（下轮重取）: ${(e as Error).message}`);
       this.ytSabrDraining = false;
-      return 0;
+      return -1;
     }
     this.ytSabrDraining = false;
     // 593修复(4022)：await 后代次已变（新一轮提取）则整批丢弃
-    if (gen !== this.ytSabrGen) {
+    // r758：看门狗已强制解锁重建（drainGen 变）时旧 inner 整批丢弃，防双 loop 并发写同一批
+    if (gen !== this.ytSabrGen || drainGen !== this.ytSabrDrainGen || startPass !== this.ytSabrPass) {
       return 0;
     }
     let payload: string = raw ?? '';
     if (payload.startsWith('"')) {
-      try { payload = JSON.parse(payload) as string; } catch (e) { return 0; }
+      try { payload = JSON.parse(payload) as string; } catch (e) {
+        logWarn(`${tag} drain 载荷解包失败 len=${payload.length}（下轮重取）`);
+        return -1;
+      }
     }
     if (payload.length === 0) {
-      return 0;
+      logWarn(`${tag} drain 载荷为空（下轮重取）`);
+      return -1;
     }
     const obj: Object | null = (() => {
       try { return JSON.parse(payload) as Object; } catch (e) { return null; }
     })();
     if (obj === null) {
-      return 0;
+      logWarn(`${tag} drain 载荷 JSON 解析失败 len=${payload.length}（下轮重取）`);
+      return -1;
     }
     const d: Record<string, Object> = obj as Record<string, Object>;
     if (typeof d['overflow'] === 'number' && (d['overflow'] as number) !== 0) {
@@ -4700,13 +5351,20 @@ export struct ShareParsePanel {
     const batchId: number = typeof d['batch'] === 'number' ? d['batch'] as number : -1;
     const parts: Object[] | null = spArrOf(d['parts']);
     if (parts === null || parts.length === 0) {
-      return 0;
+      const remain: number = typeof d['remaining'] === 'number' ? d['remaining'] as number : 0;
+      if (remain > 0 && batchId >= 0) {
+        // r759：毒批次（pending n=0）自愈——主动 ACK 清除后继续 loop 取片，不再静默停摆
+        logWarn(`${tag} drain 空批次毒 pending batch=${batchId} remaining=${remain}，ACK 清除自愈`);
+        const healed: boolean = await this.sabrAckBatch(batchId, 0);
+        return healed ? 1 : -1;
+      }
+      return remain > 0 ? -1 : 0;
     }
     if (batchId >= 0 && batchId === this.ytSabrPendingBatch &&
       this.ytSabrPendingDoneParts.size >= parts.length) {
-      // 上批已落盘但 ACK 丢失：只补 ACK，不重复写
-      await this.sabrAckBatch(batchId, parts.length);
-      return 1;
+      // 上批已落盘但 ACK 丢失：只补 ACK，不重复写；补 ACK 再失败则断 loop 等下轮 poll，防 3s 一轮空转
+      const reAckOk: boolean = await this.sabrAckBatch(batchId, parts.length);
+      return reAckOk ? 1 : -1;
     }
     let added: number = 0;
     try {
@@ -4714,6 +5372,9 @@ export struct ShareParsePanel {
       const baseDir: string = ctx.filesDir;
       const stamp: number = this.ytSabrRecStart > 0 ? this.ytSabrRecStart : Date.now();
       for (let i: number = 0; i < parts.length; i++) {
+        if (drainGen !== this.ytSabrDrainGen) {
+          return 0;
+        }
         if (batchId === this.ytSabrPendingBatch && this.ytSabrPendingDoneParts.has(i)) {
           continue;
         }
@@ -4739,6 +5400,72 @@ export struct ShareParsePanel {
         if (mime.length > 0) {
           this.ytSabrTrackMimes.set(tk, mime);
         }
+        // r761/r762：轨文件已有内容后到的 EBML init 头剥掉（续录 pass 重载
+        // init、画质切换 re-init），防 webm 中段重复头丢段；init+cluster
+        // 合并片只剥头、保留 cluster 部分，不整片丢。仍走下方记账与 ACK。
+        // r763：init段解析 TimestampScale(2AD7B1)，非1ms时cluster ts换算
+        if (bytes.byteLength >= 4 && bytes[0] === 0x1A && bytes[1] === 0x45 &&
+          bytes[2] === 0xDF && bytes[3] === 0xA3) {
+          const scanN: number = Math.min(bytes.byteLength, 8192);
+          for (let bi: number = 0; bi + 5 < scanN; bi++) {
+            if (bytes[bi] === 0x2A && bytes[bi + 1] === 0xD7 && bytes[bi + 2] === 0xB1) {
+              const szByte: number = bytes[bi + 3];
+              let szLen: number = 1;
+              let szMask: number = 0x80;
+              while (szLen <= 8 && (szByte & szMask) === 0) {
+                szLen++;
+                szMask >>= 1;
+              }
+              if (szLen <= 8 && bi + 3 + szLen < scanN) {
+                let sz: number = szByte & (0xFF >> szLen);
+                for (let k: number = 1; k < szLen; k++) {
+                  sz = sz * 256 + bytes[bi + 3 + k];
+                }
+                const vAt: number = bi + 3 + szLen;
+                if (sz > 0 && sz <= 8 && vAt + sz <= scanN) {
+                  let scale: number = 0;
+                  for (let k: number = 0; k < sz; k++) {
+                    scale = scale * 256 + bytes[vAt + k];
+                  }
+                  if (scale > 0) {
+                    this.ytSabrTsScale.set(tk, scale);
+                  }
+                }
+              }
+              break;
+            }
+          }
+        }
+        let skipInitWrite: boolean = false;
+        if (this.ytSabrTrackFds.has(tk) &&
+          (this.ytSabrTrackBytes.get(tk) as number) > 0 &&
+          bytes.byteLength >= 4 &&
+          bytes[0] === 0x1A && bytes[1] === 0x45 &&
+          bytes[2] === 0xDF && bytes[3] === 0xA3) {
+          this.ytSabrPassInitDone.add(tk);
+          let clusterAt: number = -1;
+          for (let bi: number = 16; bi + 4 <= bytes.byteLength; bi++) {
+            if (bytes[bi] === 0x1F && bytes[bi + 1] === 0x43 &&
+              bytes[bi + 2] === 0xB6 && bytes[bi + 3] === 0x75) {
+              clusterAt = bi;
+              break;
+            }
+          }
+          if (clusterAt > 0) {
+            logInfo(`${tag} 分段续录剥 init 头 pass=${this.ytSabrPass} track=${tk} head=${clusterAt}B keep=${bytes.byteLength - clusterAt}B`);
+            bytes = bytes.slice(clusterAt);
+          } else {
+            skipInitWrite = true;
+            logInfo(`${tag} 分段续录跳过 init 片 pass=${this.ytSabrPass} track=${tk} len=${bytes.byteLength}`);
+          }
+        }
+        // r763：接缝去重过滤（init 已剥）；过滤后为空仍记账 ACK，不落盘
+        if (!skipInitWrite && this.ytSabrSeamMs > 0 && !this.ytSabrSeamDone.has(tk)) {
+          bytes = this.sabrSeamFilter(tk, bytes);
+          if (bytes.byteLength === 0) {
+            skipInitWrite = true;
+          }
+        }
         if (!this.ytSabrTrackFds.has(tk)) {
           const p: string = `${baseDir}/sabr_${stamp}_${tk}.webm`;
           const fd: number = fs.openSync(p,
@@ -4749,6 +5476,7 @@ export struct ShareParsePanel {
           MediaHelper.registerTempFile(p);
         }
         const cur: number = this.ytSabrTrackBytes.get(tk) as number;
+        if (!skipInitWrite) {
         // 593残余(4075)：按实际写入字节补写，失败回滚游标且不 ACK 该片
         let written: number = 0;
         while (written < bytes.byteLength) {
@@ -4763,6 +5491,7 @@ export struct ShareParsePanel {
         }
         this.ytSabrTrackBytes.set(tk, cur + bytes.byteLength);
         added += bytes.byteLength;
+        }
         if (batchId >= 0) {
           if (batchId !== this.ytSabrPendingBatch) {
             this.ytSabrPendingBatch = batchId;
@@ -4772,9 +5501,11 @@ export struct ShareParsePanel {
         }
       }
       const gtotal: number = typeof d['gtotal'] === 'number' ? d['gtotal'] as number : 0;
-      this.ytSabrDrainIdx = gtotal + parts.length;
+      this.ytSabrDrainIdx = this.ytSabrDrainIdxOffset + gtotal + parts.length;
       if (added > 0) {
         logInfo(`${tag} 增量落盘 +${added}B 累计片=${this.ytSabrDrainIdx} 轨字节=${JSON.stringify(Array.from(this.ytSabrTrackBytes.entries()))}`);
+        this.maybeWriteSabrCheckpoint();
+        this.ytSabrDrainProgressAt = Date.now();
       }
       // 全批落盘成功才确认移除（593残余 440）
       if (batchId >= 0) {
@@ -4787,20 +5518,466 @@ export struct ShareParsePanel {
     }
   }
 
-  private async sabrAckBatch(batchId: number, count: number): Promise<void> {
-    try {
-      await this.webController.runJavaScript(
-        `(function(){try{var p=window.__mseProbe;var pend=window.__sabPendingBatch;` +
-        `if(p&&pend&&pend.id===${batchId}){var removed=p.chunks.splice(0,${count});` +
-        `var rb=0;for(var i=0;i<removed.length;i++){rb+=(removed[i].b||[]).length;}` +
-        `p.cachedBytes=Math.max(0,(p.cachedBytes||0)-rb);` +
-        `window.__sabGTotal=(window.__sabGTotal||0)+removed.length;window.__sabPendingBatch=null;}}catch(e){}})();`);
-      if (this.ytSabrPendingBatch === batchId) {
-        this.ytSabrPendingBatch = -1;
-        this.ytSabrPendingDoneParts.clear();
+
+  /** r763：在 buf 中找合法 WebM Cluster 头（1F43B675+size vint+紧随 E7 Timestamp）。
+   * 返回 [offset, tsMs]；无合法头返回 [-1,-1]；尾部疑似半个头返回 [-2, keepFrom]。 */
+  private sabrFindCluster(buf: Uint8Array, from: number): number[] {
+    for (let i: number = from; i + 4 <= buf.byteLength; i++) {
+      if (buf[i] !== 0x1F || buf[i + 1] !== 0x43 || buf[i + 2] !== 0xB6 || buf[i + 3] !== 0x75) {
+        continue;
       }
+      if (i + 16 > buf.byteLength) {
+        return [-2, i];
+      }
+      // cluster size vint
+      let pos: number = i + 4;
+      const first: number = buf[pos];
+      if (first === 0) {
+        continue;
+      }
+      let vintLen: number = 1;
+      let mask: number = 0x80;
+      while (vintLen <= 8 && (first & mask) === 0) {
+        vintLen++;
+        mask >>= 1;
+      }
+      if (vintLen > 8 || pos + vintLen >= buf.byteLength) {
+        continue;
+      }
+      pos += vintLen;
+      // Timestamp 通常紧随，Void/CRC 可在前：64B 内找 E7
+      let e7At: number = -1;
+      const scanEnd: number = Math.min(buf.byteLength, pos + 64);
+      for (let q: number = pos; q < scanEnd; q++) {
+        if (buf[q] === 0xE7) {
+          e7At = q;
+          break;
+        }
+      }
+      if (e7At < 0) {
+        continue;
+      }
+      pos = e7At + 1;
+      const tsFirst: number = buf[pos];
+      if (tsFirst === 0) {
+        continue;
+      }
+      let tsLen: number = 1;
+      let tsMask: number = 0x80;
+      while (tsLen <= 8 && (tsFirst & tsMask) === 0) {
+        tsLen++;
+        tsMask >>= 1;
+      }
+      if (tsLen > 8 || pos + tsLen > buf.byteLength) {
+        continue;
+      }
+      let tsSize: number = tsFirst & (0xFF >> tsLen);
+      for (let k: number = 1; k < tsLen; k++) {
+        tsSize = tsSize * 256 + buf[pos + k];
+      }
+      pos += tsLen;
+      if (tsSize <= 0 || tsSize > 8 || pos + tsSize > buf.byteLength) {
+        continue;
+      }
+      let ts: number = 0;
+      for (let k: number = 0; k < tsSize; k++) {
+        ts = ts * 256 + buf[pos + k];
+      }
+      // 校验 ts 在接缝附近窗口内，防压缩数据假头
+      if (ts < this.ytSabrSeamMs - 30000 || ts > this.ytSabrSeamMs + 180000) {
+        continue;
+      }
+      return [i, ts];
+    }
+    return [-1, -1];
+  }
+
+  /** r763：接缝过滤——丢弃 ts<seam-600ms 的 cluster，首个达标 cluster 起全保留。
+   * 返回应落盘字节（可为空）；pending 跨 chunk 缓冲，上限兜底全量 flush 不丢数据。 */
+  private sabrSeamFilter(tk: string, bytes: Uint8Array): Uint8Array {
+    const tag: string = 'ShareParseWeb yt SABR';
+    if (this.ytSabrSeamMs <= 0 || this.ytSabrSeamDone.has(tk)) {
+      return bytes;
+    }
+    const prev: Uint8Array | undefined = this.ytSabrSeamPending.get(tk);
+    let buf: Uint8Array;
+    if (prev !== undefined && prev.byteLength > 0) {
+      buf = new Uint8Array(prev.byteLength + bytes.byteLength);
+      buf.set(prev, 0);
+      buf.set(bytes, prev.byteLength);
+    } else {
+      buf = bytes;
+    }
+    const threshold: number = this.ytSabrSeamMs - 600;
+    let dropped: number = this.ytSabrSeamDropped.get(tk) ?? 0;
+    while (true) {
+      const hit: number[] = this.sabrFindCluster(buf, 0);
+      if (hit[0] === -2) {
+        // 尾部半个头：头前字节属已丢 cluster，保留尾部等下片
+        dropped += hit[1];
+        buf = buf.slice(hit[1]);
+        break;
+      }
+      if (hit[0] < 0) {
+        // 无合法头：只留尾部 32B 防半头，其余属重叠段丢弃；超上限兜底全量保留
+        if (buf.byteLength > 1048576) {
+          logWarn(`${tag} 接缝过滤兜底flush pass=${this.ytSabrPass} track=${tk} pending=${buf.byteLength}B seam=${this.ytSabrSeamMs}ms，未找到cluster头全量保留不丢数据`);
+          this.ytSabrSeamDone.add(tk);
+          this.ytSabrSeamPending.delete(tk);
+          this.ytSabrSeamDropped.set(tk, dropped);
+          return buf;
+        }
+        if (buf.byteLength > 32) {
+          dropped += buf.byteLength - 32;
+          buf = buf.slice(buf.byteLength - 32);
+        }
+        break;
+      }
+      const at: number = hit[0];
+      const scaleNs: number = this.ytSabrTsScale.get(tk) ?? 1000000;
+      const ts: number = Math.round(hit[1] * scaleNs / 1000000);
+      if (ts >= threshold) {
+        dropped += at;
+        logInfo(`${tag} 接缝拼接 pass=${this.ytSabrPass} track=${tk} clusterTs=${ts}ms seam=${this.ytSabrSeamMs}ms gap=${ts - this.ytSabrSeamMs}ms dropped=${dropped}B`);
+        this.ytSabrSeamDone.add(tk);
+        this.ytSabrSeamPending.delete(tk);
+        this.ytSabrSeamDropped.set(tk, dropped);
+        return buf.slice(at);
+      }
+      // 该 cluster 在接缝前：找下一个 cluster 头，整段丢弃；无下一个则等下片
+      const next: number[] = this.sabrFindCluster(buf, at + 4);
+      if (next[0] === -2) {
+        dropped += next[1];
+        buf = buf.slice(next[1]);
+        break;
+      }
+      if (next[0] < 0) {
+        if (buf.byteLength > 8388608) {
+          logWarn(`${tag} 接缝过滤兜底flush pass=${this.ytSabrPass} track=${tk} pending=${buf.byteLength}B seam=${this.ytSabrSeamMs}ms clusterTs=${ts}ms，全量保留`);
+          this.ytSabrSeamDone.add(tk);
+          this.ytSabrSeamPending.delete(tk);
+          this.ytSabrSeamDropped.set(tk, dropped);
+          return buf;
+        }
+        break;
+      }
+      // 长cluster跨seam：下一cluster已越过seam+600，本cluster含接缝内容，保留拼接
+      const nextTs: number = Math.round(next[1] * scaleNs / 1000000);
+      if (nextTs > this.ytSabrSeamMs + 600) {
+        dropped += at;
+        logInfo(`${tag} 接缝拼接(长cluster跨seam) pass=${this.ytSabrPass} track=${tk} clusterTs=${ts}ms nextTs=${nextTs}ms seam=${this.ytSabrSeamMs}ms dropped=${dropped}B`);
+        this.ytSabrSeamDone.add(tk);
+        this.ytSabrSeamPending.delete(tk);
+        this.ytSabrSeamDropped.set(tk, dropped);
+        return buf.slice(at);
+      }
+      dropped += next[0];
+      buf = buf.slice(next[0]);
+    }
+    this.ytSabrSeamPending.set(tk, buf);
+    this.ytSabrSeamDropped.set(tk, dropped);
+    return new Uint8Array(0);
+  }
+
+  /** r763：收尾前处理接缝 pending——只写首个达标 cluster 起的数据，
+   * 纯重叠段 pending 丢弃不盲写（防尾部重复）；无达标头同样丢弃并打日志 */
+  private sabrFlushSeamPending(): void {
+    for (const entry of Array.from(this.ytSabrSeamPending.entries())) {
+      const tk: string = entry[0];
+      let buf: Uint8Array = entry[1];
+      if (buf.byteLength === 0 || !this.ytSabrTrackFds.has(tk)) {
+        continue;
+      }
+      let writeFrom: number = -1;
+      let scanFrom: number = 0;
+      while (scanFrom < buf.byteLength) {
+        const hit: number[] = this.sabrFindCluster(buf, scanFrom);
+        if (hit[0] < 0) {
+          break;
+        }
+        const scaleNs: number = this.ytSabrTsScale.get(tk) ?? 1000000;
+        if (Math.round(hit[1] * scaleNs / 1000000) >= this.ytSabrSeamMs - 600) {
+          writeFrom = hit[0];
+          break;
+        }
+        scanFrom = hit[0] + 4;
+      }
+      if (writeFrom < 0) {
+        logWarn(`ShareParseWeb yt SABR 接缝pending收尾丢弃 track=${tk} bytes=${buf.byteLength} seam=${this.ytSabrSeamMs}ms（纯重叠段）`);
+        continue;
+      }
+      buf = buf.slice(writeFrom);
+      try {
+        const cur: number = this.ytSabrTrackBytes.get(tk) ?? 0;
+        let written: number = 0;
+        while (written < buf.byteLength) {
+          const rest: ArrayBuffer = buf.buffer.slice(
+            buf.byteOffset + written, buf.byteOffset + buf.byteLength);
+          const n: number = fs.writeSync(this.ytSabrTrackFds.get(tk) as number, rest,
+            { offset: cur + written, length: rest.byteLength });
+          if (n <= 0) {
+            break;
+          }
+          written += n;
+        }
+        this.ytSabrTrackBytes.set(tk, cur + written);
+        logWarn(`ShareParseWeb yt SABR 接缝pending收尾flush track=${tk} bytes=${written}`);
+      } catch (e) {
+        logWarn(`ShareParseWeb yt SABR 接缝pending flush失败 track=${tk}: ${(e as Error).message}`);
+      }
+    }
+    this.ytSabrSeamPending.clear();
+  }
+
+  private async sabrAckBatch(batchId: number, count: number): Promise<boolean> {
+    const tag: string = 'ShareParseWeb yt SABR';
+    let ackRaw: string = '';
+    try {
+      // 3s 超时兜底：ACK 丢失不阻塞 drain；pendingBatch 不清，下轮靠 pendingDoneParts 去重补 ACK
+      ackRaw = await Promise.race([
+        this.webController.runJavaScript(
+          `(function(){try{var p=window.__mseProbe;var pend=window.__sabPendingBatch;` +
+          `if(!p){return 'mismatch';}` +
+          `if(!pend){return 'already';}` +
+          `if(pend.id!==${batchId}){return 'mismatch';}` +
+          `if(${count}===0&&pend.n!==0){return 'mismatch';}` +
+          `var removed=p.chunks.splice(0,${count});` +
+          `var rb=0;for(var i=0;i<removed.length;i++){rb+=(removed[i].b||[]).length;}` +
+          `p.cachedBytes=Math.max(0,(p.cachedBytes||0)-rb);` +
+          `window.__sabGTotal=(window.__sabGTotal||0)+removed.length;window.__sabPendingBatch=null;return 'acked';}catch(e){return 'mismatch';}})();`),
+        new Promise<string>((_resolve: (v: string) => void, reject: (e: Error) => void): void => {
+          setTimeout((): void => { reject(new Error('ACK runJavaScript 3s 超时')); }, 3000);
+        })
+      ]);
     } catch (e) {
-      // ACK 丢失时下轮靠 pendingDoneParts 去重补 ACK
+      logWarn(`${tag} ACK 失败（下轮 pendingDoneParts 去重补 ACK）batch=${batchId} count=${count}: ${(e as Error).message}`);
+      return false;
+    }
+    let ackStatus: string = ackRaw ?? '';
+    if (ackStatus.startsWith('"')) {
+      try { ackStatus = JSON.parse(ackStatus) as string; } catch (e) { ackStatus = ''; }
+    }
+    if (ackStatus !== 'acked' && ackStatus !== 'already') {
+      logWarn(`${tag} ACK 状态异常 status=${ackStatus} batch=${batchId}（保留账本下轮补 ACK）`);
+      return false;
+    }
+    if (this.ytSabrPendingBatch === batchId) {
+      this.ytSabrPendingBatch = -1;
+      this.ytSabrPendingDoneParts.clear();
+    }
+    return true;
+  }
+
+  /** r761：在 watch URL 上设置/替换 t 参数（续录起点），不叠加、不动其它 query/hash */
+  private ytBuildResumeUrl(base: string, tSec: number): string {
+    let u: string = base;
+    let hash: string = '';
+    const hi: number = u.indexOf('#');
+    if (hi >= 0) {
+      hash = u.substring(hi);
+      u = u.substring(0, hi);
+    }
+    let path: string = u;
+    let query: string = '';
+    const qi: number = u.indexOf('?');
+    if (qi >= 0) {
+      path = u.substring(0, qi);
+      query = u.substring(qi + 1);
+    }
+    const kept: string[] = [];
+    if (query.length > 0) {
+      const segs: string[] = query.split('&');
+      for (let i: number = 0; i < segs.length; i++) {
+        const seg: string = segs[i];
+        if (seg.length === 0) {
+          continue;
+        }
+        const eq: number = seg.indexOf('=');
+        const k: string = eq >= 0 ? seg.substring(0, eq) : seg;
+        if (k === 't') {
+          continue;
+        }
+        kept.push(seg);
+      }
+    }
+    kept.push('t=' + tSec.toString() + 's');
+    return path + '?' + kept.join('&') + hash;
+  }
+
+  /** cur 停滞保守恢复（不改流逝判定，仅助推）：4 轮≈3s 抬速助推；9 轮≈6s 且缓冲有余量才微调 currentTime；缓冲耗尽不 seek */
+  private async ytMaybeRecoverCurStall(cur: number, bufferedEnd: number): Promise<void> {
+    if (!this.ytSabrRecording || this.ytSabrFinalizing) {
+      return;
+    }
+    const rounds: number = this.ytCurStallRounds;
+    // r759：上次耗尽前跳后分片增长 = 生效，清连续失败（须在 rounds 门前，cur 恢复推进时 rounds 已清零）
+    if (this.ytCurSeekDrainIdx >= 0 && this.ytSabrDrainIdx > this.ytCurSeekDrainIdx) {
+      logInfo(`ShareParseWeb yt SABR 耗尽前跳生效 drainIdx ${this.ytCurSeekDrainIdx}->${this.ytSabrDrainIdx}，清失败计数(${this.ytCurExhaustFail})，倍速恢复4x`);
+      this.ytCurExhaustFail = 0;
+      this.ytCurSeekDrainIdx = -1;
+      this.ytCurExhaustOff = false;
+      this.webController.runJavaScript(
+        `(function(){try{window.__sabRate=4;var v=document.querySelector('video');if(v){try{v.playbackRate=4;}catch(e){}}}catch(e){}})();`
+      ).catch((e: Error): void => {
+        logWarn(`ShareParseWeb yt SABR 恢复4x脚本异常: ${e.message}`);
+      });
+    }
+    if (rounds < 4) {
+      return;
+    }
+    const now: number = Date.now();
+    // ① 约 3s：播一下并抬到 4x 助推，让浏览器消化缓冲继续取流
+    if (!this.ytVideoPaused) {
+      this.ytCurPausedBoostCount = 0;
+    }
+    // r764：paused 且缓冲有余量时也走助推 play()（真机 cur433 paused=true 后只微调不播）；
+    // 助推3次仍 paused 则落到重载分支，防 play() 无效时饿死重载（GPT P1）
+    // r768：后台 paused 但 bufEnd 仍在推进 = SABR 还在取片，只是播放时钟被系统暂停；
+    // 此时助推 play 即可，绝不累计重载计数——旧逻辑助推3次强制重载，t 倒退重复录
+    // （真机 pass t=159->0、92->81->76）。bufEnd 停涨才累计。
+    // 累计基线：快照只在确认推进后前移，小步增长也能累计达阈（GPT P1）；
+    // bufEnd=0 是重载期采样未知，清基线待恢复后重建，不误判推进/停滞
+    if (bufferedEnd <= 0) {
+      this.ytPausedBufEndSnapshot = -1;
+    } else if (this.ytPausedBufEndSnapshot < 0) {
+      this.ytPausedBufEndSnapshot = bufferedEnd;
+    }
+    const bufAdvancing: boolean = this.ytVideoPaused && bufferedEnd > 0 &&
+      this.ytPausedBufEndSnapshot >= 0 && bufferedEnd > this.ytPausedBufEndSnapshot + 0.5;
+    if (bufAdvancing) {
+      this.ytCurPausedBoostCount = 0;
+      this.ytPausedBufEndSnapshot = bufferedEnd;
+    }
+    // r771：后台 paused 撞 60s 墙（bufEnd 停涨+分片停滞>=6轮）立即分段重载，
+    // 不再等 3 次 5s 节流助推——真机 stalled 收尾先触发、只保存 60s 部分
+    const wallStalled: boolean = this.ytVideoPaused && bufferedEnd > cur + 1 &&
+      !bufAdvancing && this.ytSabrStallRounds >= 6;
+    if (!wallStalled && (rounds < 9 || (this.ytVideoPaused && bufferedEnd > cur + 1 &&
+      (this.ytCurPausedBoostCount < 3 || bufAdvancing)))) {
+      if (now - this.ytCurBoostAt < 5000) {
+        return;
+      }
+      this.ytCurBoostAt = now;
+      if (this.ytVideoPaused && rounds >= 9) {
+        this.ytCurPausedBoostCount += 1;
+      }
+      logInfo(`ShareParseWeb yt SABR cur 停滞助推 cur=${cur.toFixed(1)}/${this.ytVideoDuration.toFixed(1)}s rounds=${rounds}`);
+      try {
+        await Promise.race([
+          this.webController.runJavaScript(
+            `(function(){try{var v=document.querySelector('video');if(!v){return;}try{v.muted=true;v.volume=0;}catch(e){}try{var q=v.play();if(q&&q.catch)q.catch(function(e){});}catch(e){}try{var rt=(window.__sabRate===2)?2:4;v.playbackRate=rt;}catch(e){}}catch(e){}})();`),
+          new Promise<string>((_resolve: (v: string) => void, reject: (e: Error) => void): void => {
+            setTimeout((): void => { reject(new Error('助推 runJavaScript 3s 超时')); }, 3000);
+          })
+        ]);
+      } catch (e) {
+        logWarn(`ShareParseWeb yt SABR cur 停滞助推失败: ${(e as Error).message}`);
+      }
+      return;
+    }
+    // ③ 约 6s 且缓冲耗尽（60s 墙）：分段重载续录（r761）。seek 前跳真机证伪：
+    // mp.seekTo(62) 被吸附回 59.96，随后播放器崩溃 cur/dur=0/0。改带 t 参数
+    // 重载 watch 页，轨 fd 不关、继续追加落盘，init 片在 drain 侧跳过。
+    if (bufAdvancing) {
+      // 缓冲仍在推进：只助推不重载（助推节流在上方分支已处理/或本轮直接等待）
+      return;
+    }
+    if (bufferedEnd <= cur + 1 || wallStalled ||
+      (this.ytVideoPaused && this.ytCurPausedBoostCount >= 3)) {
+      if (this.ytCurExhaustOff || this.ytVideoEnded) {
+        return;
+      }
+      const dur: number = this.ytVideoDuration;
+      if (dur <= 0 || cur >= dur - 3 || bufferedEnd >= dur - 0.5) {
+        return;
+      }
+      if (now - this.ytSabrLastReloadAt < 12000) {
+        return;
+      }
+      const advanced: number = bufferedEnd - this.ytSabrPassStartBufEnd;
+      const maxPass: number = Math.ceil(dur / 30) + 2;
+      // r764：单段短推进不永久熔断（真机 pass5 advanced=10.5 熔断后 bufEnd 自行涨到
+      // 446，证明是临时墙）；连续2次短推进才停，熔断后涨>=20自愈（finalize 侧）
+      if (advanced >= 20) {
+        this.ytCurShortAdvCount = 0;
+      } else if (this.ytSabrPass < maxPass) {
+        this.ytCurShortAdvCount += 1;
+        if (this.ytCurShortAdvCount < 2) {
+          logWarn(`ShareParseWeb yt SABR 分段续录短推进重试 advanced=${advanced.toFixed(1)}s shortCnt=${this.ytCurShortAdvCount}/2 pass=${this.ytSabrPass}/${maxPass} bufEnd=${bufferedEnd.toFixed(1)}`);
+        }
+      }
+      if (this.ytSabrPass >= maxPass || (advanced < 20 && this.ytCurShortAdvCount >= 2)) {
+        this.ytCurExhaustOff = true;
+        this.ytCurExhaustSeekAt = now;
+        this.ytCurExhaustBufEnd = bufferedEnd;
+        logWarn(`ShareParseWeb yt SABR 分段续录停止 advanced=${advanced.toFixed(1)}s shortCnt=${this.ytCurShortAdvCount} pass=${this.ytSabrPass}/${maxPass} bufEnd=${bufferedEnd.toFixed(1)}，stalled 收尾保存部分`);
+        return;
+      }
+      // r763：提前5s重叠重载，drain按cluster时间戳去重，补每段约1s接缝缺口；
+      // mp4轨无cluster时间戳可去重，不重叠（保持旧口径）
+      let hasMp4Track: boolean = false;
+      for (const m of Array.from(this.ytSabrTrackMimes.values())) {
+        if (m.indexOf('mp4') >= 0) {
+          hasMp4Track = true;
+        }
+      }
+      // mime 常读不到，再按轨文件头魔数判 ftyp(mp4)
+      for (const tp of Array.from(this.ytSabrTrackPaths.values())) {
+        if (this.readHeadHex(tp, 8).indexOf('66747970') >= 0) {
+          hasMp4Track = true;
+        }
+      }
+      const overlapSec: number = hasMp4Track ? 0 : 5;
+      const tSec: number = Math.max(0, Math.floor(bufferedEnd) - overlapSec);
+      this.ytSabrSeamMs = overlapSec > 0 ? Math.round(bufferedEnd * 1000) : 0;
+      this.ytSabrSeamPending.clear();
+      this.ytSabrSeamDone.clear();
+      this.ytSabrSeamDropped.clear();
+      this.ytSabrPass += 1;
+      this.ytSabrPassStartBufEnd = bufferedEnd;
+      this.ytSabrLastReloadAt = now;
+      this.ytCurExhaustSeekAt = now;
+      this.ytSabrDrainIdxOffset = this.ytSabrDrainIdx;
+      this.ytSabrStallRounds = 0;
+      this.ytCurStallRounds = 0;
+      this.ytSabrLastMseN = 0;
+      this.ytSabrLastCap = 0;
+      this.ytLastCur = tSec;
+      this.ytCurExhaustFail = 0;
+      this.ytCurSeekDrainIdx = -1;
+      this.ytCurPausedBoostCount = 0;
+      this.ytSabrPassInitDone.clear();
+      this.ytSabrPendingBatch = -1;
+      this.ytSabrPendingDoneParts.clear();
+      const resumeUrl: string = this.ytBuildResumeUrl(this.ytTargetUrl, tSec);
+      logInfo(`ShareParseWeb yt SABR 分段重载续录 pass=${this.ytSabrPass} t=${tSec}s bufEnd=${bufferedEnd.toFixed(1)} cur=${cur.toFixed(1)} drainIdx=${this.ytSabrDrainIdx} overlap=${overlapSec}s seamMs=${this.ytSabrSeamMs} wall=${wallStalled}`);
+      try {
+        this.webController.loadUrl(resumeUrl);
+      } catch (e) {
+        this.ytCurExhaustOff = true;
+        logWarn(`ShareParseWeb yt SABR 分段重载 loadUrl 异常，转 stalled 收尾保存部分: ${(e as Error).message}`);
+      }
+      return;
+    }
+    if (now - this.ytCurNudgeAt < 5000) {
+      return;
+    }
+    this.ytCurNudgeAt = now;
+    const target: number = cur + 0.05;
+    logInfo(`ShareParseWeb yt SABR cur 停滞微调 cur=${cur.toFixed(1)} bufEnd=${bufferedEnd.toFixed(1)} target=${target.toFixed(2)} rounds=${rounds}`);
+    try {
+      await Promise.race([
+        this.webController.runJavaScript(
+          `(function(){try{var v=document.querySelector('video');if(!v||!v.buffered){return 'noop';}` +
+            `var cur=v.currentTime;var tgt=${target};var ok=false;` +
+            `for(var i=0;i<v.buffered.length;i++){if(cur>=v.buffered.start(i)&&cur<=v.buffered.end(i)&&tgt>=v.buffered.start(i)&&tgt<=v.buffered.end(i)){ok=true;break;}}` +
+            `if(ok){v.currentTime=tgt;return 'seeked';}return 'noop';}catch(e){return 'noop';}})();`),
+          new Promise<string>((_resolve: (v: string) => void, reject: (e: Error) => void): void => {
+            setTimeout((): void => { reject(new Error('微调 runJavaScript 3s 超时')); }, 3000);
+          })
+        ]);
+    } catch (e) {
+      logWarn(`ShareParseWeb yt SABR cur 停滞微调失败: ${(e as Error).message}`);
     }
   }
 
@@ -4827,32 +6004,92 @@ export struct ShareParsePanel {
       this.ytCurStallRounds++;
     }
     this.ytLastCur = this.ytVideoCurrent;
+    // r758：cur 停滞保守恢复（助推/微调，节流在方法内）
+    this.ytMaybeRecoverCurStall(this.ytVideoCurrent, this.ytVideoBufferedEnd).catch((e: Error): void => {
+      logWarn(`ShareParseWeb yt SABR cur 停滞恢复异常: ${e.message}`);
+    });
     // r621：网络活动判定——最近 8 秒内 SABR 端点仍有 XHR 请求 = 客户端还在积极拉流。
-    const netIdleMs: number = this.ytSabNetLastXhr > 0 ? (now - this.ytSabNetLastXhr) : 999999;
-    const netActive: boolean = netIdleMs < 8000;
+    // r757：SABR 真机走 fetch 不走 XHR，只看 XHR 会让 netActive 恒 false 误判卡死
+    const netLastMs: number = Math.max(this.ytSabNetLastXhr, this.ytSabNetLastFetch);
+    const netIdleMs: number = netLastMs > 0 ? (now - netLastMs) : 999999;
+    const netActive: boolean = netIdleMs < 15000;
     // 进度日志节流（每 2s）
     if (now - this.ytSabrLastProgressLog > 2000) {
       this.ytSabrLastProgressLog = now;
-      logInfo(`ShareParseWeb yt SABR录制进度 elapsed=${elapsedSec.toFixed(0)}s cur=${this.ytVideoCurrent.toFixed(1)}/${this.ytVideoDuration.toFixed(1)}s ended=${this.ytVideoEnded} paused=${this.ytVideoPaused} hint=${this.ytVideoHint} 分片=${this.ytSabrDrainIdx} 字节=${totalBytes}B 分片停滞=${this.ytSabrStallRounds} cur停滞=${this.ytCurStallRounds} net[x=${this.ytSabNetXhr} f=${this.ytSabNetFetch} idle=${(netIdleMs / 1000).toFixed(0)}s ${netActive ? 'ACTIVE' : 'IDLE'}]`);
+      this.ytSabrProgressText = this.ytFormatProgressText();
+      if (this.ytSabrTaskId.length > 0) {
+        // r769：兜底选档大小为0时，时长一出来按选档码率×时长估总大小，
+        // 只填一次固定不漂移（否则总大小为空、进度条/百分比/实况窗全无）
+        if (this.ytRecordEstSize <= 0 && this.ytVideoDuration > 0) {
+          const bps: number = this.ytRecordQuality >= 1080 ? 2900000
+            : this.ytRecordQuality >= 720 ? 1600000
+            : this.ytRecordQuality >= 480 ? 900000 : 500000;
+          this.ytRecordEstSize = Math.floor(bps * this.ytVideoDuration / 8);
+          logInfo(`ShareParseWeb yt 录制总大小兜底估算 quality=${this.ytRecordQuality} dur=${this.ytVideoDuration.toFixed(1)}s est=${this.ytRecordEstSize}B`);
+        }
+        // r767：总大小固定选档预估，百分比按 cur/dur 换算已下载，不反推漂移
+        const fixedTotal: number = this.ytRecordEstSize;
+        let shownDownloaded: number = totalBytes;
+        if (fixedTotal > 0 && this.ytVideoDuration > 0) {
+          // r768：按已缓冲终点显示（后台 cur 冻结但 bufEnd 推进），单调不倒退、未完成封顶99.9%
+          const progSec: number = Math.max(this.ytVideoCurrent, this.ytVideoBufferedEnd);
+          let ratio: number = Math.min(Math.max(progSec / this.ytVideoDuration, 0), 0.999);
+          if (ratio < this.ytSabrShownRatioFloor) {
+            ratio = this.ytSabrShownRatioFloor;
+          } else {
+            this.ytSabrShownRatioFloor = ratio;
+          }
+          shownDownloaded = Math.floor(fixedTotal * ratio);
+        }
+        DownloadEngine.getInstance().updateExternalProgress(
+          this.ytSabrTaskId, shownDownloaded, fixedTotal);
+      }
+      logInfo(`ShareParseWeb yt SABR录制进度 elapsed=${elapsedSec.toFixed(0)}s cur=${this.ytVideoCurrent.toFixed(1)}/${this.ytVideoDuration.toFixed(1)}s bufEnd=${this.ytVideoBufferedEnd.toFixed(1)} ended=${this.ytVideoEnded} paused=${this.ytVideoPaused} hint=${this.ytVideoHint} 分片=${this.ytSabrDrainIdx} 字节=${totalBytes}B 分片停滞=${this.ytSabrStallRounds} cur停滞=${this.ytCurStallRounds} net[x=${this.ytSabNetXhr} f=${this.ytSabNetFetch} idle=${(netIdleMs / 1000).toFixed(0)}s ${netActive ? 'ACTIVE' : 'IDLE'}]`);
     }
     const reachedEnd: boolean = this.ytVideoEnded ||
       (this.ytVideoDuration > 0 && this.ytVideoCurrent >= this.ytVideoDuration - 1);
     // r621：真卡死判定——分片停 12 轮 + cur 停 6 轮 + 有内容 + 网络也停摆(netIdle>=8s)。
     // 只要客户端还在发 XHR（netActive），就绝不判卡死：SABR 是「请求一批→消化→再请求」，
     // 60s 处分片冻结但客户端仍在请求时，应继续等待下一批，而不是收尾。
-    const stalled: boolean = this.ytSabrStallRounds >= 12 &&
-      this.ytCurStallRounds >= 6 && totalBytes > 2 * 1024 * 1024 && !netActive;
+    // r760：前跳熔断且分片停滞>=22轮(约15s)时不再被fetch保活netActive挡住，stalled收尾保存部分
+    // r764：熔断观察窗自愈——熔断后 bufEnd 自行涨>=20 说明临时墙已过，清熔断继续
+    // 分段续录（maxPass 硬上限不可自愈）；真机熔断后涨46.7却被 exhaustDead 误杀
+    if (this.ytCurExhaustOff && this.ytVideoDuration > 0 &&
+      this.ytSabrPass < Math.ceil(this.ytVideoDuration / 30) + 2 &&
+      this.ytCurExhaustBufEnd > 0 &&
+      this.ytVideoBufferedEnd - this.ytCurExhaustBufEnd >= 20) {
+      logInfo(`ShareParseWeb yt SABR 分段续录自愈恢复 bufEnd=${this.ytVideoBufferedEnd.toFixed(1)} delta=${(this.ytVideoBufferedEnd - this.ytCurExhaustBufEnd).toFixed(1)}s pass=${this.ytSabrPass}`);
+      this.ytCurExhaustOff = false;
+      this.ytCurShortAdvCount = 0;
+      this.ytCurExhaustBufEnd = 0;
+      this.ytSabrStallRounds = 0;
+    }
+    const exhaustDead: boolean = this.ytCurExhaustOff && this.ytSabrStallRounds >= 22 &&
+      this.ytCurStallRounds >= 6 && totalBytes > 2 * 1024 * 1024 &&
+      now - this.ytCurExhaustSeekAt >= 15000;
+    // r761：分段重载后 30s 宽限（新页面载入期 cur/n 归零，防误判 stalled 截断续录）
+    const reloadGrace: boolean = this.ytSabrLastReloadAt > 0 && now - this.ytSabrLastReloadAt < 30000;
+    // r771：后台 paused 撞墙且仍可分段重载时 stalled 让路（recover 同轮触发重载；
+    // 熔断/达 maxPass 后 exhaustOff/pass 条件释放，真卡死仍收尾保存部分）
+    const wallReloadable: boolean = this.ytVideoPaused && !this.ytCurExhaustOff &&
+      this.ytVideoBufferedEnd > this.ytVideoCurrent + 1 &&
+      this.ytSabrStallRounds >= 6 && this.ytCurStallRounds >= 6 &&
+      this.ytVideoDuration > 0 && this.ytVideoBufferedEnd > 0 &&
+      this.ytVideoBufferedEnd < this.ytVideoDuration - 0.5 &&
+      this.ytSabrPass < Math.ceil(this.ytVideoDuration / 30) + 2;
+    const stalled: boolean = !reloadGrace && !wallReloadable && (exhaustDead || (this.ytSabrStallRounds >= 24 &&
+      this.ytCurStallRounds >= 6 && totalBytes > 2 * 1024 * 1024 && !netActive));
     // r616：硬上限从 6 分钟提到 12 分钟——650s 视频 4x 播放约 163s，但 SABR 分片
     // 是「缓冲一批→消化→再请求」节奏，实际耗时可能远超 163s，6 分钟太紧。
-    const timeout: boolean = elapsedSec >= 720;
+    const timeout: boolean = elapsedSec >= 720 + this.ytSabrPass * 120;
     // r622：分片停滞达阈值时打一次完整抓包诊断——定位「fetch 一直涨但分片不进」的真因
-    if (this.ytSabrStallRounds === 12 && this.ytSabNetDiag.length > 0) {
+    if (this.ytSabrStallRounds === 24 && this.ytSabNetDiag.length > 0) {
       logInfo(`ShareParseWeb yt SABR抓包诊断 paused=${this.ytVideoPaused} hint=${this.ytVideoHint} ${this.ytSabNetDiag}`);
     }
     if (reachedEnd || stalled || timeout) {
-      logInfo(`ShareParseWeb yt SABR录制收尾 reason=${reachedEnd ? 'video-ended' : (stalled ? 'stalled' : 'timeout')} elapsed=${elapsedSec.toFixed(0)}s cur=${this.ytVideoCurrent.toFixed(1)}/${this.ytVideoDuration.toFixed(1)}s 字节=${totalBytes}B 分片停滞=${this.ytSabrStallRounds} cur停滞=${this.ytCurStallRounds} net[x=${this.ytSabNetXhr} idle=${(netIdleMs / 1000).toFixed(0)}s]`);
-      try { this.webController.runJavaScript('try{window.__sabDrive=0;}catch(e){}'); } catch (e) {}
-      this.ytSabrIncomplete = !reachedEnd;
+      logInfo(`ShareParseWeb yt SABR录制收尾 reason=${reachedEnd ? 'video-ended' : (stalled ? 'stalled' : 'timeout')} elapsed=${elapsedSec.toFixed(0)}s cur=${this.ytVideoCurrent.toFixed(1)}/${this.ytVideoDuration.toFixed(1)}s 字节=${totalBytes}B 分片停滞=${this.ytSabrStallRounds} cur停滞=${this.ytCurStallRounds} exhaustOff=${this.ytCurExhaustOff} net[x=${this.ytSabNetXhr} idle=${(netIdleMs / 1000).toFixed(0)}s]`);
+      try { this.webController.runJavaScript('try{window.__sabDrive=0;window.__sabRate=4;}catch(e){}'); } catch (e) {}
+      this.ytSabrIncomplete = this.ytSabrIncomplete || !reachedEnd || this.ytCurSeekGap;
       this.ytSabrTitle = titleText;
       this.sabrFinalize(titleText);
     }
@@ -4873,7 +6110,7 @@ export struct ShareParsePanel {
       if (gen === this.ytSabrGen && !this.ytSettled) {
         this.settleYtWeb(null, new Error('SABR 录制收尾超时，请重试'), 'sabr-hard-timeout');
       }
-    }, 180000);
+    }, 360000); // r765：转码看门狗先兜底，硬超时放宽防误杀收尾
     try {
       await this.sabrFinalizeCore(titleText, gen);
     } finally {
@@ -4900,6 +6137,42 @@ export struct ShareParsePanel {
     if (gen !== this.ytSabrGen) {
       return;
     }
+    // r757：关 fd 前最终 flush——JS 缓存里未取分片全量 drain 落盘（最多30批），
+    // 否则收尾直接丢弃缓存尾巴（真机 cap=186 片/23MB 被丢）
+    let flushFail: number = 0;
+    let flushDone: boolean = false;
+    // r758：flush 用新代次，旧 drain loop 在批次边界自行退出
+    const flushGen: number = ++this.ytSabrDrainGen;
+    this.ytSabrDrainProgressAt = Date.now();
+    for (let flushRound: number = 0; flushRound < 60; flushRound++) {
+      const flushed: number = await this.sabrDrainInner(gen, flushGen);
+      if (gen !== this.ytSabrGen) {
+        break;
+      }
+      if (flushed === 0) {
+        flushDone = true;
+        break;
+      }
+      if (flushed < 0) {
+        flushFail++;
+        if (flushFail >= 3) {
+          break;
+        }
+        continue;
+      }
+      flushFail = 0;
+      if (flushRound === 0) {
+        logInfo(`${tag} 收尾 flush 开始`);
+      }
+    }
+    if (!flushDone && gen === this.ytSabrGen) {
+      // 未确认队列清空：成品按不完整保存并明示，不冒充完整录制
+      this.ytSabrIncomplete = true;
+      logWarn(`${tag} 收尾 flush 未确认清空（失败${flushFail}次），按不完整录制保存`);
+    }
+    if (gen !== this.ytSabrGen) {
+      return;
+    }
     if (this.ytSabrOverflow) {
       this.closeSabrTrackFds();
       this.settleYtWeb(null,
@@ -4921,6 +6194,8 @@ export struct ShareParsePanel {
     if (gen !== this.ytSabrGen) {
       return;
     }
+    // r763：关 fd 前 flush 接缝 pending 尾巴
+    this.sabrFlushSeamPending();
     // 1) 关所有轨 fd（幂等）
     this.closeSabrTrackFds();
     const trackKeys: string[] = Array.from(this.ytSabrTrackPaths.keys());
@@ -4938,40 +6213,96 @@ export struct ShareParsePanel {
     // AVTranscoder 重编码成 H264/AAC MP4（精简版 FFmpeg 没有视频 encoder，转不了）。
     let finalPath: string = '';
     let finalExt: string = '.mp4';
+    let mergeFallback: boolean = false;
+    const recordIncomplete: boolean = this.ytSabrIncomplete;
+    let retained: boolean = false;
+    let retainVideoPath: string = '';
+    let retainAudioPath: string = '';
+    let retainStamp: number = 0;
+    const finTargetUrl: string = this.ytTargetUrl;
+    const finTaskId: string = this.ytSabrTaskId;
     try {
-      // 593残余(4186)：优先按 mime 选视频/音频轨，额外轨道忽略；无 mime 才按大小
+      // r762：优先按探针 CodecID 定的 tv/ta 选轨；无 tv/ta 才按 mime/大小
       let videoTk: string = '';
       let audioTk: string = '';
-      for (const tk of sorted) {
-        const mime: string = this.ytSabrTrackMimes.get(tk) ?? '';
-        if (mime.indexOf('video') >= 0 && videoTk.length === 0) {
-          videoTk = tk;
-        } else if (mime.indexOf('audio') >= 0 && audioTk.length === 0) {
-          audioTk = tk;
+      if (this.ytSabrTrackPaths.has('tv') || this.ytSabrTrackPaths.has('ta')) {
+        videoTk = this.ytSabrTrackPaths.has('tv') ? 'tv' : '';
+        audioTk = this.ytSabrTrackPaths.has('ta') ? 'ta' : '';
+      } else {
+        for (const tk of sorted) {
+          const mime: string = this.ytSabrTrackMimes.get(tk) ?? '';
+          if (mime.indexOf('video') >= 0 && videoTk.length === 0) {
+            videoTk = tk;
+          } else if (mime.indexOf('audio') >= 0 && audioTk.length === 0) {
+            audioTk = tk;
+          }
         }
       }
       if (sorted.length > 2) {
         logWarn(`${tag} 忽略额外轨道 n=${sorted.length - 2}`);
       }
-      const bigTk: string = videoTk.length > 0 ? videoTk : (sorted.length > 0 ? sorted[0] : '');
-      const smallTk: string = audioTk.length > 0 && audioTk !== bigTk ? audioTk :
-        (sorted.length > 1 && sorted[1] !== bigTk ? sorted[1] : '');
+      // 已知 ta 绝不当视频轨、已知 tv 绝不当音频轨（单侧识别时另一轨靠排除+大小）
+      let bigTk: string = videoTk;
+      if (bigTk.length === 0) {
+        for (const tk of sorted) {
+          if (tk !== 'ta') {
+            bigTk = tk;
+            break;
+          }
+        }
+      }
+      let smallTk: string = audioTk.length > 0 && audioTk !== bigTk ? audioTk : '';
+      if (smallTk.length === 0) {
+        for (const tk of sorted) {
+          if (tk !== bigTk && tk !== 'tv') {
+            smallTk = tk;
+            break;
+          }
+        }
+      }
+      logInfo(`${tag} 选轨 video=${bigTk || '-'} audio=${smallTk || '-'} names=${trackKeys.join(',')}`);
       const bigBytes: number = bigTk.length > 0 ? (this.ytSabrTrackBytes.get(bigTk) as number) : 0;
       const smallBytes: number = smallTk.length > 0 ? (this.ytSabrTrackBytes.get(smallTk) as number) : 0;
       const bigPath: string = bigTk.length > 0 ? (this.ytSabrTrackPaths.get(bigTk) as string) : '';
       const smallPath: string = smallTk.length > 0 ? (this.ytSabrTrackPaths.get(smallTk) as string) : '';
       const ctx: common.UIAbilityContext = getContext(this) as common.UIAbilityContext;
       const stamp: number = this.ytSabrRecStart > 0 ? this.ytSabrRecStart : Date.now();
+      retainStamp = stamp;
+      if (bigBytes > 4096 && smallBytes > 4096) {
+        retainVideoPath = bigPath;
+        retainAudioPath = smallPath;
+      }
       // 1) FFmpeg 流复制合成 webm（合法容器，不塞进 MP4）
       let webmPath: string = '';
-      if (bigBytes > 4096 && smallBytes > 4096) {
+      if (bigBytes > 4096 && smallBytes > 4096 && bigPath !== smallPath) {
         webmPath = `${ctx.filesDir}/sabr_${stamp}.merged.webm`;
         this.ytSabrFinalizePaths.add(webmPath);
-        logInfo(`${tag} 双轨合成 merge(${bigTk},${smallTk})->webm`);
-        await MediaConverter.mergeAudioVideo(bigPath, smallPath, webmPath);
+        logInfo(`${tag} 双轨合成 merge(${bigTk}=${bigBytes}B,${smallTk}=${smallBytes}B)->webm`);
+        const merged: boolean = await this.mergeSabrTracks(bigPath, smallPath, webmPath, tag);
+        if (gen !== this.ytSabrGen) {
+          logWarn(`${tag} 合成后代次已过期，放弃本代收尾（不动新一代状态）`);
+          try { fs.unlinkSync(webmPath); } catch (e) { /* 已不存在 */ }
+          return;
+        }
+        if (!merged) {
+          // r762：双序都失败不全丢——保留原始双轨待重试合成，先拿视频轨
+          // （无则大轨）作兜底成品入库并标不完整，任务可点重试补合成。
+          const pickTk: string = videoTk.length > 0 &&
+            (this.ytSabrTrackBytes.get(videoTk) as number) > 4096 ? videoTk : bigTk;
+          webmPath = this.ytSabrTrackPaths.get(pickTk) as string;
+          mergeFallback = true;
+          retained = this.writeSabrPendingMerge(finTargetUrl, titleText, finTaskId,
+            stamp, bigPath, smallPath, recordIncomplete, '');
+          this.ytSabrIncomplete = true;
+          logWarn(`${tag} 双轨合成失败(已试交换序)，兜底保留 ${pickTk} 轨入库` +
+            (retained ? '，原始双轨已保留待重试合成' : '，原始双轨保留失败'));
+        }
       } else if (bigBytes > 4096) {
         webmPath = bigPath; // 单轨本身就是合法 webm，直接用
         logInfo(`${tag} 单轨使用 webm(${bigTk})`);
+        // 缺预期对侧轨（无声或无画）一律标不完整，不冒充完整成品
+        this.ytSabrIncomplete = true;
+        logWarn(`${tag} 仅单轨(${bigTk})，标记不完整`);
       }
       if (webmPath.length === 0) {
         throw new Error('分片不足，无法合成');
@@ -5008,33 +6339,465 @@ export struct ShareParsePanel {
         (titleText.length > 0 ? titleText : 'YouTube视频').substring(0, 80) + finalExt);
       const savedPath: string = await this.sabrRegisterLocalFile(ctx, finalPath, finalName);
       logInfo(`${tag} 已入库 path=${savedPath} ext=${finalExt}`);
+      if (!mergeFallback && !this.ytSabrIncomplete) {
+        // 本次完整合成成功才淘汰旧保留集；不完整成品不销毁可恢复的旧双轨
+        this.clearSabrPendingMerge(finTargetUrl, -1);
+        this.clearSabrCheckpoint(finTargetUrl, -1);
+      } else if (!mergeFallback && this.ytSabrIncomplete) {
+        // r772：不完整成品已入库、轨文件随 cleanup 删除——只清本代检查点清单，
+        // 防清单指向已删轨文件；旧保留集（异 stamp）不动
+        this.clearSabrCheckpoint(finTargetUrl, retainStamp);
+      } else if (mergeFallback && retained) {
+        // 记兜底成品路径，补合成成功后删旧兜底、只留完整版一份
+        const fbOk: boolean = this.writeSabrPendingMerge(finTargetUrl, titleText, finTaskId,
+          retainStamp, retainVideoPath, retainAudioPath, recordIncomplete, savedPath, false);
+        if (!fbOk) {
+          logWarn(`${tag} 兜底成品路径记录失败，补合成后旧兜底需手动删`);
+        }
+      }
       this.cleanupSabrTempFiles(finalPath, savedPath);
       this.settleYtWeb(null,
         new Error(this.ytSabrIncomplete ?
-          `视频未录完整，已保存已录部分：${finalName}（已进下载列表与相册）${this.ytSabrRegisterNote}` :
+          `视频未录完整，已保存已录部分：${finalName}（已进下载列表与相册）` +
+            (mergeFallback ? (retained ?
+              '；双轨合成失败，原始双轨已保留，点重试将先补合成' :
+              '；双轨合成失败，原始双轨保留失败，点重试将重录') : '') +
+            `${this.ytSabrRegisterNote}` :
           `年龄门视频已录制完成并保存：${finalName}（已进下载列表与相册）${this.ytSabrRegisterNote}`),
         'sabr-saved');
     } catch (e) {
       logWarn(`${tag} 合成/入库失败: ${(e as Error).message}`);
+      if (gen !== this.ytSabrGen) {
+        logWarn(`${tag} 代次已过期，跳过共享清理（不动新一代状态）`);
+        return;
+      }
+      // r762：双轨都在就保留原始轨+清单待重试合成，只清中间产物
+      if (retainVideoPath.length > 0 && retainAudioPath.length > 0) {
+        retained = this.writeSabrPendingMerge(finTargetUrl, titleText, finTaskId,
+          retainStamp, retainVideoPath, retainAudioPath, recordIncomplete, '');
+        if (retained) {
+          logWarn(`${tag} 原始双轨已保留待重试合成 v=${retainVideoPath} a=${retainAudioPath}`);
+        }
+      }
       this.cleanupSabrTempFiles('', '');
       if (gen === this.ytSabrGen) {
         this.settleYtWeb(null,
-          new Error(`SABR 录制已完成但保存失败：${(e as Error).message}（日志见 SABR 全片落盘完成）`),
+          new Error(`SABR 录制已完成但保存失败：${(e as Error).message}` +
+            (retained ? '（原始双轨已保留，点重试将先补合成）' : '（点重试将重录）')),
           'sabr-save-error');
       }
     }
   }
 
+  /** r772：录制检查点——双轨就绪后写 pending-merge 清单（incomplete=true），
+   * 进程被杀/重启后点重试先补合成保存已录部分，不再全丢重录。
+   * taskId 异步到达后补写一次；同 stamp|taskId 只写一次防 drain 每轮重写。 */
+  private maybeWriteSabrCheckpoint(): void {
+    if (!this.ytSabrRecording || this.ytSabrFinalizing || this.ytSabrRecStart <= 0) {
+      return;
+    }
+    const vPath: string = this.ytSabrTrackPaths.get('tv') ?? '';
+    const aPath: string = this.ytSabrTrackPaths.get('ta') ?? '';
+    const vBytes: number = this.ytSabrTrackBytes.get('tv') ?? 0;
+    const aBytes: number = this.ytSabrTrackBytes.get('ta') ?? 0;
+    if (vPath.length === 0 || aPath.length === 0 || vBytes <= 4096 || aBytes <= 4096) {
+      return;
+    }
+    const key: string = `${this.ytSabrRecStart}|${this.ytSabrTaskId}`;
+    if (key === this.ytSabrCheckpointKey) {
+      return;
+    }
+    const ok: boolean = this.writeSabrPendingMerge(this.ytTargetUrl, this.ytSabrTitle,
+      this.ytSabrTaskId, this.ytSabrRecStart, vPath, aPath, true, '', false, false,
+      this.sabrCheckpointPath(this.ytTargetUrl));
+    if (ok) {
+      this.ytSabrCheckpointKey = key;
+      logInfo(`ShareParseWeb yt SABR 录制检查点已写 stamp=${this.ytSabrRecStart} v=${vBytes}B a=${aBytes}B（进程中断后重试可补合成已录部分）`);
+    }
+  }
+
+  /** r772：录制检查点清单路径（与 pending-merge 分开，互不淘汰） */
+  private sabrCheckpointPath(watchUrl: string): string {
+    const ctx: common.UIAbilityContext = getContext(this) as common.UIAbilityContext;
+    const id: string = this.sabrWatchId(watchUrl);
+    if (id.length > 0) {
+      return `${ctx.filesDir}/sabr-checkpoint-${id}.json`;
+    }
+    let h: number = 5381;
+    for (let i: number = 0; i < watchUrl.length; i++) {
+      h = ((h << 5) + h + watchUrl.charCodeAt(i)) >>> 0;
+    }
+    return `${ctx.filesDir}/sabr-checkpoint-h${h.toString(16)}.json`;
+  }
+
+  /** r772：读录制检查点并校验轨文件（口径同 pending-merge） */
+  private readSabrCheckpoint(watchUrl: string): SabrPendingMerge | null {
+    try {
+      const p: string = this.sabrCheckpointPath(watchUrl);
+      if (!fs.accessSync(p)) {
+        return null;
+      }
+      const rec: Record<string, Object> =
+        JSON.parse(fs.readTextSync(p)) as Record<string, Object>;
+      const w: Object | undefined = rec['watchUrl'];
+      const v: Object | undefined = rec['videoPath'];
+      const a: Object | undefined = rec['audioPath'];
+      if (typeof w !== 'string' || typeof v !== 'string' || typeof a !== 'string' ||
+        !this.sabrTrackPathOk(v as string) || !this.sabrTrackPathOk(a as string)) {
+        return null;
+      }
+      const idA: string = this.sabrWatchId(w as string);
+      const idB: string = this.sabrWatchId(watchUrl);
+      if ((w as string) !== watchUrl && (idA.length === 0 || idA !== idB)) {
+        return null;
+      }
+      let vOk: boolean = false;
+      let aOk: boolean = false;
+      try { vOk = fs.statSync(v as string).size > 4096; } catch (e) { vOk = false; }
+      try { aOk = fs.statSync(a as string).size > 4096; } catch (e) { aOk = false; }
+      if (!vOk || !aOk) {
+        logWarn(`ShareParseWeb yt SABR 检查点轨文件缺失或过小 v=${vOk} a=${aOk}`);
+        return null;
+      }
+      const t: Object | undefined = rec['title'];
+      const id: Object | undefined = rec['taskId'];
+      const st: Object | undefined = rec['stamp'];
+      return {
+        watchUrl: w as string,
+        title: typeof t === 'string' ? (t as string) : '',
+        taskId: typeof id === 'string' ? (id as string) : '',
+        stamp: typeof st === 'number' ? (st as number) : Date.now(),
+        videoPath: v as string,
+        audioPath: a as string,
+        incomplete: true,
+        fallbackPath: ''
+      };
+    } catch (e) {
+      logWarn(`ShareParseWeb yt SABR 检查点读取失败: ${(e as Error).message}`);
+      return null;
+    }
+  }
+
+  /** r772：只清检查点清单文件（轨文件由调用方清理口径处理），onlyStamp>=0 时同代才清 */
+  private clearSabrCheckpoint(watchUrl: string, onlyStamp: number): void {
+    try {
+      const p: string = this.sabrCheckpointPath(watchUrl);
+      if (!fs.accessSync(p)) {
+        return;
+      }
+      if (onlyStamp >= 0) {
+        const rec: Record<string, Object> =
+          JSON.parse(fs.readTextSync(p)) as Record<string, Object>;
+        const st: Object | undefined = rec['stamp'];
+        if (typeof st !== 'number' || (st as number) !== onlyStamp) {
+          return;
+        }
+      }
+      fs.unlinkSync(p);
+    } catch (e) {
+      logWarn(`ShareParseWeb yt SABR 检查点清理失败: ${(e as Error).message}`);
+    }
+  }
+
+  /** r762：保留双轨清单路径（按视频 id 隔离，filesDir 下跨进程保留） */
+  private sabrPendingMergePath(watchUrl: string): string {
+    const ctx: common.UIAbilityContext = getContext(this) as common.UIAbilityContext;
+    const id: string = this.sabrWatchId(watchUrl);
+    if (id.length > 0) {
+      return `${ctx.filesDir}/sabr-pending-merge-${id}.json`;
+    }
+    let h: number = 5381;
+    for (let i: number = 0; i < watchUrl.length; i++) {
+      h = ((h << 5) + h + watchUrl.charCodeAt(i)) >>> 0;
+    }
+    return `${ctx.filesDir}/sabr-pending-merge-h${h.toString(16)}.json`;
+  }
+
+  /** r762：watch 链接的视频 id（v= 参数），清单匹配容忍 t 等参数差异 */
+  private sabrWatchId(url: string): string {
+    const m: RegExpExecArray | null = /[?&]v=([A-Za-z0-9_-]{6,})/.exec(url);
+    return m !== null ? m[1] : '';
+  }
+
+  /** r762：清单轨路径归属校验（只认本沙箱 sabr_ 轨文件，防坏清单误删） */
+  private sabrTrackPathOk(path: string): boolean {
+    const ctx: common.UIAbilityContext = getContext(this) as common.UIAbilityContext;
+    return path.startsWith(`${ctx.filesDir}/sabr_`) && path.endsWith('.webm') &&
+      path.indexOf('..') < 0;
+  }
+
+  /** r762：只解析本视频清单不校验大小（清理旧轨用） */
+  private readSabrPendingMergeRaw(watchUrl: string): SabrPendingMerge | null {
+    try {
+      const p: string = this.sabrPendingMergePath(watchUrl);
+      if (!fs.accessSync(p)) {
+        return null;
+      }
+      const rec: Record<string, Object> =
+        JSON.parse(fs.readTextSync(p)) as Record<string, Object>;
+      const w: Object | undefined = rec['watchUrl'];
+      const v: Object | undefined = rec['videoPath'];
+      const a: Object | undefined = rec['audioPath'];
+      if (typeof w !== 'string' || typeof v !== 'string' || typeof a !== 'string' ||
+        !this.sabrTrackPathOk(v as string) || !this.sabrTrackPathOk(a as string)) {
+        return null;
+      }
+      const t: Object | undefined = rec['title'];
+      const id: Object | undefined = rec['taskId'];
+      const st: Object | undefined = rec['stamp'];
+      const inc: Object | undefined = rec['incomplete'];
+      const fb: Object | undefined = rec['fallbackPath'];
+      const res: SabrPendingMerge = {
+        watchUrl: w as string,
+        title: typeof t === 'string' ? (t as string) : '',
+        taskId: typeof id === 'string' ? (id as string) : '',
+        stamp: typeof st === 'number' ? (st as number) : Date.now(),
+        videoPath: v as string,
+        audioPath: a as string,
+        incomplete: typeof inc === 'boolean' ? (inc as boolean) : false,
+        fallbackPath: typeof fb === 'string' ? (fb as string) : ''
+      };
+      return res;
+    } catch (e) {
+      logWarn(`ShareParseWeb yt SABR pending-merge 读取失败: ${(e as Error).message}`);
+      return null;
+    }
+  }
+
+  /** r762：读保留双轨清单并校验同链接、轨文件在且够大 */
+  private readSabrPendingMerge(watchUrl: string): SabrPendingMerge | null {
+    const pm: SabrPendingMerge | null = this.readSabrPendingMergeRaw(watchUrl);
+    if (pm === null) {
+      return null;
+    }
+    const idA: string = this.sabrWatchId(pm.watchUrl);
+    const idB: string = this.sabrWatchId(watchUrl);
+    if (pm.watchUrl !== watchUrl && (idA.length === 0 || idA !== idB)) {
+      return null;
+    }
+    let vOk: boolean = false;
+    let aOk: boolean = false;
+    try { vOk = fs.statSync(pm.videoPath).size > 4096; } catch (e) { vOk = false; }
+    try { aOk = fs.statSync(pm.audioPath).size > 4096; } catch (e) { aOk = false; }
+    if (!vOk || !aOk) {
+      logWarn(`ShareParseWeb yt SABR pending-merge 轨文件缺失或过小 v=${vOk} a=${aOk}`);
+      return null;
+    }
+    return pm;
+  }
+
+  /** r762：原子写保留双轨清单（临时文件+rename），先置保留集再写；
+   * 成功返回 true。同视频旧清单异轨文件在新清单落定后才删。 */
+  private writeSabrPendingMerge(watchUrl: string, title: string, taskId: string,
+    stamp: number, videoPath: string, audioPath: string,
+    incomplete: boolean, fallbackPath: string, rollbackOnFail: boolean = true,
+    markKeep: boolean = true, destOverride: string = ''): boolean {
+    // r772：录制检查点 markKeep=false——录制中不置保留集，finalize 清理口径不变；
+    // 进程被杀时清单+轨文件都在，重试点重试走补合成保存已录部分
+    if (markKeep) {
+      this.ytSabrKeepTracks = true;
+      this.ytSabrKeepTrackPaths = new Set<string>([videoPath, audioPath]);
+    }
+    try {
+      // r772：检查点独立文件，不淘汰同视频上一代保留双轨（GPT P1）
+      const old: SabrPendingMerge | null = destOverride.length > 0 ? null :
+        this.readSabrPendingMergeRaw(watchUrl);
+      const rec: Record<string, Object> = {
+        'watchUrl': watchUrl,
+        'title': title,
+        'taskId': taskId,
+        'stamp': stamp,
+        'videoPath': videoPath,
+        'audioPath': audioPath,
+        'incomplete': incomplete,
+        'fallbackPath': fallbackPath
+      };
+      const dest: string = destOverride.length > 0 ? destOverride : this.sabrPendingMergePath(watchUrl);
+      const tmp: string = `${dest}.tmp`;
+      const fd: number = fs.openSync(tmp,
+        fs.OpenMode.READ_WRITE | fs.OpenMode.CREATE | fs.OpenMode.TRUNC).fd;
+      try {
+        writeTextFully(fd, JSON.stringify(rec));
+      } finally {
+        fs.closeSync(fd);
+      }
+      fs.renameSync(tmp, dest);
+      if (old !== null) {
+        const olds: string[] = [old.videoPath, old.audioPath];
+        for (const op of olds) {
+          if (op !== videoPath && op !== audioPath) {
+            try { fs.unlinkSync(op); } catch (e) { /* 已不存在 */ }
+          }
+        }
+      }
+      logInfo(`ShareParseWeb yt SABR pending-merge 已记录 v=${videoPath} a=${audioPath}`);
+      return true;
+    } catch (e) {
+      logWarn(`ShareParseWeb yt SABR pending-merge 写入失败: ${(e as Error).message}`);
+      if (rollbackOnFail && markKeep) {
+        // 无有效清单就不保留轨文件（防无引用孤儿占盘），提示口径与此一致
+        this.ytSabrKeepTracks = false;
+        this.ytSabrKeepTrackPaths.clear();
+      }
+      return false;
+    }
+  }
+
+  /** r762：只清本视频清单；清单轨不在本次轨表内的一并删（旧保留轨） */
+  private clearSabrPendingMerge(watchUrl: string, onlyStamp: number): void {
+    try {
+      const pm: SabrPendingMerge | null = this.readSabrPendingMergeRaw(watchUrl);
+      if (onlyStamp >= 0 && (pm === null || pm.stamp !== onlyStamp)) {
+        logWarn('ShareParseWeb yt SABR pending-merge 清单已变更，跳过清理');
+        return;
+      }
+      const p: string = this.sabrPendingMergePath(watchUrl);
+      if (fs.accessSync(p)) {
+        fs.unlinkSync(p);
+      }
+      if (pm !== null) {
+        const cur: Set<string> = new Set<string>(Array.from(this.ytSabrTrackPaths.values()));
+        const olds: string[] = [pm.videoPath, pm.audioPath];
+        for (const op of olds) {
+          if (!cur.has(op)) {
+            try { fs.unlinkSync(op); } catch (e) { /* 已不存在 */ }
+          }
+        }
+        if (pm.fallbackPath.length > 0 && pm.fallbackPath.indexOf('..') < 0) {
+          try { fs.unlinkSync(pm.fallbackPath); } catch (e) { /* 已不存在 */ }
+        }
+      }
+    } catch (e) {
+      logWarn(`ShareParseWeb yt SABR pending-merge 清理失败: ${(e as Error).message}`);
+    }
+  }
+
+  /** r762：双序 merge（先 video,audio 再交换；打开阶段失败很快），成功且输出够大返回 true */
+  private async mergeSabrTracks(videoPath: string, audioPath: string,
+    outPath: string, tag: string): Promise<boolean> {
+    const orders: string[][] = [[videoPath, audioPath], [audioPath, videoPath]];
+    for (let i: number = 0; i < orders.length; i++) {
+      try {
+        if (fs.accessSync(outPath)) {
+          fs.unlinkSync(outPath);
+        }
+      } catch (de) {
+        logWarn(`${tag} 清理 merge 半成品失败: ${(de as Error).message}`);
+      }
+      try {
+        logInfo(`${tag} merge#${i + 1}(${i === 0 ? 'video,audio' : 'audio,video'}) 开始`);
+        await MediaConverter.mergeAudioVideo(orders[i][0], orders[i][1], outPath);
+        let sz: number = 0;
+        try { sz = fs.statSync(outPath).size; } catch (e) { sz = 0; }
+        if (sz > 4096) {
+          logInfo(`${tag} merge#${i + 1} 成功 size=${sz}B magic=${this.readHeadHex(outPath, 8)}`);
+          return true;
+        }
+        logWarn(`${tag} merge#${i + 1} 输出过小 ${sz}B`);
+      } catch (me) {
+        logWarn(`${tag} merge#${i + 1} 失败: ${(me as Error).message}`);
+      }
+    }
+    return false;
+  }
+
+  /** r762：仅用保留双轨补合成+转码+入库；成功 settle 并返回 true，失败保留轨返回 false。
+   * 代次过期时只清自己捕获的局部临时文件，绝不动共享状态/新一代文件。 */
+  private async tryResumeSabrPendingMerge(pm: SabrPendingMerge, gen: number): Promise<boolean> {
+    const tag: string = 'ShareParseWeb yt SABR';
+    const ctx: common.UIAbilityContext = getContext(this) as common.UIAbilityContext;
+    let vBytes: number = 0;
+    let aBytes: number = 0;
+    try { vBytes = fs.statSync(pm.videoPath).size; } catch (e) { vBytes = 0; }
+    try { aBytes = fs.statSync(pm.audioPath).size; } catch (e) { aBytes = 0; }
+    const webmPath: string = `${ctx.filesDir}/sabr_${pm.stamp}.resume${gen}.webm`;
+    const mp4Path: string = `${ctx.filesDir}/sabr_${pm.stamp}.resume${gen}.mp4`;
+    const ownTemps: string[] = [webmPath, mp4Path];
+    const cleanOwn: () => void = (): void => {
+      for (const tp of ownTemps) {
+        try { fs.unlinkSync(tp); } catch (e) { /* 已不存在 */ }
+      }
+    };
+    logInfo(`${tag} pending-merge 补合成 v=${vBytes}B a=${aBytes}B`);
+    const ok: boolean = await this.mergeSabrTracks(pm.videoPath, pm.audioPath, webmPath, tag);
+    if (!ok || gen !== this.ytExtractGen) {
+      if (!ok) {
+        logWarn(`${tag} pending-merge 补合成仍失败，落回重录（轨文件保留）`);
+      }
+      cleanOwn();
+      return false;
+    }
+    let finalPath: string = webmPath;
+    let finalExt: string = '.webm';
+    try {
+      logInfo(`${tag} pending-merge 系统重编码开始 webm->H264/AAC`);
+      await MediaConverter.transcodeToH264Aac(webmPath, mp4Path);
+      let mp4Size: number = 0;
+      try { mp4Size = fs.statSync(mp4Path).size; } catch (e) { mp4Size = 0; }
+      if (mp4Size > 4096) {
+        finalPath = mp4Path;
+        finalExt = '.mp4';
+      }
+    } catch (te) {
+      logWarn(`${tag} pending-merge 转码失败，保留 webm: ${(te as Error).message}`);
+    }
+    if (gen !== this.ytExtractGen) {
+      cleanOwn();
+      return false;
+    }
+    const baseTitle: string = pm.title.length > 0 ? pm.title : 'YouTube视频';
+    const finalName: string = sanitizeFileName(baseTitle.substring(0, 80) + finalExt);
+    this.ytSabrIncomplete = pm.incomplete;
+    try {
+      const savedPath: string = await this.sabrRegisterLocalFile(ctx, finalPath, finalName);
+      logInfo(`${tag} pending-merge 入库成功 path=${savedPath} ext=${finalExt}`);
+      // 删保留轨+旧兜底成品，只留完整版一份；清单按本视频清
+      const olds: string[] = [pm.videoPath, pm.audioPath];
+      for (const op of olds) {
+        try { fs.unlinkSync(op); } catch (e) { /* 已不存在 */ }
+      }
+      if (pm.fallbackPath.length > 0 && pm.fallbackPath !== savedPath) {
+        try {
+          fs.unlinkSync(pm.fallbackPath);
+          logInfo(`${tag} pending-merge 已删旧兜底成品 ${pm.fallbackPath}`);
+        } catch (e) { /* 已不存在 */ }
+      }
+      this.clearSabrPendingMerge(pm.watchUrl, pm.stamp);
+      this.clearSabrCheckpoint(pm.watchUrl, pm.stamp);
+      cleanOwn();
+      if (gen !== this.ytExtractGen) {
+        return true;
+      }
+      this.ytSabrKeepTracks = false;
+      this.ytSabrKeepTrackPaths.clear();
+      this.ytSabrResuming = false;
+      this.settleYtWeb(null,
+        new Error((pm.incomplete ? '此前保留的双轨已补合成（录制本身不完整）并保存：' :
+          '此前保留的双轨已补合成并保存：') + `${finalName}（已进下载列表与相册）${this.ytSabrRegisterNote}`),
+        'sabr-saved');
+      return true;
+    } catch (e) {
+      logWarn(`${tag} pending-merge 入库失败: ${(e as Error).message}（轨文件保留）`);
+      cleanOwn();
+      return false;
+    }
+  }
+
+
   /** 清理 SABR 沙箱临时轨/中间产物，保留已入库成品一份（593修复 4236） */
   private cleanupSabrTempFiles(keepSrc: string, savedPath: string): void {
     const paths: Set<string> = new Set<string>();
     this.ytSabrTrackPaths.forEach((path: string) => {
-      paths.add(path);
+      // 只保护清单明确引用的保留轨，其余轨照常清（防额外轨孤儿）
+      if (!(this.ytSabrKeepTracks && this.ytSabrKeepTrackPaths.has(path))) {
+        paths.add(path);
+      }
     });
     this.ytSabrFinalizePaths.forEach((path: string) => {
       paths.add(path);
     });
-    if (keepSrc.length > 0 && keepSrc !== savedPath) {
+    if (keepSrc.length > 0 && keepSrc !== savedPath &&
+      !(this.ytSabrKeepTracks && this.ytSabrKeepTrackPaths.has(keepSrc))) {
       paths.add(keepSrc);
     }
     paths.forEach((path: string) => {
@@ -5072,9 +6835,9 @@ export struct ShareParsePanel {
     for (let seq: number = 0; seq < 1000; seq++) {
       destName = seq === 0 ? fileName : `${stem} (${seq})${ext}`;
       dest = `${dir}/${destName}`;
-      try {
-        fs.accessSync(dest);
-      } catch (e) {
+      // r757：fs.accessSync 返回 boolean 不抛错，旧 try/catch 永不 break，
+      // 序号一路涨到 999 抛「序号已耗尽」，合成成品入库必失败
+      if (!fs.accessSync(dest)) {
         break;
       }
       if (seq === 999) {
@@ -5111,8 +6874,13 @@ export struct ShareParsePanel {
     try {
       let size: number = 0;
       try { size = fs.statSync(dest).size; } catch (e) { size = 0; }
-      await DownloadEngine.getInstance().registerLocalCompleted(
-        'youtube-sabr://' + this.ytTargetUrl, destName, dest, size);
+      if (this.ytSabrTaskId.length > 0) {
+        await DownloadEngine.getInstance().completeExternalTask(
+          this.ytSabrTaskId, destName, dest, size, this.ytSabrIncomplete);
+      } else {
+        await DownloadEngine.getInstance().registerLocalCompleted(
+          'youtube-sabr://' + this.ytTargetUrl, destName, dest, size);
+      }
     } catch (e) {
       logWarn(`ShareParseWeb yt SABR 登记下载任务失败: ${(e as Error).message}`);
       this.ytSabrRegisterNote += '（下载列表登记失败，文件在下载目录）';
@@ -5839,7 +7607,11 @@ export struct ShareParsePanel {
                     !ShareParser.sameDouyinMediaUrl(cleanSrc, musicUrl);
                   const liveDur: boolean = (data.videoDurSec > 0 && data.videoDurSec <= 8) ||
                     (data.routerVideoDurMs > 0 && data.routerVideoDurMs <= 10000);
-                  if (!isLiveDup && (knownBgmDistinct || data.liveHint || liveDur)) {
+                  const singleImageStream: boolean =
+                    (data.imagesAll.length === 1 || data.images.length === 1 ||
+                      data.routerImages.length === 1) &&
+                    !(data.videoDurSec > 8) && !(data.routerVideoDurMs > 10000);
+                  if (!isLiveDup && (knownBgmDistinct || data.liveHint || liveDur || singleImageStream)) {
                     mixedVideoUrl = cleanSrc;
                     logInfo(`ShareParse live-photo stream classified video ` +
                       `hint=${data.liveHint ? 1 : 0} vdur=${data.videoDurSec} ` +
@@ -5915,9 +7687,17 @@ export struct ShareParsePanel {
             }
           }
           if (rResult !== null) {
-            this.webCleanApiDone = true;
             spAppendDouyinMixed(rResult, mixedVideoUrl, musicUrl, data.routerMusicTitle);
-            rResult.candidates = spDedupeCandidates(spExpandLiveCandidates(rResult.candidates));
+            // r775：路由路径此前绕过 finalize（101 重复视频漏删真因之一），统一走定稿
+            rResult.candidates = spFinalizeDouyinCandidates(rResult.candidates);
+            // r775 单张实况：路由只出 1 张静图、无实况视频时不标记 cleanapi
+            // 已跑，让 settle 走 cleanapi 补实况地址展开图+视频
+            const singleNoLive: boolean = rResult.candidates.length === 1 &&
+              rResult.candidates[0].kind === 'image' && !rResult.candidates[0].isLive;
+            this.webCleanApiDone = !singleNoLive;
+            if (singleNoLive) {
+              logInfo('ShareParse live-photo single router image, cleanapi补实况');
+            }
             logWarn(`抖音页面解析成功(桌面路由图文): ${rResult.title}，共 ${rResult.candidates.length} 个资源`);
             this.settleDouyinWeb(rResult, null, spDouyinSettleReason(rResult));
             return;
@@ -6303,11 +8083,12 @@ export struct ShareParsePanel {
             // 读不到错误详情就等超时收尾
           }
         })
+      if (!this.hostOnly) {
       Column({ space: 8 }) {
         // r439：紧凑居中弹窗形态——标题在顶、输入框紧随其后、动作钮行内
         // 收尾（撤 r435–r437 的整页式 Blank 锚定/居中，见结构体头注）。
         if (!this.embedded) {
-          Text('解析分享链接').fontSize(18).fontWeight(FontWeight.Bold).fontColor(Theme.text())
+          Text('解析分享链接').fontSize(18).fontWeight(FontWeight.Bold).fontColor(Theme.text()).width('100%').textAlign(TextAlign.Start)
           TextInput({ placeholder: '粘贴分享链接或整段分享文案', text: this.localText, controller: this.parseInputController })
           .id('shareParseInput')
           // 打开自动获焦弹输入法；autoParse 入口马上自动解析并收键盘，不先弹免闪
@@ -6328,20 +8109,51 @@ export struct ShareParsePanel {
         // 与原栏内钮逐项一致（忙碌态文案/禁用、空输入 toast、onParse
         // 成功自关、失败复位忙碌态）。r439：钮回到输入框正下方的行内位
         // （撤 r435 起的 Blank 页底锚定）。
-        Button(this.parsing ? '解析中…（点按取消）' : '解析')
-          .focusable(false)
-          .border({ width: 1, color: Theme.controlBorder() })
-          .systemMaterial(Theme.material())
-          .width('100%').height(56).borderRadius(28)
-          .fontSize(15)
-          .backgroundColor(Theme.glass()).backgroundBlurStyle(BlurStyle.Thin)
-          .fontColor($r('sys.color.font_primary'))
-          .onClick(() => {
-            this.submitParse();
-          })
+        // r771：开始解析后只显示取消按钮（无解析中/录制进度文案钮），
+        // 点取消停解析并关窗；未解析时取消+解析双胶囊同款黑字白底
+        if (this.parsing) {
+          Button('取消')
+            .focusable(false)
+            .border({ width: 1, color: Theme.controlBorder() })
+            .systemMaterial(Theme.material())
+            .width('100%').height(48).borderRadius(24)
+            .fontSize(15)
+            .backgroundColor(Theme.glass()).backgroundBlurStyle(BlurStyle.Thin)
+            .fontColor(Theme.text())
+            .onClick(() => {
+              this.submitParse();
+              this.onCancelRequest();
+            })
+        } else {
+          Row({ space: 12 }) {
+            Button('取消')
+              .focusable(false)
+              .border({ width: 1, color: Theme.controlBorder() })
+              .systemMaterial(Theme.material())
+              .layoutWeight(1).height(48).borderRadius(24)
+              .fontSize(15)
+              .backgroundColor(Theme.glass()).backgroundBlurStyle(BlurStyle.Thin)
+              .fontColor(Theme.text())
+              .onClick(() => {
+                this.onCancelRequest();
+              })
+            Button('解析')
+              .focusable(false)
+              .border({ width: 1, color: Theme.controlBorder() })
+              .systemMaterial(Theme.material())
+              .layoutWeight(1).height(48).borderRadius(24)
+              .fontSize(15)
+              .backgroundColor(Theme.glass()).backgroundBlurStyle(BlurStyle.Thin)
+              .fontColor(Theme.text())
+              .onClick(() => {
+                this.submitParse();
+              })
+          }.width('100%')
+        }
       }
       .padding(this.embedded ? 0 : 16)
       .width('100%')
+      }
     }
     .width('100%')
     // r439：撤根 height('100%') 与 r435 不透明卡面底——弹窗回到按表单
@@ -6363,7 +8175,9 @@ export struct ShareParseDialog {
   registerWebExtractor: (fn: (url: string) => Promise<ShareParseResult>) => void = () => {};
   registerXhsWebExtractor: (fn: (url: string) => Promise<ShareParseResult>) => void = () => {};
   registerTwWebExtractor: (fn: (url: string) => Promise<ShareParseResult>) => void = () => {};
-  registerYtWebExtractor: (fn: (url: string) => Promise<ShareParseResult>) => void = () => {};
+  registerYtWebExtractor: (fn: (url: string, quality?: number, estSize?: number) => Promise<ShareParseResult>) => void = () => {};
+  /** r772：点取消通知宿主作废解析代次 */
+  onCancelParse: () => void = () => {};
   onDismiss: () => void = () => {};
 
   build() {
@@ -6375,6 +8189,10 @@ export struct ShareParseDialog {
       registerXhsWebExtractor: this.registerXhsWebExtractor,
       registerTwWebExtractor: this.registerTwWebExtractor,
       registerYtWebExtractor: this.registerYtWebExtractor,
+      onCancelRequest: () => {
+        this.onCancelParse();
+        this.controller?.close();
+      },
       onRequestClose: () => {
         this.controller?.close();
       },
@@ -6407,6 +8225,8 @@ export struct ShareResultPanel {
   onRequestClose: () => void = () => {};
   /** 嵌入新建下载弹窗时去掉自身内边距（宿主已留边距） */
   embedded: boolean = false;
+  /** r781：加号流程候选保留取消钮；浏览器抓取入口非加号不显示 */
+  showCancel: boolean = false;
   result: ShareParseResult = new ShareParseResult();
   /** 同步派发单个候选的下载（建任务在后台完成）；返回 true 表示已派发 */
   onDownloadOne: (index: number) => boolean = (index: number): boolean => false;
@@ -6433,45 +8253,77 @@ export struct ShareResultPanel {
   @State probedSizes: number[] = [];
   @State sizeProbeDone: boolean[] = [];
   private dialogAlive: boolean = false;
+  /** r767：展开钮点击时间戳，行点击据此防冒泡误切换选中 */
+  private twExpandTapAt: number = 0;
 
   aboutToAppear(): void {
+    // r774：抖音/小红书候选不含背景音乐组（解析侧已不交付，此处兜底过滤）
+    if (this.result.platform === '抖音' || this.result.platform === '小红书') {
+      this.result.candidates = this.result.candidates.filter(
+        (c: ShareCandidate) => !(c.kind === 'audio' && c.label === '背景音乐'));
+    }
+    // r775 用户定：全实况时静态组那个与视频1同声的重复视频直接删除——
+    // 解析侧判重有路径绕过（路由 webCleanApiDone 跳过 finalize、DOM 时
+    // live 标记未齐），面板入口强制兜底：有实况行且无非实况图片时，
+    // 非实况 video 候选一律删（真混合有静态图时不删独立主视频）。
+    // 删后静态组无图，staticIndices 为空整组不渲染，总数 2N。
+    if (this.result.platform === '抖音') {
+      let hasLive: boolean = false;
+      let hasStaticImage: boolean = false;
+      for (const c of this.result.candidates) {
+        if (c.isLive || c.liveVideoUrl.length > 0) {
+          hasLive = true;
+        }
+        if (c.kind === 'image' && !c.isLive && c.liveVideoUrl.length === 0) {
+          hasStaticImage = true;
+        }
+      }
+      if (hasLive && !hasStaticImage) {
+        const before: number = this.result.candidates.length;
+        this.result.candidates = this.result.candidates.filter(
+          (c: ShareCandidate) => !(c.kind === 'video' && !c.isLive));
+        if (this.result.candidates.length !== before) {
+          logInfo(`ShareParse live-photo panel drop extra video ${before}->${this.result.candidates.length}`);
+        }
+      }
+    }
     const flags: boolean[] = [];
     for (const c of this.result.candidates) {
       flags.push(false);
     }
     this.added = flags;
     this.ensureTwGroupCache();
-    if (this.defaultSelectedIndices.length > 0) {
-      this.selected = this.defaultSelectedIndices.filter(
-        (i: number) => i >= 0 && i < this.result.candidates.length);
-    } else if (this.twGrouped()) {
-      const picked: number[] = [];
-      for (let i: number = 0; i < this.result.candidates.length; i++) {
-        if (this.twIsDefaultRow(i)) {
-          picked.push(i);
-        }
-      }
-      this.selected = picked;
-    } else {
-      const picked: number[] = [];
-      for (let i: number = 0; i < this.result.candidates.length; i++) {
-        picked.push(i);
-      }
-      this.selected = picked;
-    }
+    // r766：多选候选默认全不选（用户定，不再自动全选/默认集合）；单候选默认选它
+    this.selected = this.result.candidates.length === 1 ? [0] : [];
     this.dialogAlive = true;
     const sizes: number[] = [];
     const done: boolean[] = [];
-    for (const c of this.result.candidates) {
-      sizes.push(c.sizeBytes > 0 ? c.sizeBytes : 0);
-      done.push(c.sizeBytes > 0);
+    for (let i: number = 0; i < this.result.candidates.length; i++) {
+      const c: ShareCandidate = this.result.candidates[i];
+      // r794：可直链探测的估算大小不先展示（推特码率×时长估算
+      // 217.9MB、探到真实 69.9MB 跳变）；探明前标获取中、探不到
+      // 标待确认。精确大小（clen/Content-Length）与不可探的录制
+      // 预估/HLS 估算照常展示。
+      const hideEstimate: boolean = c.sizeEstimated && this.candidateProbeable(i);
+      sizes.push(hideEstimate ? 0 : (c.sizeBytes > 0 ? c.sizeBytes : 0));
+      done.push(!this.candidateProbeable(i));
     }
     this.probedSizes = sizes;
     this.sizeProbeDone = done;
     this.probeCandidateSizes();
   }
 
-  /** 候选大小文案：已知/估算标大小，探测中/探不到不裸奔未知 */
+  /** r794：该候选能否直链探测真实大小（与 probeCandidateSizes 入队口径一致） */
+  private candidateProbeable(i: number): boolean {
+    const c: ShareCandidate = this.result.candidates[i];
+    const pathOnly: string = c.url.split('#')[0].split('?')[0].toLowerCase();
+    const nameOnly: string = c.fileName.toLowerCase();
+    return c.url.startsWith('http') &&
+      !pathOnly.endsWith('.m3u8') && !pathOnly.endsWith('.mpd') &&
+      !nameOnly.endsWith('.m3u8') && !nameOnly.endsWith('.mpd');
+  }
+
+  /** 候选大小文案：精确/不可探估算标大小，可探估算探明前不露虚高值 */
   private candidateSizeText(i: number): string {
     const c: ShareCandidate = this.result.candidates[i];
     const size: number = i < this.probedSizes.length ? this.probedSizes[i] : c.sizeBytes;
@@ -6494,9 +8346,9 @@ export struct ShareResultPanel {
     const pending: number[] = [];
     for (let i: number = 0; i < this.result.candidates.length; i++) {
       const c: ShareCandidate = this.result.candidates[i];
-      const pathOnly: string = c.url.split('#')[0].split('?')[0].toLowerCase();
-      if (c.sizeBytes <= 0 && c.url.startsWith('http') &&
-        !pathOnly.endsWith('.m3u8') && !pathOnly.endsWith('.mpd')) {
+      if ((c.sizeBytes <= 0 || c.sizeEstimated ||
+        c.kind === 'video' || c.kind === 'audio') &&
+        this.candidateProbeable(i)) {
         pending.push(i);
       }
     }
@@ -6534,8 +8386,21 @@ export struct ShareResultPanel {
           return;
         }
         if (probe.estimatedBytes > 0) {
+          // r787：探到的是直链文件本身（YouTube 分离流=视频单轨），
+          // 显示/写回须叠加分离音频轨大小才是成品总大小；写回候选
+          // 使派发 knownSize 与弹窗同源（抖音/小红书/推特实测值不再
+          // 只停在 probedSizes）。无音频成分时实测即精确、去「约」；
+          // 有音频时保留原估算标记（音频成分可能为估算，不冒充精确）。
+          const total: number = probe.estimatedBytes + Math.max(0, c.audioSizeBytes);
+          c.sizeBytes = total;
+          if (c.audioUrl.length === 0 && c.audioSizeBytes <= 0) {
+            c.sizeEstimated = false;
+          } else if (c.audioUrl.length > 0 && c.audioSizeBytes <= 0) {
+            // 有分离音频但大小未知：成品大小仍是估算，不去「约」
+            c.sizeEstimated = true;
+          }
           const nextSizes: number[] = this.probedSizes.slice();
-          nextSizes[i] = probe.estimatedBytes;
+          nextSizes[i] = total;
           this.probedSizes = nextSizes;
         }
         const nextDone: boolean[] = this.sizeProbeDone.slice();
@@ -6546,13 +8411,14 @@ export struct ShareResultPanel {
   }
 
   /** 候选标签列：主行分辨率/档位优先不被按钮挤没，副行标大小；
-   * secondary（推特分组低档位行）只弱化字重/颜色，左边缘与主行对齐不缩进 */
+   * r794：展开的低档位行与主行同字重同色，不灰显（用户反馈灰色
+   * 像不可选）；secondary 参数保留调用口径、不再弱化 */
   @Builder
   private candidateLabel(i: number, secondary: boolean = false) {
     Column({ space: 2 }) {
       Text(this.result.candidates[i].label).fontSize(15).lineHeight(20)
-        .fontWeight(secondary ? FontWeight.Normal : FontWeight.Medium)
-        .fontColor(secondary ? Theme.muted() : Theme.text())
+        .fontWeight(FontWeight.Medium)
+        .fontColor(Theme.text())
         .maxLines(1).textOverflow({ overflow: TextOverflow.Ellipsis }).width('100%')
       Text(this.candidateSizeText(i)).fontSize(12).lineHeight(16).fontColor(Theme.muted())
         .maxLines(1).textOverflow({ overflow: TextOverflow.Ellipsis }).width('100%')
@@ -6573,7 +8439,7 @@ export struct ShareResultPanel {
     this.twGroupSizes.clear();
     this.twGroupHiddenSizes.clear();
     this.twHasGroups = false;
-    if (this.result.platform !== '推特') {
+    if (this.result.platform !== '推特' && this.result.platform !== 'YouTube') {
       return;
     }
     const groupTop: Map<number, number> = new Map<number, number>();
@@ -6666,63 +8532,109 @@ export struct ShareResultPanel {
     }
   }
 
-  @Builder
-  private candidateSelectButton(i: number) {
-    Button(this.selected.includes(i) ? '✓ 已选' : '选择')
-      .border({ width: 1, color: Theme.controlBorder() })
-      .systemMaterial(Theme.material()).padding({ left: 10, right: 10 })
-      .height(34).borderRadius(17).fontSize(14).flexShrink(0)
-      .backgroundColor(this.selected.includes(i) ? 'rgba(0,122,255,0.14)' : Theme.glass())
-      .backgroundBlurStyle(BlurStyle.Thin)
-      .fontColor(this.selected.includes(i) ? '#007AFF' : $r('sys.color.font_primary'))
-      .onClick(() => {
-        this.toggleCandidate(i);
-      })
+  /** r773：候选缩略图源——自身封面优先，视频无封面时取相邻图片候选（实况配对/封面图） */
+  private candidateThumbSrc(i: number): string {
+    const c: ShareCandidate = this.result.candidates[i];
+    if (c.kind === 'image') {
+      return c.url;
+    }
+    if (c.thumbnailUrl.length > 0) {
+      return c.thumbnailUrl;
+    }
+    if (c.recordWatchUrl.length > 0) {
+      const m: RegExpMatchArray | null = c.recordWatchUrl.match(/[?&]v=([A-Za-z0-9_-]{6,})/);
+      if (m !== null) {
+        return `https://i.ytimg.com/vi/${m[1]}/hqdefault.jpg`;
+      }
+    }
+    if (c.kind === 'video') {
+      const prev: number = i - 1;
+      const next: number = i + 1;
+      if (prev >= 0 && this.result.candidates[prev].kind === 'image') {
+        return this.result.candidates[prev].url;
+      }
+      if (next < this.result.candidates.length && this.result.candidates[next].kind === 'image') {
+        return this.result.candidates[next].url;
+      }
+    }
+    return '';
   }
 
+  /** r773：统一 44x44 缩略图槽（视频封面/图片真图，探不到官方图标占位同尺寸），
+   * 所有候选行标题左对齐同一竖线 */
   @Builder
-  private candidateDownloadActions() {
-    Row({ space: 8 }) {
+  private candidateThumb(i: number) {
+    Stack() {
+      if (this.candidateThumbSrc(i).length > 0) {
+        Image(this.candidateThumbSrc(i)).width(44).height(44).borderRadius(8)
+          .objectFit(ImageFit.Cover)
+      } else {
+        SymbolGlyph(this.result.candidates[i].kind === 'audio' ?
+          $r('sys.symbol.music_note_list') :
+          (this.result.candidates[i].kind === 'image' ? $r('sys.symbol.picture_fill') :
+            $r('sys.symbol.video_fill')))
+          .fontSize(24).fontColor(['#007AFF'])
+      }
+    }.width(44).height(44).borderRadius(8).flexShrink(0)
+    .backgroundColor('rgba(128,128,128,0.12)')
+    .alignContent(Alignment.Center)
+  }
+
+  /** r773：尾部右端勾选圆（整行点击切换，读 this.selected 保刷新，未选空心圆） */
+  @Builder
+  private candidateCheck(i: number) {
+    SymbolGlyph(this.selected.includes(i) ? $r('sys.symbol.checkmark_circle_fill') :
+      $r('sys.symbol.circle'))
+      .fontSize(24)
+      .fontColor([this.selected.includes(i) ? '#007AFF' : Theme.muted()])
+      .flexShrink(0)
+  }
+
+  /** r768：副行 已选x/y 左 + 全选/全不选胶囊右（图二同款，删全部下载文字链，
+   * 全选+开始下载等价；录制多选派发只录首选档语义在调用方不变） */
+  @Builder
+  private candidateSubRow() {
+    Row({ space: 12 }) {
+      Text(`已选 ${this.selected.length} / ${this.result.candidates.length}`)
+        .fontSize(13).fontColor(Theme.muted()).layoutWeight(1)
       Button(this.isAllCandidatesSelected() ? '全不选' : '全选')
         .border({ width: 1, color: Theme.controlBorder() })
-        .systemMaterial(Theme.material()).padding({ left: 14, right: 14 })
+        .systemMaterial(Theme.material()).padding({ left: 16, right: 16 })
         .height(36).borderRadius(18).fontSize(14)
         .backgroundColor(Theme.glass()).backgroundBlurStyle(BlurStyle.Thin)
-        .fontColor($r('sys.color.font_primary'))
-        .onClick(() => {
-          this.toggleAllCandidates();
-        })
-      Button(`下载所选（${this.selected.length}）`)
+        .fontColor(Theme.text()).focusable(false)
+        .onClick(() => { this.toggleAllCandidates(); })
+    }.width('100%').padding({ right: 32 })
+  }
+
+  /** r767：底部取消+开始下载(N)胶囊 */
+  @Builder
+  private candidateBottomBar() {
+    Row({ space: 12 }) {
+      if (this.showCancel) {
+        Button('取消')
+          .border({ width: 1, color: Theme.controlBorder() })
+          .systemMaterial(Theme.material()).layoutWeight(1).height(48).borderRadius(24).fontSize(15)
+          .backgroundColor(Theme.glass()).backgroundBlurStyle(BlurStyle.Thin)
+          .fontColor(Theme.text()).focusable(false)
+          .onClick(() => {
+            this.onRequestClose();
+          })
+      }
+      Button('下载')
         .border({ width: 1, color: Theme.controlBorder() })
-        .systemMaterial(Theme.material()).padding({ left: 14, right: 14 })
-        .height(36).borderRadius(18).fontSize(14)
+        .systemMaterial(Theme.material()).layoutWeight(1).height(48).borderRadius(24).fontSize(15)
         .backgroundColor(Theme.glass()).backgroundBlurStyle(BlurStyle.Thin)
-        .fontColor($r('sys.color.font_primary'))
-        .enabled(this.hasSelectedCandidate())
+        // r771：取消勾选也不变灰，与取消同款黑字白底；未选点按提示先勾选
+        .fontColor(Theme.text()).focusable(false)
         .onClick(() => {
+          if (this.selected.length === 0) {
+            promptAction.showToast({ message: '请先勾选' });
+            return;
+          }
           this.downloadSelectedCandidates();
         })
-      Button('全部下载').border({ width: 1, color: Theme.controlBorder() })
-        .systemMaterial(Theme.material()).padding({ left: 14, right: 14 })
-        .height(36).borderRadius(18).fontSize(14)
-        .backgroundColor(Theme.glass()).backgroundBlurStyle(BlurStyle.Thin)
-        .fontColor($r('sys.color.font_primary'))
-        .onClick(() => {
-          const oks: boolean[] = this.onDownloadAll();
-          const next: boolean[] = this.added.slice();
-          let anyOk: boolean = false;
-          for (let i: number = 0; i < next.length && i < oks.length; i++) {
-            if (oks[i]) {
-              next[i] = true;
-              anyOk = true;
-            }
-          }
-          this.added = next;
-          if (anyOk) {
-            this.onRequestClose();
-          }
-        })
-    }
+    }.width('100%').margin({ top: 4 })
   }
 
   aboutToDisappear(): void {
@@ -6744,7 +8656,21 @@ export struct ShareResultPanel {
   private staticIndices(): number[] {
     const out: number[] = [];
     for (let i: number = 0; i < this.result.candidates.length; i++) {
-      if (!this.result.candidates[i].isLive) {
+      const c: ShareCandidate = this.result.candidates[i];
+      // r774：静态图片组只放图片，视频/音频不混入
+      if (!c.isLive && c.kind === 'image') {
+        out.push(i);
+      }
+    }
+    return out;
+  }
+
+  /** r774：非实况视频/音频区（真混合独立视频不丢行，也不进静态组） */
+  private otherIndices(): number[] {
+    const out: number[] = [];
+    for (let i: number = 0; i < this.result.candidates.length; i++) {
+      const c: ShareCandidate = this.result.candidates[i];
+      if (!c.isLive && c.kind !== 'image') {
         out.push(i);
       }
     }
@@ -6766,31 +8692,15 @@ export struct ShareResultPanel {
   @Builder
   candidateRow(i: number) {
     Row({ space: 8 }) {
-      // r621：图集弹窗预览——图片候选行首显缩略图（单张/全部下载按钮不变）
-      if (this.result.candidates[i].kind === 'image') {
-        Image(this.result.candidates[i].url).width(44).height(44).borderRadius(8)
-          .objectFit(ImageFit.Cover)
-      }
+      this.candidateThumb(i)
       this.candidateLabel(i)
-      this.candidateSelectButton(i)
-      Button(this.added[i] ? '已添加' : '下载').border({ width: 1, color: Theme.controlBorder() })
-        .systemMaterial(Theme.material()).padding({ left: 14, right: 14 }).height(34).borderRadius(17).fontSize(14)
-        .backgroundColor(Theme.glass()).backgroundBlurStyle(BlurStyle.Thin).fontColor($r('sys.color.font_primary'))
-        .flexShrink(0)
-        .enabled(!this.added[i])
-        .onClick(() => {
-          const ok: boolean = this.onDownloadOne(i);
-          if (ok) {
-            const next: boolean[] = this.added.slice();
-            next[i] = true;
-            this.added = next;
-            // r317/r322：已派发就关弹窗，toast「已添加下载」照旧由调用方在后台弹
-            this.onRequestClose();
-          }
-        })
-    }.width('100%').height(this.result.candidates[i].kind === 'image' ? 56 : 52)
+      this.candidateCheck(i)
+    }.width('100%').height(60)
     .alignItems(VerticalAlign.Center)
-    .padding({ left: 8, right: 18, top: 6, bottom: 6 })
+    .padding({ left: 12, right: 14, top: 6, bottom: 6 })
+    .borderRadius(16)
+    .backgroundColor(Theme.rowBg())
+    .onClick(() => { this.toggleCandidate(i); })
   }
 
   /** r512：推特分组呈现是否生效——platform 为「推特」且候选带组标记（twGroup >= 0）时才走；
@@ -6845,9 +8755,9 @@ export struct ShareResultPanel {
    * 下载钮行为与逐行下载逐字一致（派发成功即关窗） */
   @Builder
   twCandidateRow(i: number) {
-    Row({ space: 6 }) {
+    Row({ space: 8 }) {
+      this.candidateThumb(i)
       this.candidateLabel(i, !this.twIsDefaultRow(i))
-      this.candidateSelectButton(i)
       if (this.twIsDefaultRow(i) && this.result.candidates[i].kind === 'video' &&
         this.result.candidates[i].twGroup >= 0 &&
         this.twGroupSize(this.result.candidates[i].twGroup) > 1) {
@@ -6857,27 +8767,17 @@ export struct ShareResultPanel {
           .backgroundColor(Theme.glass()).backgroundBlurStyle(BlurStyle.Thin).fontColor($r('sys.color.font_primary'))
           .flexShrink(0)
           .onClick(() => {
+            this.twExpandTapAt = Date.now();
             this.twToggleGroup(this.result.candidates[i].twGroup);
           })
       }
-      Button(this.added[i] ? '已添加' : '下载').border({ width: 1, color: Theme.controlBorder() })
-        .systemMaterial(Theme.material()).padding({ left: 10, right: 10 }).height(34).borderRadius(17).fontSize(14)
-        .backgroundColor(Theme.glass()).backgroundBlurStyle(BlurStyle.Thin).fontColor($r('sys.color.font_primary'))
-        .flexShrink(0)
-        .enabled(!this.added[i])
-        .onClick(() => {
-          const ok: boolean = this.onDownloadOne(i);
-          if (ok) {
-            const next: boolean[] = this.added.slice();
-            next[i] = true;
-            this.added = next;
-            // 与 candidateRow 同口径：已派发就关弹窗，toast 照旧由调用方在后台弹
-            this.onRequestClose();
-          }
-        })
-    }.width('100%').height(52)
+      this.candidateCheck(i)
+    }.width('100%').height(60)
     .alignItems(VerticalAlign.Center)
-    .padding({ left: 8, right: 18, top: 6, bottom: 6 })
+    .padding({ left: 12, right: 14, top: 6, bottom: 6 })
+    .borderRadius(16)
+    .backgroundColor(Theme.rowBg())
+    .onClick(() => { if (Date.now() - this.twExpandTapAt > 350) { this.toggleCandidate(i); } })
   }
 
   /**
@@ -6929,9 +8829,8 @@ export struct ShareResultPanel {
         const suffix: string = seq === 0 ? '' : ` (${seq})`;
         fileName = sanitizeFileName(`${base}_${trackTag}${suffix}.srt`);
         path = `${dir}/${fileName}`;
-        try {
-          fs.accessSync(path);
-        } catch (e) {
+        // r757 同类：accessSync 返回 boolean 不抛错
+        if (!fs.accessSync(path)) {
           break;
         }
         if (seq === 999) {
@@ -6997,12 +8896,12 @@ export struct ShareResultPanel {
     }
   }
 
-  /** 候选列表高度：按真实行高累加（图片行 44 缩略图+上下内边距 12=56，
-   * 普通行两行标签列约 40+12=52），行间距 6 */
+  /** r776：候选列表高度按真实行高累加（candidateRow/twCandidateRow 固定 60，
+   * 此前视频/音频按 56 算，2 行少算 4vp 致列表可滚、滚动条压行），行间距 6 */
   private candidateListHeight(indices: number[], cap: number, withThumb: boolean): number {
     let total: number = 0;
     for (const idx of indices) {
-      total += (withThumb && this.result.candidates[idx].kind === 'image') ? 56 : 52;
+      total += 60;
     }
     if (indices.length > 1) {
       total += (indices.length - 1) * 6;
@@ -7020,10 +8919,11 @@ export struct ShareResultPanel {
 
   build() {
     Column({ space: 8 }) {
-      Text(this.result.title).fontSize(18).fontWeight(FontWeight.Bold).fontColor(Theme.text())
-        .maxLines(1).textOverflow({ overflow: TextOverflow.Ellipsis }).width('100%')
+      Text(this.result.title).fontSize(18).fontWeight(FontWeight.Bold).fontColor(Theme.text()).width('100%').textAlign(TextAlign.Start)
+        .maxLines(2).textOverflow({ overflow: TextOverflow.Ellipsis }).width('100%')
+        .textAlign(TextAlign.Start)
       if (this.result.candidates.length > 1) {
-        this.candidateDownloadActions()
+        this.candidateSubRow()
       }
       if (this.hasLiveCandidates()) {
         // r399pre2：有实况时分两区——静态图片在前、实况（静图行+视频行）在后，
@@ -7039,6 +8939,8 @@ export struct ShareResultPanel {
           }
           .width('100%')
           .height(this.candidateListHeight(this.staticIndices(), 260, true))
+          // r777：右预留滚动条槽18，滑轨离行约14不压行；副行右padding32对齐勾选圆
+          .padding({ right: 18 })
           .scrollBar(BarState.Auto)
           .scrollBarWidth(4)
         }
@@ -7053,6 +8955,24 @@ export struct ShareResultPanel {
           }
           .width('100%')
           .height(this.candidateListHeight(this.liveIndices(), 260, true))
+          // r777：右预留滚动条槽18，滑轨离行约14不压行；副行右padding32对齐勾选圆
+          .padding({ right: 18 })
+          .scrollBar(BarState.Auto)
+          .scrollBarWidth(4)
+        }
+        if (this.otherIndices().length > 0) {
+          Text(this.otherIndices().some((idx: number) => this.result.candidates[idx].kind === 'video') ? '视频' : '音频').fontSize(16).fontWeight(FontWeight.Bold).fontColor(Theme.text()).width('100%')
+          List({ space: 6 }) {
+            ForEach(this.otherIndices(), (idx: number) => {
+              ListItem() {
+                this.candidateRow(idx)
+              }
+            }, (idx: number) => `${idx}`)
+          }
+          .width('100%')
+          .height(this.candidateListHeight(this.otherIndices(), 260, true))
+          // r777：右预留滚动条槽18，滑轨离行约14不压行；副行右padding32对齐勾选圆
+          .padding({ right: 18 })
           .scrollBar(BarState.Auto)
           .scrollBarWidth(4)
         }
@@ -7068,6 +8988,8 @@ export struct ShareResultPanel {
         }
         .width('100%')
         .height(this.candidateListHeight(this.twVisibleIndices(), 300, false))
+        // r777：右预留滚动条槽18，滑轨离行约14不压行；副行右padding32对齐勾选圆
+        .padding({ right: 18 })
         .scrollBar(BarState.Auto)
         .scrollBarWidth(4)
       } else {
@@ -7080,6 +9002,8 @@ export struct ShareResultPanel {
         }
         .width('100%')
         .height(this.candidateListHeight(this.allCandidateIndices(), 300, true))
+        // r777：右预留滚动条槽18，滑轨离行约14不压行；副行右padding32对齐勾选圆
+        .padding({ right: 18 })
         .scrollBar(BarState.Auto)
         .scrollBarWidth(4)
       }
@@ -7097,15 +9021,20 @@ export struct ShareResultPanel {
                   .onClick(() => {
                     this.downloadSubtitle(i);
                   })
-              }.width('100%').padding({ left: 8, right: 18, top: 6, bottom: 6 })
+              }.width('100%').padding({ left: 12, right: 14, top: 6, bottom: 6 })
+                  .borderRadius(16).backgroundColor(Theme.rowBg())
             }
           }, (t: ShareCaptionTrack, i: number) => `${i}`)
         }
         .width('100%')
         .height(Math.min(this.result.captions.length * 46 + Math.max(this.result.captions.length - 1, 0) * 6, 208))
+        // r777：右预留滚动条槽18，滑轨离行约14不压行；副行右padding32对齐勾选圆
+        .padding({ right: 18 })
         .scrollBar(BarState.Auto)
         .scrollBarWidth(4)
       }
+      // r768：底部取消+开始下载(N)（此前 candidateBottomBar 定义未调用，图一缺钮真因）
+      this.candidateBottomBar()
     }
     .padding(this.embedded ? 0 : 16)
     .width('100%')
@@ -7117,6 +9046,8 @@ export struct ShareResultPanel {
 @CustomDialog
 export struct ShareResultDialog {
   controller?: CustomDialogController;
+  /** r781：加号流程传 true 保留取消钮，浏览器入口默认 false */
+  showCancel: boolean = false;
   result: ShareParseResult = new ShareParseResult();
   onDownloadOne: (index: number) => boolean = (index: number): boolean => false;
   onDownloadAll: () => boolean[] = (): boolean[] => [];
@@ -7127,6 +9058,7 @@ export struct ShareResultDialog {
 
   build() {
     ShareResultPanel({
+      showCancel: this.showCancel,
       result: this.result,
       onDownloadOne: this.onDownloadOne,
       onDownloadAll: this.onDownloadAll,
@@ -7162,26 +9094,25 @@ export struct DeleteConfirmDialog {
 
   build() {
     Column({ space: 8 }) {
-      Text('确认删除').fontSize(18).fontWeight(FontWeight.Bold).fontColor(Theme.text())
+      Text('确认删除').fontSize(18).fontWeight(FontWeight.Bold).fontColor(Theme.text()).width('100%').textAlign(TextAlign.Start)
       Text(`确定要删除 "${this.taskName}" 吗？下载好的文件也会一起删掉。`)
         .fontSize(13).fontColor(Theme.muted())
       Row({ space: 8 }) {
-        Button('取消').border({ width: 1, color: Theme.controlBorder() }).systemMaterial(Theme.material()).padding({ left: 18, right: 18 }).height(40).borderRadius(20).fontSize(15)
-          .backgroundColor(Theme.glass()).backgroundBlurStyle(BlurStyle.Thin).fontColor(Theme.text()).borderRadius(20)
+        // r782：删除确认类恢复取消钮（r779 误删），与删除等宽；点空白不关、侧滑关
+        Button('取消').border({ width: 1, color: Theme.controlBorder() }).systemMaterial(Theme.material()).padding({ left: 12, right: 12 }).layoutWeight(1).height(48).borderRadius(24).fontSize(15)
+          .backgroundColor(Theme.glass()).backgroundBlurStyle(BlurStyle.Thin).fontColor(Theme.text()).borderRadius(24)
           .onClick(() => {
             this.controller?.close();
           })
-        Button('删除').border({ width: 1, color: Theme.controlBorder() }).systemMaterial(Theme.material()).padding({ left: 18, right: 18 }).height(40).borderRadius(20).fontSize(15)
-          .backgroundColor(Theme.glass()).backgroundBlurStyle(BlurStyle.Thin).fontColor(Color.Red).borderRadius(20)
+        Button('删除').border({ width: 1, color: Theme.controlBorder() }).systemMaterial(Theme.material()).padding({ left: 12, right: 12 }).layoutWeight(1).height(48).borderRadius(24).fontSize(15)
+          .backgroundColor(Theme.glass()).backgroundBlurStyle(BlurStyle.Thin).fontColor(Color.Red).borderRadius(24)
           .onClick(() => {
             this.onConfirm();
           })
       }
       .width('100%')
-      .justifyContent(FlexAlign.SpaceAround)
     }
-    .padding(16)
-    .width('100%')
+    .padding(16).width('100%').backgroundColor(Theme.surface()).borderRadius(24) // r802 不透明底防透影
   }
 }
 
@@ -7212,7 +9143,7 @@ export struct SpeedLimitDialog {
 
   build() {
     Column({ space: 8 }) {
-      Text('下载限速').fontSize(18).fontWeight(FontWeight.Bold).fontColor(Theme.text())
+      Text('下载限速').fontSize(18).fontWeight(FontWeight.Bold).fontColor(Theme.text()).width('100%').textAlign(TextAlign.Start)
       TextInput({ placeholder: '限速 KB/s（空或 0 = 不限速）', text: this.localText })
         .defaultFocus(true)
         .enableKeyboardOnFocus(true)
@@ -7228,19 +9159,21 @@ export struct SpeedLimitDialog {
         ? '只对本任务生效。HLS 的 aria2 批量分片下载只受全局限速，本设置作用于其余下载路径。'
         : '只对本任务生效：下次启动该任务时按此限速下载（非 aria2 路径即时生效）。')
         .fontSize(12).fontColor(Theme.muted())
-      Button('确定')
+      Row({ space: 12 }) {
+        Button('确定')
         .border({ width: 1, color: Theme.controlBorder() })
         .systemMaterial(Theme.material())
-        .width('100%').height(56).borderRadius(28)
+        .layoutWeight(1).height(48).borderRadius(24)
         .fontSize(15)
         .backgroundColor(Theme.glass()).backgroundBlurStyle(BlurStyle.Thin)
-        .fontColor($r('sys.color.font_primary'))
+        .fontColor(Theme.text()).focusable(false)
         .onClick(() => {
           const parsed: number = parseInt(this.localText.trim(), 10);
           const safe: number = Number.isSafeInteger(parsed) && parsed >= 0
             ? Math.min(parsed, 1048576) : 0;
           this.onConfirm(safe);
         })
+      }.width('100%')
     }
     .padding(16)
     .width('100%')
@@ -7267,7 +9200,7 @@ export struct MirrorUrlDialog {
 
   build() {
     Column({ space: 8 }) {
-      Text('添加备用源').fontSize(18).fontWeight(FontWeight.Bold).fontColor(Theme.text())
+      Text('添加备用源').fontSize(18).fontWeight(FontWeight.Bold).fontColor(Theme.text()).width('100%').textAlign(TextAlign.Start)
       TextInput({ placeholder: '粘贴同一文件的备用 CDN 链接', text: this.localText })
         .defaultFocus(true)
         .enableKeyboardOnFocus(true)
@@ -7282,16 +9215,16 @@ export struct MirrorUrlDialog {
         ? `已有 ${this.mirrorCount} 个备用源。下载时分片在主链接与各备用源间轮询拉取，坏源自动剔除。`
         : '下载时分片在主链接与备用源间轮询拉取，坏源自动剔除；须为同一文件且支持断点续传。')
         .fontSize(12).fontColor(Theme.muted())
-      Button('确定')
-        .border({ width: 1, color: Theme.controlBorder() })
-        .systemMaterial(Theme.material())
-        .width('100%').height(56).borderRadius(28)
-        .fontSize(15)
-        .backgroundColor(Theme.glass()).backgroundBlurStyle(BlurStyle.Thin)
-        .fontColor($r('sys.color.font_primary'))
-        .onClick(() => {
-          this.onConfirm(this.localText);
-        })
+      Row({ space: 12 }) {
+        Button('确定')
+          .border({ width: 1, color: Theme.controlBorder() })
+          .systemMaterial(Theme.material()).layoutWeight(1).height(48).borderRadius(24)
+          .fontSize(15).backgroundColor(Theme.glass()).backgroundBlurStyle(BlurStyle.Thin)
+          .fontColor(Theme.text()).focusable(false)
+          .onClick(() => {
+            this.onConfirm(this.localText);
+          })
+      }.width('100%')
     }
     .padding(16)
     .width('100%')

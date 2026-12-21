@@ -63,6 +63,9 @@ class GenericSniffParseResult {
   iframeCount: number = 0;
   perfTotal: number = 0;
   embeddedCount: number = 0;
+  docUrl: string = '';
+  bodyTextLength: number = 0;
+  challengeWeak: string = '';
 }
 
 /** BOOST_SCRIPT 返回的视口/视频诊断（内部用）。 */
@@ -84,7 +87,23 @@ export class GenericPageSniff {
   private static readonly TAG: string = 'GenericPageSniff';
   private static sniffOwnerSeq: number = 0;
   private static sniffOwner: number = 0;
-  private static readonly POLL_INTERVAL_MS: number = 1500;
+  /** r785 P2：投机并行嗅探取消标记（静态结果已够用时由调用方置位，
+   * 轮询下一轮即收尾释放宿主，不跑满预算） */
+  private static cancelOwner: number = 0;
+
+  /** 取消当前嗅探（仅投机竞速落败时调用；无嗅探在跑则无操作） */
+  static cancelCurrentSniff(owner: number = 0): void {
+    if (GenericPageSniff.sniffOwner !== 0 &&
+      (owner === 0 || owner === GenericPageSniff.sniffOwner)) {
+      GenericPageSniff.cancelOwner = GenericPageSniff.sniffOwner;
+      logInfo(`[GenericPageSniff] cancel requested owner=${GenericPageSniff.sniffOwner}`);
+    }
+  }
+
+  static currentSniffOwner(): number {
+    return GenericPageSniff.sniffOwner;
+  }
+  private static readonly POLL_INTERVAL_MS: number = 800;
   private static readonly QUALITY_MIN_REMAIN_MS: number = 6000;
   private static readonly QUALITY_INJECT_TIMEOUT_MS: number = 1500;
   private static readonly QUALITY_COLLECT_MS: number = 8000;
@@ -1009,7 +1028,7 @@ export class GenericPageSniff {
             .replace(/\\u002[fF]/g, '/')
             .replace(/\\u0026/g, '&')
             .replace(/&amp;/g, '&');
-          var re = /(?:https?:)?//[^s"'<>\\]+?.(?:mp4|m4v|webm|m3u8|mpd|mov|mp3|m4a|aac|ogg|opus|flac)(?:?[^s"'<>\\]*)?/gi;
+          var re = /(?:https?:)?\\/\\/[^\\s\"'<>\\\\]+?\\.(?:mp4|m4v|webm|m3u8|mpd|mov|mp3|m4a|aac|ogg|opus|flac)(?:\\?[^\\s\"'<>\\\\]*)?/gi;
           var match;
           var guard = 0;
           while ((match = re.exec(cleaned)) !== null && guard < 64) {
@@ -1138,6 +1157,66 @@ export class GenericPageSniff {
         }
       }
 
+      function scanPageAssets(doc) {
+        try {
+          var metas = doc.querySelectorAll(
+            'meta[property="og:image"], meta[property="og:image:url"], ' +
+            'meta[property="og:image:secure_url"], meta[name="twitter:image"]');
+          for (var mi = 0; mi < metas.length && mi < 4; mi++) {
+            var msrc = metas[mi].getAttribute('content') || '';
+            if (!/(logo|icon|avatar|profile_images|sprite|favicon|placeholder|blank|tracking|pixel|screenshot-thumbnails|thumbnail-drive)/i.test(msrc)) {
+              addUrl(msrc, doc);
+            }
+          }
+          var imgs = doc.querySelectorAll('img');
+          var imgAdded = 0;
+          for (var ii = 0; ii < imgs.length && ii < 300 && imgAdded < 12; ii++) {
+            try {
+              var img = imgs[ii];
+              var nw = img.naturalWidth || 0;
+              var nh = img.naturalHeight || 0;
+              if (nw > 0 && nh > 0 && Math.max(nw, nh) < 200) {
+                continue;
+              }
+              var src = img.currentSrc || img.src ||
+                img.getAttribute('data-src') ||
+                img.getAttribute('data-original') || '';
+              if (!src || /^(data:|blob:)/i.test(src)) {
+                continue;
+              }
+              var ipath = src.split(/[?#]/)[0].toLowerCase();
+              if (/(logo|icon|avatar|profile_images|sprite|favicon|placeholder|blank|tracking|pixel|app[_-]?download|download[_-]?(tab|btn|button|icon|app|banner)|[_\/-]tab@|qrcode|app[_-]?icon|badge)/.test(ipath)) {
+                continue;
+              }
+              if (/\.(jpg|jpeg|png|gif|webp|avif|bmp)$/.test(ipath) ||
+                  nw >= 400) {
+                var beforeImg = urls.length;
+                addUrl(src, doc);
+                if (urls.length > beforeImg) {
+                  imgAdded++;
+                }
+              }
+            } catch (e) {}
+          }
+          var anchors = doc.querySelectorAll('a[href]');
+          var fileAdded = 0;
+          for (var ai = 0; ai < anchors.length && ai < 500 && fileAdded < 12; ai++) {
+            try {
+              var href = anchors[ai].href || '';
+              var apath = href.split(/[?#]/)[0].toLowerCase();
+              if (/\.(zip|rar|7z|tar|gz|bz2|xz|tgz|iso|apk|hap|app|exe|dmg|msi|pkg|deb|rpm)$/.test(apath)) {
+                var beforeFile = urls.length;
+                addUrl(href, doc);
+                if (urls.length > beforeFile) {
+                  fileAdded++;
+                }
+              }
+            } catch (e) {}
+          }
+        } catch (e) {
+        }
+      }
+
       function scanWindow(win, depth) {
         try {
           var doc = win.document;
@@ -1149,6 +1228,9 @@ export class GenericPageSniff {
           scanVideos(doc);
           scanResources(win, doc);
           clickPlayButton(win, doc);
+          if (depth === 0) {
+            scanPageAssets(doc);
+          }
           if (depth === 0 && urls.length === 0) {
             scanEmbeddedMedia(doc);
           }
@@ -1186,10 +1268,17 @@ export class GenericPageSniff {
       var challengeEvidence = '';
       var readyState = '';
       var normalContent = false;
+      var docUrl = '';
+      var bodyTextLength = 0;
+      var challengeWeak = '';
 
       try {
         title = String(document.title || '').trim();
         readyState = String(document.readyState || '');
+        try {
+          docUrl = String(location.href || '').slice(0, 160);
+        } catch (eUrl) {
+        }
 
         var lowerTitle = title.toLowerCase();
         var titleHit =
@@ -1267,7 +1356,21 @@ export class GenericPageSniff {
           // 旧口径保留：强标题且无正常内容仍判挑战。
           challenge = true;
           challengeEvidence = 'title';
+        } else if (challengeScript && !normalContent &&
+          bodyText.length < 500) {
+          // challenge-platform 脚本只出现在 CF 挑战页（Turnstile 是
+          // challenges.cloudflare.com 另一域名）；标题未就绪时也判挑战。
+          challenge = true;
+          challengeEvidence = 'script-only';
         }
+        bodyTextLength = bodyText.length;
+        challengeWeak =
+          (challengeDom ? 'dom ' : '') +
+          (challengeScript ? 'script ' : '') +
+          (challengeOpt ? 'opt ' : '') +
+          (titleHit ? 'title ' : '') +
+          (textHit ? 'text' : '');
+        challengeWeak = challengeWeak.trim();
       } catch (e) {
         title = '';
         challenge = false;
@@ -1460,7 +1563,10 @@ export class GenericPageSniff {
         videoCount: videoCount,
         iframeCount: iframeCount,
         perfTotal: perfTotal,
-        embeddedCount: embeddedCount
+        embeddedCount: embeddedCount,
+        docUrl: docUrl,
+        bodyTextLength: bodyTextLength,
+        challengeWeak: challengeWeak
       });
     })();
   `;
@@ -1893,6 +1999,15 @@ export class GenericPageSniff {
     let playbackReloaded: boolean = false;
     let beforeSwitchRequests: number = -1;
     let earlyArmed: boolean = false;
+    let pollParsedCount: number = 0;
+    let loadCompleted: boolean = false;
+    let loadMs: number = -1;
+    let pollCount: number = 0;
+    let meaningfulDoc: boolean = false;
+    let emptyDocExit: boolean = false;
+    let lastPollLogAt: number = 0;
+    let lastDocTitle: string = '';
+    let lastDocUrl: string = '';
     let uaApplied: boolean = false;
     try {
       if (!SniffHost.hasController()) {
@@ -1924,20 +2039,39 @@ export class GenericPageSniff {
         return result;
       }
       let loaded: boolean = false;
+      // r785 P2：载页改 loadPageEarly（文档上下文就绪即放行进轮询，
+      // 不等整页子资源；轮询/挑战/质量阶段仍按原 deadline 收尾，
+      // 重定向不命中时提前放行不触发、退回等待者原口径）。
+      // 挑战页（如 Cloudflare Just a moment）onPageEnd 可能永不触发，
+      // loadPage 等满预算会让轮询/挑战检测根本跑不起来（2026-12-20
+      // 18jav 真机：20 秒全耗在载页、challengeSeen=false）。
+      // 载页等待封顶 5 秒，超时也进轮询看文档；注意 withTimeout 只是
+      // 竞速放行，底层 loadPage 仍占导航锁（最长 25 秒），超时后再
+      // 发起的 retry/reload 只会在锁后排队、白耗预算，故仅快速失败
+      // （HTTP 错误等 failWaiter 提前结算）才走 native UA 重试。
+      const loadCapMs: number = Math.max(0,
+        Math.min(remainMs, 5000, remainMs - 4000));
+      const loadStartAt: number = Date.now();
       try {
         loaded = await GenericPageSniff.withTimeout(
-          SniffHost.loadPage(pageUrl), remainMs, false);
+          SniffHost.loadPageEarly(pageUrl), loadCapMs, false);
       } catch (e) {
         loaded = false;
       }
-      if (!loaded && uaMode === 'custom' && Date.now() < deadline) {
+      loadMs = Date.now() - loadStartAt;
+      logInfo(`[GenericPageSniff] load host=${host} loaded=${loaded} loadMs=${loadMs} capMs=${loadCapMs} uaMode=${uaMode}`);
+      const loadTimedOut: boolean = !loaded && loadMs >= loadCapMs - 500;
+      if (!loaded && uaMode === 'custom' && !loadTimedOut &&
+        deadline - Date.now() > 6000) {
         logWarn(`[GenericPageSniff] r683 load failed mode=custom retry=native host=${host}`);
         try {
           controller.setCustomUserAgent('');
           remainMs = deadline - Date.now();
-          if (remainMs > 0) {
+          const retryCapMs: number = Math.max(0,
+            Math.min(remainMs, 4000, remainMs - 4000));
+          if (retryCapMs > 0) {
             loaded = await GenericPageSniff.withTimeout(
-              SniffHost.loadPage(pageUrl), remainMs, false);
+              SniffHost.loadPageEarly(pageUrl), retryCapMs, false);
           }
         } catch (e) {
           loaded = false;
@@ -1953,6 +2087,7 @@ export class GenericPageSniff {
           logWarn(`[GenericPageSniff] r683 retry=native failed host=${host}`);
         }
       }
+      loadCompleted = loaded;
       if (Date.now() >= deadline) {
         return result;
       }
@@ -1966,19 +2101,41 @@ export class GenericPageSniff {
           Math.min(1500, deadline - Date.now()));
       }
       const hookAt: number = Date.now();
-      const mp4QualityAt: number = hookAt + (deadline - hookAt) / 2;
+      const mp4QualityAt: number = Math.min(deadline, hookAt + 4000);
       while (Date.now() < deadline) {
+        if (GenericPageSniff.cancelOwner === owner) {
+          logInfo(`[GenericPageSniff] cancelled host=${host} polls=${pollCount}`);
+          break;
+        }
         const pollStartAt: number = Date.now();
         const pollRemainMs: number = deadline - pollStartAt;
         if (pollRemainMs <= 0) {
           break;
         }
+        pollCount = pollCount + 1;
         try {
+          // 单轮注入封顶 2.5 秒：页面未提交/JS 队列堵住时不吃光预算。
           const raw: string = await GenericPageSniff.withTimeout(
-            controller.runJavaScript(GenericPageSniff.SNIFF_SCRIPT), pollRemainMs, '');
+            controller.runJavaScript(GenericPageSniff.SNIFF_SCRIPT),
+            Math.min(pollRemainMs, 2500), '');
           const parsed: GenericSniffParseResult | null =
             GenericPageSniff.parseResult(raw);
           if (parsed !== null) {
+            pollParsedCount = pollParsedCount + 1;
+            lastDocTitle = parsed.title;
+            lastDocUrl = parsed.docUrl;
+            if (parsed.title.length > 0 || parsed.normalContent ||
+              parsed.challenge || parsed.videoCount > 0 ||
+              parsed.iframeCount > 0 || parsed.perfTotal > 0 ||
+              parsed.embeddedCount > 0 || parsed.urls.length > 0 ||
+              parsed.bodyTextLength > 500) {
+              meaningfulDoc = true;
+            }
+            if (pollParsedCount <= 3 ||
+              Date.now() - lastPollLogAt >= 4000) {
+              lastPollLogAt = Date.now();
+              logInfo(`[GenericPageSniff] poll host=${host} n=${pollCount} elapsedMs=${Date.now() - startAt} title=${parsed.title.substring(0, 40)} ready=${parsed.readyState} challenge=${parsed.challenge} weak=${parsed.challengeWeak} normal=${parsed.normalContent} videos=${parsed.videoCount} iframes=${parsed.iframeCount} perf=${parsed.perfTotal} bodyLen=${parsed.bodyTextLength} urls=${parsed.urls.length} docUrl=${parsed.docUrl.substring(0, 80)}`);
+            }
             if (!parsed.challenge && parsed.title.length > 0) {
               result.title = parsed.title;
             }
@@ -1998,14 +2155,21 @@ export class GenericPageSniff {
             if (parsed.challenge) {
               challengeDocument = true;
               clearStreak = 0;
+              // 自动可过的 JS 挑战在真 WebView 里通常数秒内清掉；
+              // 总封顶 12 秒，托管挑战到点即出「打开验证」兜底，
+              // 不再白等 30/60 秒（2026-12-20 18jav 复测仍等满）。
               const extendDeadline: number =
-                startAt + (suspectChallenge ? 15000 : 60000);
+                startAt + (suspectChallenge ? 10000 : 12000);
               if (!challengeSeen || challengeCleared) {
                 challengeSeen = true;
                 challengeCleared = false;
                 logInfo(`[GenericPageSniff] r720 challenge detected host=${host} evidence=${parsed.challengeEvidence} ready=${parsed.readyState} extendDeadlineMs=${extendDeadline - startAt} no-reload`);
               }
-              if (deadline < extendDeadline) {
+              // 挑战未清且无候选时把总预算收紧到封顶（原预算 20 秒
+              // 大于封顶时只延长不收紧是旧逻辑白等的主因之一）。
+              if (urls.length === 0 && deadline > extendDeadline) {
+                deadline = Math.max(extendDeadline, Date.now());
+              } else if (deadline < extendDeadline) {
                 deadline = extendDeadline;
               }
               if (!challengeWait) {
@@ -2025,9 +2189,8 @@ export class GenericPageSniff {
                 challengeCleared = true;
                 challengeWait = false;
                 challengeDocument = false;
-                deadline = Math.min(deadline, suspectChallenge ?
-                  Date.now() + 5000 :
-                  Math.max(Date.now() + 10000, startAt + timeoutMs));
+                deadline = suspectChallenge ?
+                  Date.now() + 5000 : Date.now() + 10000;
                 logInfo(`[GenericPageSniff] r720 challenge cleared host=${host} graceMs=${Math.max(0, deadline - Date.now())}`);
               }
             } else if (!suspectChallenge && challengeWait && !challengeSeen) {
@@ -2115,6 +2278,17 @@ export class GenericPageSniff {
           // 单轮注入失败不终止嗅探，下一轮继续
         }
         const now: number = Date.now();
+        // 空文档早退（2026-12-20 18jav 复测真因）：载页返回成功但
+        // 轮询文档始终空标题/无正常内容/无媒体迹象（错误页或未识别
+        // 的挑战页），旧判定不算待验证、轮询满 20 秒。10 秒仍无
+        // 任何有意义文档即按待验证收尾出「打开验证」兜底；正常慢页
+        // 标题/正文先到（meaningfulDoc）不受影响，继续原预算。
+        if (urls.length === 0 && !meaningfulDoc &&
+          now - startAt >= 10000) {
+          emptyDocExit = true;
+          logWarn(`[GenericPageSniff] empty-document exit host=${host} elapsedMs=${now - startAt} polls=${pollCount} parsed=${pollParsedCount} loaded=${loadCompleted} loadMs=${loadMs} lastTitle=${lastDocTitle.substring(0, 40)} lastDocUrl=${lastDocUrl.substring(0, 80)}`);
+          break;
+        }
         if (playbackReloadArmed && result.playbackPerformanceCount > 0 &&
           result.playbackRequests === 0 && !playbackReloaded &&
           deadline - now > 12000) {
@@ -2216,6 +2390,7 @@ export class GenericPageSniff {
         const hasMedia: boolean = hasManifest || hasMp4 ||
           result.playbackCandidates.length > 0;
         if (challengeWait && !challengeDocument && !suspectChallenge &&
+          meaningfulDoc &&
           !reloaded && !hasMedia && now - challengeWaitSince >= challengeReloadWaitMs) {
           const reloadRemainMs: number = deadline - Date.now();
           if (reloadRemainMs <= 0) {
@@ -2225,7 +2400,8 @@ export class GenericPageSniff {
           logInfo(`[GenericPageSniff] r684 reload host=${host} waitedMs=${now - challengeWaitSince} remainingMs=${reloadRemainMs}`);
           try {
             const reloadOk: boolean = await GenericPageSniff.withTimeout(
-              SniffHost.reloadPage(pageUrl), reloadRemainMs, false);
+              SniffHost.reloadPage(pageUrl),
+              Math.min(reloadRemainMs, 4000), false);
             if (!reloadOk) {
               logWarn(`[GenericPageSniff] r684 reload failed host=${host} remainingMs=${Math.max(0, deadline - Date.now())}`);
             }
@@ -2258,9 +2434,18 @@ export class GenericPageSniff {
       logWarn(`[GenericPageSniff] sniff interrupted host=${host} count=${urls.length}`);
     } finally {
       try {
-        result.challengePending = urls.length === 0 && (challengeActive ||
+        // 载页未完成且轮询一次都没拿到文档（挑战页 onPageEnd 不触发、
+        // 文档不可读）同样按待验证处理，让兜底弹窗给「打开验证」引导，
+        // 而不是笼统的「未找到可下载媒体」。
+        const noDocument: boolean = !loadCompleted && pollParsedCount === 0;
+        result.challengePending = GenericPageSniff.cancelOwner !== owner &&
+          urls.length === 0 && (challengeActive ||
           (challengeSeen && !challengeCleared) ||
-          (suspectChallenge && !challengeCleared));
+          (suspectChallenge && !challengeCleared) || noDocument ||
+          emptyDocExit || !meaningfulDoc);
+        if (result.challengePending) {
+          logWarn(`[GenericPageSniff] challenge-pending host=${host} reason=${emptyDocExit ? 'empty-document' : (noDocument ? 'load-incomplete-no-document' : (challengeSeen || challengeActive ? 'challenge-document' : 'no-meaningful-document'))} polls=${pollCount} parsed=${pollParsedCount} loaded=${loadCompleted} loadMs=${loadMs}`);
+        }
         logInfo(`[GenericPageSniff] r688 diag host=${host} inner=${boostResult === null ? 'N/A' : `${boostResult.innerW}x${boostResult.innerH}`} screen=${boostResult === null ? 0 : boostResult.screenW}x${boostResult === null ? 0 : boostResult.screenH} dpr=${boostResult === null ? 0 : boostResult.dpr} rect=${boostResult === null ? 0 : Math.round(boostResult.videoRectW)}x${boostResult === null ? 0 : Math.round(boostResult.videoRectH)} video=${result.videoWidth}x${result.videoHeight} mseHevc=${boostResult === null ? 'unknown' : boostResult.mseHevc} playbackCount=${boostResult === null ? -1 : boostResult.playbackCount} quality=${qualityResultText} captured=${urls.length} maxVideoHeight=${result.maxVideoHeight}`);
       } catch (e) {
         // 诊断日志失败不影响结果
@@ -2303,7 +2488,7 @@ export class GenericPageSniff {
             logWarn('[GenericPageSniff] r682 restoreBrowserUa failed');
           }
           try {
-            logInfo(`[GenericPageSniff] done host=${host} count=${urls.length} hasTitle=${result.title.length > 0} challengeWait=${challengeWait} challengeSeen=${challengeSeen} challengeCleared=${challengeCleared} challengePending=${result.challengePending} videos=${videoCount} iframes=${iframeCount} perfTotal=${perfTotal} embedded=${embeddedCount} reloaded=${reloaded}`);
+            logInfo(`[GenericPageSniff] done host=${host} count=${urls.length} hasTitle=${result.title.length > 0} challengeWait=${challengeWait} challengeSeen=${challengeSeen} challengeCleared=${challengeCleared} challengePending=${result.challengePending} videos=${videoCount} iframes=${iframeCount} perfTotal=${perfTotal} embedded=${embeddedCount} reloaded=${reloaded} polls=${pollCount} parsed=${pollParsedCount} loaded=${loadCompleted} loadMs=${loadMs} meaningfulDoc=${meaningfulDoc} emptyDocExit=${emptyDocExit}`);
           } catch (e) {
             // 完成日志失败不影响结果
           }
@@ -2439,6 +2624,12 @@ export class GenericPageSniff {
         GenericPageSniff.sanitizePlaybackCount(obj['perfTotal']);
       result.embeddedCount =
         GenericPageSniff.sanitizePlaybackCount(obj['embeddedCount']);
+      result.docUrl = typeof obj['docUrl'] === 'string' ?
+        (obj['docUrl'] as string).slice(0, 160) : '';
+      result.bodyTextLength =
+        GenericPageSniff.sanitizePlaybackCount(obj['bodyTextLength']);
+      result.challengeWeak = typeof obj['challengeWeak'] === 'string' ?
+        (obj['challengeWeak'] as string).slice(0, 40) : '';
       return result;
     } catch (e) {
       return null;

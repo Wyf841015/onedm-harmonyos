@@ -95,11 +95,7 @@ export struct FolderView {
         if (stat === null) {
           continue;
         }
-        const lower: string = name.toLowerCase();
-        if (!stat.isDirectory() &&
-          ((lower.startsWith('onedm-log-') && lower.endsWith('.txt')) ||
-            new RegExp('^openssl-[0-9]+-[0-9]+\\.cnf$').test(lower) ||
-            new RegExp('^aria2-[0-9]+-[0-9]+\\.log$').test(lower))) {
+        if (!stat.isDirectory() && FileLister.isInternalTempName(name)) {
           continue;
         }
         const dot: number = name.lastIndexOf('.');
@@ -267,13 +263,13 @@ export struct FolderView {
     } else if (entry.kind === FileKind.VIDEO) {
       this.kindTile($r('sys.symbol.video_fill'))
     } else if (entry.kind === FileKind.AUDIO) {
-      this.kindTile($r('sys.symbol.music_fill'))
+      this.kindTile($r('sys.symbol.music_note_list'))
     } else {
       Stack() {
         Row() {
-          SymbolGlyph($r('sys.symbol.doc_plaintext_fill'))
-            .fontSize(22)
-            .fontColor([Theme.muted()])
+          SymbolGlyph(MediaHelper.fileTileSymbol(entry.name))
+            .fontSize(28)
+            .fontColor(['#007AFF'])
         }
         .width(56)
         .height(56)

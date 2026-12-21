@@ -58,7 +58,7 @@
  * 四个页签内容靠 HdsTabs 默认缓存（不设 cachedMaxCount = 全部缓存不释放），
  * 状态（滚动位置、已选内容、浏览器状态）切页签不丢失，首页启动自动续传只跑一次。
  * 底部补偿不收回：浮动栏是盖在内容区之上的（barOverlap），不是占位栏——
- * 设置页 bottomPadding 96（其上还叠 navBarHeightVp）、首页/文件页的 104 保持不动，
+ * 设置页 bottomPadding 132（r787 加大防底部日志/关于被栏遮，其上还叠 navBarHeightVp）、首页/文件页的 104 保持不动，
  * 与 r279 的几何审计一致（栏边距：左右 24、底部 max(底部避让,28)+8）。
  */
 import common from '@ohos.app.ability.common';
@@ -125,7 +125,7 @@ struct MainTabs {
   @StorageProp('filesMultiSelect') @Watch('onFilesMultiSelectChanged') barFilesMultiSelect: boolean = false;
   /** r451：页签栏滚动隐藏桥（状态本体归各页签的 TabBarScrollHideTracker，
    * 写 AppStorage 'tabBarScrollHidden' 本体）——与多选判据一起驱动页签栏
-   * 显隐（见 syncTabBarVisibility）：下滑隐藏、上滑出现 */
+   * 显隐（见 syncTabBarVisibility）：滑到底部才隐藏、离开底部恢复 */
   @StorageProp('tabBarScrollHidden') @Watch('onTabBarScrollHiddenChanged') barScrollHidden: boolean = false;
   /** r417：页签栏隐藏状态已施加到的值（syncTabBarVisibility 的幂等守卫，
    * 状态未变不重复调 hide/show 动画）。r404–r409 本字段守的即此隐藏动画，
@@ -150,6 +150,7 @@ struct MainTabs {
   @StorageProp('filesCountVideo') @Watch('onFilesBarCountsChanged') barFilesCountVideo: number = 0;
   @StorageProp('filesCountPhoto') @Watch('onFilesBarCountsChanged') barFilesCountPhoto: number = 0;
   @StorageProp('filesCountAudio') @Watch('onFilesBarCountsChanged') barFilesCountAudio: number = 0;
+  @StorageProp('filesCountOther') @Watch('onFilesBarCountsChanged') barFilesCountOther: number = 0;
   /** r430：首页标题栏 bottomBuilder 搜索行（homeBarSearchRow）的渲染侧
    * 订阅——状态本体归 HomeTab（searchKeyword），栏侧只读渲染、写回走
    * AppStorage 本体（'homeKeyword' 输入/清空、'homeSearchArmed' 点按
@@ -162,8 +163,12 @@ struct MainTabs {
    * 定版黑底白字 #000000 / #FFFFFF——与首页段的 sys 资源钉法不同，这里
    * 是显式色对、深浅两态同值，无需主题同步改色）。计数文案由
    * onFilesBarCountsChanged 原地改字（@Observed，与首页段同法） */
+  /** r800 回退原生 SegmentButton（用户定：按钮操作逻辑改回之前那样）：
+   * 文件分段选项（capsule、字号14、黑底白字选中、ULTRA_THIN材质），
+   * 5档含其他；计数由 onFilesBarCountsChanged 原地改字 */
   @State filesSegmentOptions: SegmentButtonOptions = SegmentButtonOptions.capsule({
-    buttons: [{ text: '全部(0)' }, { text: '视频(0)' }, { text: '照片(0)' }, { text: '音频(0)' }],
+    buttons: [{ text: '全部(0)' }, { text: '视频(0)' }, { text: '照片(0)' },
+      { text: '音频(0)' }, { text: '其他(0)' }],
     fontSize: 14,
     selectedFontSize: 14,
     selectedBackgroundColor: '#000000',
@@ -211,6 +216,16 @@ struct MainTabs {
    * 的程序切换 */
   private lastSignalTabTarget: number = -1;
   @State homeSegmentIndexes: number[] = [0];
+  /** r809 分段拖动松手切档：原生 SegmentButton 只有点按回调，拖动跟手
+   * 只是材质光效、松手不切档。外层并行横向 Pan 记录落点，松手按落点
+   * 所在档调用与点按相同切页逻辑；区域由 onAreaChange 实测。 */
+  private homeSegGlobalX: number = 0;
+  private homeSegWidth: number = 0;
+  private filesSegGlobalX: number = 0;
+  private filesSegWidth: number = 0;
+  private segDragSuppressUntil: number = 0;
+  private segDragSuppressIndex: number = -1;
+  private segDragSuppressHome: boolean = true;
   /** r364：标题栏分段的选项对象（V1 capsule，r362 形态——@Observed 选项 +
    * 原地改字是与 AppStorage 桥最简的接法，故不沿用 r363 的 V2）。材质细化
    * （聚合技能组件参考的 FloatingControl 令牌）：传 ULTRA_THIN 实例
@@ -232,24 +247,18 @@ struct MainTabs {
   @State themeTick: number = 0;
   private themeListener: () => void = () => {
     this.themeTick++;
-    // r371：分段选中态配色随主题成对重刷（见 syncHomeSegmentColors）
     this.syncHomeSegmentColors();
   };
 
-  /** r371：分段选中态配色成对同步。原钉法两个 sys.color 资源行为不对称：
-   * selectedBackgroundColor 钉的 segment_button_checked_foreground_color 在深色
-   * 窗口模式下仍是浅值，selectedFontColor 钉的 ohos_id_color_text_primary 却随
-   * r370 的窗口颜色模式下发翻成浅字 → 深色下白底白字不可读。浅色保持原两个
-   * sys 资源逐字不变（外观与 r362–r370 完全一致）；深色改显式配对：深灰胶囊
-   * #3A3A3C（与标题栏深色玻璃控件同族灰阶）+ 白字 #FFFFFF。原地改 @Observed
-   * 选项字段，与计数改字同一刷新路径。未选中字色不设（组件默认
-   * ohos_id_color_text_secondary，深浅两态均可读），不动。 */
+  /** r800 恢复 r371：首页分段选中配色随主题成对同步（深色深灰胶囊白字，
+   * 防白底白字；浅色原 sys 资源） */
   private syncHomeSegmentColors(): void {
     if (Theme.isDark()) {
       this.homeSegmentOptions.selectedBackgroundColor = '#3A3A3C';
       this.homeSegmentOptions.selectedFontColor = '#FFFFFF';
     } else {
-      this.homeSegmentOptions.selectedBackgroundColor = $r('sys.color.segment_button_checked_foreground_color');
+      this.homeSegmentOptions.selectedBackgroundColor =
+        $r('sys.color.segment_button_checked_foreground_color');
       this.homeSegmentOptions.selectedFontColor = $r('sys.color.ohos_id_color_text_primary');
     }
   }
@@ -376,7 +385,6 @@ struct MainTabs {
     }
     // r371：首帧前先把分段选中配色按当前主题对齐一次（字段初值是浅色钉法，
     // 深色启动时靠这一下在挂载前纠正，之后靠 themeListener 跟随）
-    this.syncHomeSegmentColors();
   }
 
   aboutToDisappear(): void {
@@ -611,9 +619,7 @@ struct MainTabs {
     AppStorage.setOrCreate<number>(key, n + 1);
   }
 
-  /** r364：HomeTab 发布的分段计数到达后，原地改标题栏分段的条目文案
-   * （SegmentButtonOptions 为 @Observed，原地改字即刷新，与 r357–r362 同法；
-   * 文案未变不写，避免引擎高频推送下无谓惊动组件） */
+  /** r800 恢复：计数原地改分段文案（@Observed 选项，文案未变不写） */
   private onHomeBarCountsChanged(): void {
     const dl: string = `下载中(${this.barDlCount})`;
     const comp: string = `已完成(${this.barCompCount})`;
@@ -623,6 +629,19 @@ struct MainTabs {
       }
       if (this.homeSegmentOptions.buttons[1].text !== comp) {
         this.homeSegmentOptions.buttons[1].text = comp;
+      }
+    }
+  }
+
+  private onFilesBarCountsChanged(): void {
+    const texts: string[] = [
+      `全部(${this.barFilesCountAll})`, `视频(${this.barFilesCountVideo})`,
+      `照片(${this.barFilesCountPhoto})`, `音频(${this.barFilesCountAudio})`,
+      `其他(${this.barFilesCountOther})`
+    ];
+    for (let i = 0; i < texts.length && i < this.filesSegmentOptions.buttons.length; i++) {
+      if (this.filesSegmentOptions.buttons[i].text !== texts[i]) {
+        this.filesSegmentOptions.buttons[i].text = texts[i];
       }
     }
   }
@@ -647,6 +666,9 @@ struct MainTabs {
     if (key === 'audio') {
       return 3;
     }
+    if (key === 'other') {
+      return 4;
+    }
     return 0;
   }
 
@@ -660,23 +682,10 @@ struct MainTabs {
     if (index === 3) {
       return 'audio';
     }
-    return 'all';
-  }
-
-  /** r427：FileListView（页签形态）发布的筛选计数到达后，原地改标题栏
-   * 文件分段的条目文案（与 onHomeBarCountsChanged 同法，文案未变不写） */
-  private onFilesBarCountsChanged(): void {
-    const texts: string[] = [
-      `全部(${this.barFilesCountAll})`,
-      `视频(${this.barFilesCountVideo})`,
-      `照片(${this.barFilesCountPhoto})`,
-      `音频(${this.barFilesCountAudio})`
-    ];
-    for (let i = 0; i < texts.length && i < this.filesSegmentOptions.buttons.length; i++) {
-      if (this.filesSegmentOptions.buttons[i].text !== texts[i]) {
-        this.filesSegmentOptions.buttons[i].text = texts[i];
-      }
+    if (index === 4) {
+      return 'other';
     }
+    return 'all';
   }
 
   /** r427：FileListView 回发布的筛选键 → 对齐标题栏文件分段选中态。
@@ -758,7 +767,7 @@ struct MainTabs {
    * 迷你栏与页签栏是 56↔253.7 此消彼长的双段式（真机日志实证），变
    * 不成单条胶囊，用户拍板回本形态，细节见各版构建日志。 */
   private syncTabBarVisibility(): void {
-    // r451：判据并入滚动隐藏（下滑隐藏 / 上滑出现，各页签列表的
+    // r451：判据并入滚动隐藏（滑到底部才隐藏、离开底部恢复，各页签列表的
     // TabBarScrollHideTracker 经 'tabBarScrollHidden' 桥发布）。优先序：
     // 多选判据在前——多选期间桥已被复位为 false（进出多选的 Watch 与
     // 切页签的 onChange 都先复位该键、页面侧跟踪器多选期间亦自复位），
@@ -953,20 +962,141 @@ struct MainTabs {
    * r406：bottomBuilder 高度改按页签取（首页 44 / 其余 0，见 titleBar 处
    * r406 注），r405 的 44vp 透明空带随之消除；本构建器非首页渲染空不变。
    */
+  /**
+   * r800 回退原生 SegmentButton 操作逻辑（用户定改回之前那样）：点按由
+   * 组件原生处理（onItemClicked + $$ selectedIndexes），沉浸光感材质与
+   * 光效由组件 backgroundSystemMaterial 自带；宽度 100% 与搜索框同宽
+   * 居中（父行左右 12 边距与搜索行一致），选中胶囊原生可见。
+   * 内容区 Swiper 左右滑切页保留，选中态经回发布对齐。
+   */
+  /** r809：落点 x → 档位。胶囊各档宽按文案长度估算占比（计数位数
+   * 变化时占比随之微调），落点钳制在轨道内。 */
+  private segmentIndexAt(isHome: boolean, globalX: number): number {
+    const options: SegmentButtonOptions = isHome ? this.homeSegmentOptions : this.filesSegmentOptions;
+    const count: number = options.buttons.length;
+    const left: number = isHome ? this.homeSegGlobalX : this.filesSegGlobalX;
+    const width: number = isHome ? this.homeSegWidth : this.filesSegWidth;
+    if (count <= 0 || width <= 0) {
+      return -1;
+    }
+    const weights: number[] = [];
+    let total: number = 0;
+    for (let i = 0; i < count; i++) {
+      const raw: ResourceStr | undefined = options.buttons[i]?.text;
+      const len: number = typeof raw === 'string' ? raw.length : 4;
+      weights.push(len + 2);
+      total += len + 2;
+    }
+    let x: number = globalX - left;
+    if (x < 0) {
+      x = 0;
+    }
+    if (x >= width) {
+      x = width - 1;
+    }
+    let acc: number = 0;
+    for (let i = 0; i < count; i++) {
+      acc += weights[i] / total * width;
+      if (x < acc) {
+        return i;
+      }
+    }
+    return count - 1;
+  }
+
+  /** r809：拖动松手切档，与点按同一落点；先同步选中态再发信号。
+   * 松手后原生点按若迟到触发到旧档，300ms 内抑制（见 onItemClicked）。 */
+  private onSegmentDragEnd(isHome: boolean, globalX: number): void {
+    const index: number = this.segmentIndexAt(isHome, globalX);
+    if (index < 0) {
+      return;
+    }
+    this.segDragSuppressHome = isHome;
+    this.segDragSuppressIndex = index;
+    this.segDragSuppressUntil = Date.now() + 300;
+    if (isHome) {
+      this.homeSegmentIndexes = [index];
+      AppStorage.setOrCreate<number>('homeSegmentRequestIndex', index);
+      this.bumpHomeSignal('homeSegmentRequestSignal');
+    } else {
+      this.filesSegmentIndexes = [index];
+      this.onFilesBarSegmentClicked(index);
+    }
+  }
+
+  private segClickSuppressed(isHome: boolean, index: number): boolean {
+    return Date.now() < this.segDragSuppressUntil && this.segDragSuppressHome === isHome &&
+      index !== this.segDragSuppressIndex;
+  }
+
+  @Builder
+  private segmentTrack(isHome: boolean) {
+    if (isHome) {
+      SegmentButton({
+        options: this.homeSegmentOptions,
+        selectedIndexes: $homeSegmentIndexes,
+        onItemClicked: (index: number) => {
+          if (this.segClickSuppressed(true, index)) {
+            this.homeSegmentIndexes = [this.segDragSuppressIndex];
+            return;
+          }
+          AppStorage.setOrCreate<number>('homeSegmentRequestIndex', index);
+          this.bumpHomeSignal('homeSegmentRequestSignal');
+        }
+      })
+      .onAreaChange((oldArea: Area, newArea: Area) => {
+        this.homeSegGlobalX = Number(newArea.globalPosition.x);
+        this.homeSegWidth = Number(newArea.width);
+      })
+      .parallelGesture(
+        PanGesture({ fingers: 1, direction: PanDirection.Horizontal, distance: 12 })
+          .onActionEnd((event: GestureEvent) => {
+            if (event.fingerList.length > 0) {
+              this.onSegmentDragEnd(true, event.fingerList[0].globalX);
+            }
+          })
+      )
+    } else {
+      SegmentButton({
+        options: this.filesSegmentOptions,
+        selectedIndexes: $filesSegmentIndexes,
+        onItemClicked: (index: number) => {
+          if (this.segClickSuppressed(false, index)) {
+            this.filesSegmentIndexes = [this.segDragSuppressIndex];
+            return;
+          }
+          this.onFilesBarSegmentClicked(index);
+        }
+      })
+      .onAreaChange((oldArea: Area, newArea: Area) => {
+        this.filesSegGlobalX = Number(newArea.globalPosition.x);
+        this.filesSegWidth = Number(newArea.width);
+      })
+      .parallelGesture(
+        PanGesture({ fingers: 1, direction: PanDirection.Horizontal, distance: 12 })
+          .onActionEnd((event: GestureEvent) => {
+            if (event.fingerList.length > 0) {
+              this.onSegmentDragEnd(false, event.fingerList[0].globalX);
+            }
+          })
+      )
+    }
+  }
+
   @Builder
   private homeBarSegmentRow() {
+    // r801 e6之前原样：Column左右16边距，分段自然尺寸
+    // r810：轨道在 44 高行内底对齐——上方留 8（与文件页搜索框上距
+    // 一致），下方搜索行上边距 8 即分段与搜索框间隔，与文件页
+    // 搜索框下边距 8 同为 8vp；此前顶对齐使行底空隙 8 与搜索行
+    // 上边距 8 叠加成 16vp。总高仍 100（8+36+8+40+8），与文件页
+    // 镜像一致（8+40+8+36+8）。
     Column() {
       if (this.selectedTab === 0) {
-        SegmentButton({
-          options: this.homeSegmentOptions,
-          selectedIndexes: $homeSegmentIndexes,
-          onItemClicked: (index: number) => {
-            AppStorage.setOrCreate<number>('homeSegmentRequestIndex', index);
-            this.bumpHomeSignal('homeSegmentRequestSignal');
-          }
-        })
+        this.segmentTrack(true);
       }
     }.padding({ left: 16, right: 16 }).width('100%').height('100%')
+    .justifyContent(FlexAlign.End)
   }
 
   /** r427：标题栏 bottomBuilder 按页签分派（与 tabBarTitleRow 同式）：
@@ -1110,16 +1240,9 @@ struct MainTabs {
             })
         }
       }.padding({ left: 16, right: 16, top: 8, bottom: 8 }).width('100%')
-      // 筛选分段行（计数走选项原地改字，选中黑底白字——见
-      // filesSegmentOptions 字段注）
+      // 筛选分段行（r785 自绘同首页，选中黑底白字定版不变）
       Row() {
-        SegmentButton({
-          options: this.filesSegmentOptions,
-          selectedIndexes: $filesSegmentIndexes,
-          onItemClicked: (index: number) => {
-            this.onFilesBarSegmentClicked(index);
-          }
-        })
+        this.segmentTrack(false);
       }.padding({ left: 16, right: 16, bottom: 8 }).width('100%')
     }.width('100%').height('100%')
   }
@@ -1188,7 +1311,7 @@ struct MainTabs {
         // r424：页签形态传 tabHosted（标题改由宿主标题栏承载、根 Scroll
         // 绑 TabScrollers.settings）；压栈 'Settings' 目标页不传、保持原样
         if (this.visitedTabs[3]) {
-          Settings({ bottomPadding: 96, tabHosted: true })
+          Settings({ bottomPadding: 132, tabHosted: true }) // r787：底部日志/关于不被悬浮导航栏遮挡（原96贴栏）
         } else {
           Column() {}.width('100%').height('100%')
         }
@@ -1203,7 +1326,7 @@ struct MainTabs {
     // 只点按切页签：关掉内容区滑动切页。切换动画时长 300ms（r281：原为 0，
     // 会把选中光效的流动动画一并压掉；300 与奇妙下载录屏里光效时长一致）
     .scrollable(false)
-    .animationDuration(300)
+    .animationDuration(320)
     .onChange((index: number) => {
       // r394（追加）：程序切换（跳首页 / 回浏览器，发起处已记目标下标）的
       // 回调不算手动切换；其余下标变化都是用户点按 → “回浏览器”武装作废

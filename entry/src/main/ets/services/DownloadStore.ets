@@ -30,7 +30,8 @@ const CREATE_TASK_TABLE: string =
   'speed_limit_kb INTEGER, scheduled_at INTEGER, audio_url TEXT, ' +
   "mirror_urls TEXT DEFAULT '[]', priority INTEGER DEFAULT 0, " +
   "artifact_paths TEXT DEFAULT '[]', quality_key TEXT DEFAULT '', " +
-  'quality_bandwidth INTEGER DEFAULT 0, quality_height INTEGER DEFAULT 0)';
+  'quality_bandwidth INTEGER DEFAULT 0, quality_height INTEGER DEFAULT 0, ' +
+  "web_page_source_url TEXT DEFAULT '')";
 
 const CREATE_SEGMENT_TABLE: string =
   'CREATE TABLE IF NOT EXISTS segments (' +
@@ -57,7 +58,7 @@ const TASK_COLUMNS: string[] = ['id', 'url', 'file_name', 'file_path', 'total_si
   'hls_done_segments', 'hls_playlist_key', 'hls_bytes_done', 'playlist_text',
   'hls_total_segments', 'speed_limit_kb', 'scheduled_at', 'audio_url',
   'mirror_urls', 'priority', 'artifact_paths', 'quality_key',
-  'quality_bandwidth', 'quality_height'];
+  'quality_bandwidth', 'quality_height', 'web_page_source_url'];
 
 const TASK_COLUMNS_LITE: string[] = ['id', 'url', 'file_name', 'file_path', 'total_size',
   'downloaded_size', 'status', 'speed', 'created_at', 'error_message',
@@ -65,7 +66,7 @@ const TASK_COLUMNS_LITE: string[] = ['id', 'url', 'file_name', 'file_path', 'tot
   'cookies', 'additional_headers', 'transcode_error', 'etag', 'last_modified',
   'hls_done_segments', 'hls_playlist_key', 'hls_bytes_done', 'hls_total_segments',
   'speed_limit_kb', 'scheduled_at', 'audio_url', 'mirror_urls', 'priority',
-  'artifact_paths', 'quality_key', 'quality_bandwidth', 'quality_height'];
+  'artifact_paths', 'quality_key', 'quality_bandwidth', 'quality_height', 'web_page_source_url'];
 
 export class DownloadStore {
   private static instance: DownloadStore | null = null;
@@ -138,7 +139,8 @@ export class DownloadStore {
       'audio_url TEXT', "mirror_urls TEXT DEFAULT '[]'",
       'priority INTEGER DEFAULT 0', "artifact_paths TEXT DEFAULT '[]'",
       "quality_key TEXT DEFAULT ''", 'quality_bandwidth INTEGER DEFAULT 0',
-      'quality_height INTEGER DEFAULT 0'];
+      'quality_height INTEGER DEFAULT 0',
+      "web_page_source_url TEXT DEFAULT ''"];
     const existingColumns: Set<string> = new Set<string>();
     const pragmaSet: relationalStore.ResultSet =
       await store.querySql('PRAGMA table_info(downloads)');
@@ -215,7 +217,8 @@ export class DownloadStore {
       artifact_paths: task.artifactPathsJson,
       quality_key: task.qualityKey,
       quality_bandwidth: task.qualityBandwidth,
-      quality_height: task.qualityHeight
+      quality_height: task.qualityHeight,
+      web_page_source_url: task.webPageSourceUrl
     };
     // 清单正文只在确实持有它时才写，避免用空串覆盖库里已有的值
     if (includePlaylist) {
@@ -547,6 +550,10 @@ export class DownloadStore {
     const qualityHeightCol: number = resultSet.getColumnIndex('quality_height');
     if (qualityHeightCol >= 0 && !resultSet.isColumnNull(qualityHeightCol)) {
       task.qualityHeight = resultSet.getLong(qualityHeightCol);
+    }
+    const sourceUrlCol: number = resultSet.getColumnIndex('web_page_source_url');
+    if (sourceUrlCol >= 0 && !resultSet.isColumnNull(sourceUrlCol)) {
+      task.webPageSourceUrl = resultSet.getString(sourceUrlCol);
     }
     if (withPlaylist) {
       task.playlistText = resultSet.getString(24) ?? '';

@@ -23,7 +23,7 @@ import EntryAbility from '../entryability/EntryAbility';
 import { PlayerQueue, PlayerQueueItem } from '../services/PlayerQueue';
 import { ImageQueue, ImageQueueItem } from '../services/ImageQueue';
 import { DownloadEngine } from '../services/DownloadEngine';
-import { MediaHelper } from '../services/MediaHelper';
+import { MediaHelper, SavePickerItem } from '../services/MediaHelper';
 import { HlsDownloader } from '../services/HlsDownloader';
 import { SettingsStore } from '../services/SettingsStore';
 import { Scheduler } from '../services/Scheduler';
@@ -31,12 +31,13 @@ import { Theme } from '../services/Theme';
 import { TabScrollers, HOME_BAR_BOTTOM_HEIGHT, TabBarScrollHideTracker } from '../services/TabScrollers';
 import { DownloadTaskInfo, ProgressEvent, TaskStatus, audioStageText, stageHlsPercent } from '../models/DownloadTask';
 import { ShareParser, ShareParseResult, ShareCandidate } from '../services/ShareParser';
-import { ShareParseSession } from '../services/ShareParseSession';
+import { ShareParseSession, registerHostYtExtractor } from '../services/ShareParseSession';
 import { ShareCandidateDispatcher } from '../services/ShareCandidateDispatcher';
 import { QualityProbe, QualityOption, QualityFetchResult } from '../services/QualityProbe';
 import { PageMediaProbe, PageMediaCandidate, PageMediaResult } from '../services/PageMediaProbe';
 import { GenericPageSniff, GenericPageSniffResult } from '../services/GenericPageSniff';
 import { OneDriveShare } from '../services/OneDriveShare';
+import { PikPakShare } from '../services/PikPakShare';
 import { extOfFile } from '../services/FilePostProcess';
 import { formatSize, guessFileName, isTwitterStatusUrl, maskUrlPassword } from '../utils/UrlUtils';
 import { HttpClient } from '../utils/HttpClient';
@@ -45,7 +46,9 @@ import { CdpFetcher, CapturedPlaylist } from '../services/CdpFetcher';
 import { CdpPassiveSniffer } from '../services/CdpPassiveSniffer';
 import { buildMsBarContent, MsBarParams, MultiSelectBarHost, MS_BAR_SWAP_DELAY_MS } from '../components/MultiSelectBarDialog';
 import { logInfo, logWarn, redactUrlForLog } from '../utils/Logger';
-import { NewDownloadDialog, DeleteConfirmDialog, ShareParseDialog, ShareResultDialog, SpeedLimitDialog, MirrorUrlDialog, QualitySelectDialog } from '../components/TaskDialogs';
+import { UiActivity } from '../utils/UiActivity';
+import { calcMenuWidth } from '../utils/MenuWidth';
+import { NewDownloadDialog, DeleteConfirmDialog, ShareParseDialog, ShareResultDialog, SpeedLimitDialog, MirrorUrlDialog, QualitySelectDialog, ShareParsePanel } from '../components/TaskDialogs';
 import { FileThumbnail } from '../components/FileThumbnail';
 import { ThumbKind } from '../services/ThumbnailService';
 import { GlassDialog } from '../components/GlassDialog';
@@ -168,8 +171,6 @@ interface DirectProbeInfo {
 
 @Component
 export struct HomeTab {
-  private static readonly AUDIO_EXTS: string[] =
-    ['.mp3', '.m4a', '.aac', '.flac', '.wav', '.ogg', '.opus'];
   /** 顶部安全区高度（vp）：沉浸式下顶栏避让状态栏用，照抄 BrowserLite 同款写法 */
   @StorageProp('topInsetVp') topInsetVp: number = 48;
   @State tasks: DownloadTaskInfo[] = [];
@@ -184,6 +185,11 @@ export struct HomeTab {
   @State clipboardUrl: string = '';
   /** 分段：'downloading' 下载中 / 'completed' 已完成 */
   @State segment: string = 'downloading';
+  /** r808：首页改单列表切换（去掉双页 Swiper）——下载中/已完成共用
+   * 一个 List、一个 Scroller（TabScrollers.home），点按分段只落 segment
+   * 换 visibleTasks 数据源。拖选/边缘自动滚动整套照文件页单当前列表
+   * 口径：拖选层、行坐标、列表边界、Scroller 恒指向同一可见列表，
+   * 不再有双页同挂载时 segment 与实际页脱节滚错页的问题 */
   /** r364：分段组件本体迁 MainTabs 根原生标题栏的 bottomBuilder（标题栏托管，
    * 用户点选的收尾路线）——r357–r363 七版实证：ArkUI 具名组件材质在页内
    * 一律不渲染（两代 SegmentButton、tab/capsule 两型、门控/无门控/默认
@@ -281,6 +287,10 @@ export struct HomeTab {
    * 纹丝不动即判定到头停表） */
   private dragSelAutoPrevOffset: number = 0;
   private dragSelAutoStuckArm: boolean = false;
+  /** r807：到头判定防误停——偏移连续不变拍数，满 3 拍才停表
+   * （单拍不变可能只是滚动尚未生效/回弹，旧逻辑一拍即停、
+   * 手指停住不动时不再重启，拖到底部选不到下面） */
+  private dragSelAutoStuckCount: number = 0;
   /** r449：智感握姿（用户拍板「握姿优先」路线）——订阅 multimodalAwareness
    * motion 的 holdingHandChanged：左手握持 → + 号 FAB 滑到左下，右手握持
    * → 回右下；双手 / 未握持 / 未知保持当前侧不抖动。该事件无初始值查询
@@ -365,13 +375,13 @@ export struct HomeTab {
    * FAB 自己的滚动门，显隐改与页签栏共用同一状态：本体 if 条件 =
    * !multiSelect（r276 最高优先，不变）&& !fabBarHidden；fabBarHidden
    * 是 'tabBarScrollHidden' 桥的镜像（与 MainTabs 同式 @StorageProp
-   * 消费同一本体），由本页的 TabBarScrollHideTracker 写入——下滑达
-   * 阈值两者同藏、上滑达阈值（滚动中即可）两者同现、到顶同显。显隐
+   * 消费同一本体），由本页的 TabBarScrollHideTracker 写入——滑到底部
+   * 两者同藏、离开底部两者同现、到顶同显（2026-12-20 用户定版）。显隐
    * 转场仍是本体 200ms 透明度淡变，与栏的原生动画读作同一动作。
    * r453：撤除 r450 的静止自动变淡（用户「我不要自动变淡」）——
    * fabDimmed 状态与变淡计时整套删除，FAB 可见时恒实心（opacity 1） */
   @StorageProp('tabBarScrollHidden') fabBarHidden: boolean = false;
-  /** r451：底部页签栏滚动隐藏跟踪器（下滑隐藏 / 上滑出现，判定与阈值
+  /** r451：底部页签栏滚动隐藏跟踪器（滑到底部才隐藏、离开底部恢复，判定与阈值
    * 见 TabScrollers 的 TabBarScrollHideTracker 注）——任务 List 的
    * onDidScroll 喂当前 offset，多选期间 suppressed 让位多选规则；
    * 结果写 'tabBarScrollHidden' 桥：MainTabs 据此显隐页签栏，r452 起
@@ -501,7 +511,13 @@ export struct HomeTab {
     // r475：任务态可能刚进入 DOWNLOADING，校准停滞节拍定时器启停
     this.syncStallTickTimer();
   };
+  /** r783：乐观删除中 id 集——卡片已先移除，后台删相册/引擎期间迟到
+   * 状态事件不得把卡片推回；保留/失败恢复时先摘除再放回 */
+  private deletingTaskIds: Set<string> = new Set<string>();
   private statusListener: (task: DownloadTaskInfo) => void = (task: DownloadTaskInfo) => {
+    if (this.deletingTaskIds.has(task.id)) {
+      return;
+    }
     if (task.status === TaskStatus.COMPLETED || task.status === TaskStatus.FAILED ||
       task.status === TaskStatus.CANCELED || task.status === TaskStatus.PAUSED) {
       this.hlsSpeedSamples.delete(task.id);
@@ -552,6 +568,8 @@ export struct HomeTab {
   private editorController: CustomDialogController | null = null;
   private shareParseController: CustomDialogController | null = null;
   private shareResultController: CustomDialogController | null = null;
+  /** r759：录制防重复提交 */
+  private ytRecordStarting: boolean = false;
   /** r751：下载前画质确认弹窗控制器与会话代次——qualityGeneration 每开一轮
    * 探测自增，迟到探测结果按代次丢弃；qualityBusy 挡重复提交，busy 代次
    * 保证只有本轮能释放忙标记；pendingQualityOpen/qualityHandoffPending 是
@@ -871,7 +889,7 @@ export struct HomeTab {
    * 页签栏隐藏跟踪器；offset 直读 Scroller 本体（与拖选边缘自动滚动
    * 同一读法），多选态作 suppressed 传入 */
   private onBarScrollFeed(): void {
-    this.barScrollHide.feed(TabScrollers.home.currentOffset().yOffset, this.multiSelect);
+    this.barScrollHide.feed(TabScrollers.home.currentOffset().yOffset, this.multiSelect, TabScrollers.home.isAtEnd());
   }
 
   /** r449：按当前侧位与实测栈宽算 FAB 平移量（栈宽未知时恒 0、不乱跳；
@@ -1381,7 +1399,11 @@ export struct HomeTab {
         base = `HLS流·已下载${this.formatSizeCompact(this.displayDownloadedBytes(task))}`;
       }
     } else if (task.totalSize > 0) {
-      base = `已下载${this.formatProgressCompact(task.downloadedSize, task.totalSize)}`;
+      // r769：任务卡带百分比（下载中封顶99%，完成才100%）
+      const pctRaw: number = Math.floor(task.downloadedSize / task.totalSize * 100);
+      const pct: number = task.status === TaskStatus.DOWNLOADING
+        ? Math.min(99, Math.max(0, pctRaw)) : Math.min(100, Math.max(0, pctRaw));
+      base = `已下载${this.formatProgressCompact(task.downloadedSize, task.totalSize)}·${pct}%`;
     } else {
       base = `已下载${this.formatSizeCompact(task.downloadedSize)}`;
     }
@@ -1609,6 +1631,13 @@ export struct HomeTab {
         ? `总大小${this.formatSizeCompact(task.totalSize)}·已完成`
         : `已下载${this.formatSizeCompact(task.downloadedSize)}·已完成`;
     }
+    // r784：直播录制优先于 HLS 分支——斗鱼 HLS 录制此前被下面 isM3u8 分支
+    // 截走只显示「HLS流·已下载」，虎牙 FLV 落 progressText 才有录制文案；
+    // 统一走 progressText 直播分支「直播录制中 mm:ss·大小」（暂停=停录收尾，
+    // LiveRecorder 停止置 isLiveRecording=false，不会停在录制文案）
+    if (task.isLiveRecording) {
+      return this.progressText(task);
+    }
     // r384：HLS 下载中专属文案——引擎窗口速度对 HLS 恒 0、总大小恒未知，下面
     // 的总大小分支进不去、原先只能落 progressText 的文案；这里直接按分片
     // 进度拼「已下载 · 分片」（速度由 taskSpeedText 以事件尾部平均单挂行尾）
@@ -1657,6 +1686,11 @@ export struct HomeTab {
         logWarn(`暂停失败: ${e.message}`);
       });
     } else if (task.status === TaskStatus.PAUSED || task.status === TaskStatus.QUEUED) {
+      if (task.url.startsWith('youtube-sabr://')) {
+        // r758：录制暂停=停录保存，继续=重新解析重录，不走普通下载器
+        this.openShareParse(task.url.substring('youtube-sabr://'.length), true);
+        return;
+      }
       this.engine.startTask(task.id).catch((e: Error) => {
         logWarn(`继续下载失败: ${e.message}`);
       });
@@ -1681,6 +1715,13 @@ export struct HomeTab {
    * 不一致。非 HLS 任务仍走下面 r401 的 DOM 重抓，一字不动。
    */
   private retryFailedTask(task: DownloadTaskInfo): void {
+    // r758：SABR 录制失败重试=重新解析原 watch 链接再录（旧任务保留）
+    if (task.url.startsWith('youtube-sabr://')) {
+      const watchUrl: string = task.url.substring('youtube-sabr://'.length);
+      logInfo(`SABR 录制重试，重新解析: ${watchUrl}`);
+      this.openShareParse(watchUrl, true);
+      return;
+    }
     if (task.isM3u8) {
       this.retryFailedHlsTask(task);
       return;
@@ -1890,7 +1931,7 @@ export struct HomeTab {
       if (area === undefined || area.h <= 0) {
         continue;
       }
-      if (area.y < hi && area.y + area.h > lo) {
+      if (area.y + area.h / 2 >= lo && area.y + area.h / 2 <= hi) { // r802 行中心扫过才选
         this.dragSelVisited.add(t.id);
         this.setTaskSelected(t.id, this.dragSelSelect);
       }
@@ -1970,6 +2011,7 @@ export struct HomeTab {
     }
     this.dragSelAutoPrevOffset = 0;
     this.dragSelAutoStuckArm = false;
+    this.dragSelAutoStuckCount = 0;
   }
 
   /** r448：按当前手指 Y 启停边缘自动滚动（拖选起手/拖动事件时调用；
@@ -2004,10 +2046,18 @@ export struct HomeTab {
       this.dragSelAutoStop();
       return;
     }
+    // r808：单列表恒滚 TabScrollers.home（照文件页 currentScroller
+    // 单当前列表口径，滚的正是可见列表）
     const offset: number = TabScrollers.home.currentOffset().yOffset;
+    // r807：连续 3 拍偏移不变才判定到头停表，防单拍误停
     if (this.dragSelAutoStuckArm && offset === this.dragSelAutoPrevOffset) {
-      this.dragSelAutoStop();
-      return;
+      this.dragSelAutoStuckCount++;
+      if (this.dragSelAutoStuckCount >= 3) {
+        this.dragSelAutoStop();
+        return;
+      }
+    } else {
+      this.dragSelAutoStuckCount = 0;
     }
     this.dragSelFillTo(this.dragSelIndexAt(this.dragSelFingerY));
     TabScrollers.home.scrollBy(0, edge[0] * edge[1]);
@@ -2038,6 +2088,7 @@ export struct HomeTab {
     this.dragSelClickGuard = '';
     this.dragSelFingerY = globalY;
     const id: string = this.dragSelRowAt(globalY);
+    logInfo(`dragSelBegin seg=${this.segment} hit=${id.length > 0 ? id : 'none'} y=${Math.round(globalY)}`);
     if (id.length === 0) {
       this.dragSelActive = false;
       this.dragSelLastIdx = -1;
@@ -2160,6 +2211,24 @@ export struct HomeTab {
     snapshot.forEach((path: string) => {
       paths.push(path);
     });
+    // r783：乐观移除——确认后卡片立即消失，不等相册删除/引擎删任务
+    // （直播停录等待也在后台）；相册失败保留/路径变化/删除失败的
+    // 任务按原位置恢复（见下方 keptIds 恢复段）
+    const removedSnapshot: DownloadTaskInfo[] = [];
+    const removedIndex: Map<string, number> = new Map<string, number>();
+    for (const id of ids) {
+      const idx: number = this.tasks.findIndex((x: DownloadTaskInfo) => x.id === id);
+      if (idx >= 0) {
+        removedSnapshot.push(this.tasks[idx]);
+        removedIndex.set(id, idx);
+      }
+      this.deletingTaskIds.add(id);
+    }
+    if (removedSnapshot.length > 0) {
+      this.tasks = this.tasks.filter((x: DownloadTaskInfo) => ids.indexOf(x.id) < 0);
+      this.tasksVersion++;
+      this.syncSegmentButton();
+    }
     let failedPaths: string[] = [];
     const ctx: common.UIAbilityContext = getContext(this) as common.UIAbilityContext;
     if (paths.length > 0 && MediaHelper.getGallerySyncDeleteEnabled(ctx)) {
@@ -2173,16 +2242,20 @@ export struct HomeTab {
     let keptGallery: number = 0;
     let keptChanged: number = 0;
     let deleteFailed: number = 0;
+    const keptIds: string[] = [];
     for (const id of ids) {
       const snapPath: string = snapshot.get(id) ?? '';
+      // r783：卡片已乐观移除，路径复核改看快照对象（引擎侧活对象）
       const t: DownloadTaskInfo | undefined =
-        this.tasks.find((x: DownloadTaskInfo) => x.id === id);
+        this.engine.getAllTasks().find((x: DownloadTaskInfo) => x.id === id);
       if (snapPath.length > 0 && failedPaths.indexOf(snapPath) >= 0) {
         keptGallery++;
+        keptIds.push(id);
         continue;
       }
       if (t && snapPath.length > 0 && t.filePath !== snapPath) {
         keptChanged++;
+        keptIds.push(id);
         continue;
       }
       this.logDeleteTask(id);
@@ -2190,8 +2263,30 @@ export struct HomeTab {
         await this.engine.deleteTask(id);
       } catch (e) {
         deleteFailed++;
+        keptIds.push(id);
         logWarn(`删除任务失败，任务 ${id} : ${(e as Error).message}`);
       }
+    }
+    // r783：保留/失败的任务恢复卡片（原位置、仍不在列表才放回）；
+    // 成功删除的摘除 deleting 标记。引擎已删掉的失败任务不复活。
+    for (const id of ids) {
+      this.deletingTaskIds.delete(id);
+    }
+    const restore: DownloadTaskInfo[] = removedSnapshot.filter((x: DownloadTaskInfo) =>
+      keptIds.indexOf(x.id) >= 0 &&
+      this.engine.getAllTasks().some((y: DownloadTaskInfo) => y.id === x.id) &&
+      !this.tasks.some((y: DownloadTaskInfo) => y.id === x.id));
+    if (restore.length > 0) {
+      const merged: DownloadTaskInfo[] = this.tasks.slice();
+      restore.sort((a: DownloadTaskInfo, b: DownloadTaskInfo) =>
+        (removedIndex.get(a.id) ?? 0) - (removedIndex.get(b.id) ?? 0));
+      for (const task of restore) {
+        const at: number = Math.min(removedIndex.get(task.id) ?? merged.length, merged.length);
+        merged.splice(at, 0, task);
+      }
+      this.tasks = merged;
+      this.tasksVersion++;
+      this.syncSegmentButton();
     }
     const notes: string[] = [];
     if (keptGallery > 0) {
@@ -2222,8 +2317,9 @@ export struct HomeTab {
         taskName: this.deleteTaskName,
         onConfirm: () => {
           this.closeDeleteConfirm();
-          this.deleteTasksWithGallery(ids).catch(() => {
-            // 忽略
+          this.deleteTasksWithGallery(ids).catch((e: Error) => {
+            // r782 P0：删除失败不再静默吞（假成功），提示用户
+            promptAction.showToast({ message: `删除失败：${e.message}` });
           });
           this.selectedTaskIds = [];
           this.multiSelect = false;
@@ -2236,6 +2332,7 @@ export struct HomeTab {
       // 弹窗位置固定：不随键盘起落避让位移（开始嗅探收键盘后不跳变）
       keyboardAvoidMode: KeyboardAvoidMode.NONE,
       autoCancel: true,
+      onWillDismiss: (action: DismissDialogAction) => { if (action.reason === DismissReason.PRESS_BACK) { action.dismiss(); } }, // r778：侧滑/返回关闭，点空白不关
       customStyle: false,
       backgroundColor: Color.Transparent,
       cornerRadius: 24,
@@ -2264,6 +2361,7 @@ export struct HomeTab {
       }
       records.push({
         utd: MediaHelper.shareUtdOfFileName(t.fileName),
+        label: MediaHelper.shareLabelOfFileName(t.fileName),
         uri: MediaHelper.toShareUri(t.filePath),
         title: t.fileName
       });
@@ -2285,32 +2383,26 @@ export struct HomeTab {
     }
   }
 
-  /** r345：另存选中任务（多选底部栏）——语义照文件页 saveAsSelected：逐个用保存
-   * 选择器另存（每个文件弹一次选择器），filePath 为空的任务跳过 */
+  /** 另存选中任务（多选底部栏）：一次保存选择器选目录批量另存，
+   * filePath 为空的任务跳过并计失败 */
   private async saveAsSelectedTasks(): Promise<void> {
     if (this.selectedTaskIds.length === 0) {
       return;
     }
     const ctx = getContext(this) as common.UIAbilityContext;
-    let done: number = 0;
-    let failed: number = 0;
+    const items: SavePickerItem[] = [];
+    let skipped: number = 0;
     for (const id of this.selectedTaskIds) {
       const t: DownloadTaskInfo | undefined = this.tasks.find((x: DownloadTaskInfo) => x.id === id);
       if (!t || t.filePath.length === 0) {
+        skipped++;
         continue;
       }
-      try {
-        const savedUri: string = await MediaHelper.exportViaSavePicker(ctx, t.filePath, t.fileName);
-        if (savedUri.length > 0) {
-          done++;
-        } else {
-          failed++;
-        }
-      } catch (e) {
-        failed++;
-        logWarn(`另存失败: ${(e as Error).message}`);
-      }
+      items.push({ filePath: t.filePath, fileName: t.fileName });
     }
+    const results: boolean[] = await MediaHelper.exportManyViaSavePicker(ctx, items);
+    const done: number = results.filter((r: boolean) => r).length;
+    const failed: number = items.length - done + skipped;
     promptAction.showToast({ message: `另存成功 ${done} 个，失败 ${failed} 个` });
   }
 
@@ -2330,8 +2422,9 @@ export struct HomeTab {
         taskName: this.deleteTaskName,
         onConfirm: () => {
           this.closeDeleteConfirm();
-          this.deleteTasksWithGallery(ids).catch(() => {
-            // 忽略
+          this.deleteTasksWithGallery(ids).catch((e: Error) => {
+            // r782 P0：删除失败不再静默吞（假成功），提示用户
+            promptAction.showToast({ message: `删除失败：${e.message}` });
           });
         },
         onDismiss: () => {
@@ -2342,6 +2435,7 @@ export struct HomeTab {
       // 弹窗位置固定：不随键盘起落避让位移（开始嗅探收键盘后不跳变）
       keyboardAvoidMode: KeyboardAvoidMode.NONE,
       autoCancel: true,
+      onWillDismiss: (action: DismissDialogAction) => { if (action.reason === DismissReason.PRESS_BACK) { action.dismiss(); } }, // r778：侧滑/返回关闭，点空白不关
       customStyle: false,
       backgroundColor: Color.Transparent,
       cornerRadius: 24,
@@ -2364,8 +2458,8 @@ export struct HomeTab {
         onConfirm: () => {
           const id: string = this.deleteTaskId;
           this.closeDeleteConfirm();
-          this.deleteTasksWithGallery([id]).catch(() => {
-            // 忽略
+          this.deleteTasksWithGallery([id]).catch((e: Error) => {
+            promptAction.showToast({ message: `删除失败：${e.message}` });
           });
         },
         onDismiss: () => {
@@ -2376,6 +2470,7 @@ export struct HomeTab {
       // 弹窗位置固定：不随键盘起落避让位移（开始嗅探收键盘后不跳变）
       keyboardAvoidMode: KeyboardAvoidMode.NONE,
       autoCancel: true,
+      onWillDismiss: (action: DismissDialogAction) => { if (action.reason === DismissReason.PRESS_BACK) { action.dismiss(); } }, // r778：侧滑/返回关闭，点空白不关
       customStyle: false,
       backgroundColor: Color.Transparent,
       cornerRadius: 24,
@@ -2420,9 +2515,23 @@ export struct HomeTab {
     }
   }
 
+
+  /** r817：24vids 聚合页套 Cloudflare 验证且播放器不唤醒只出头像图；
+   * 链接末尾 -p-tw-<推文ID> 直接改走现有推特解析，绕开该站 */
+  private rewrite24vids(url: string): string {
+    const m: RegExpExecArray | null =
+      /^https?:\/\/(?:www\.)?24vids\.com\/[^?#]*-p-tw-(\d+)/i.exec(url);
+    if (m === null) {
+      return url;
+    }
+    const rewritten: string = `https://x.com/i/status/${m[1]}`;
+    logInfo(`[r817] 24vids 提取推文ID走推特解析 id=${m[1]}`);
+    return rewritten;
+  }
+
   /** 下载剪贴板里的链接 */
   private async downloadClipboardUrl(): Promise<void> {
-    const url: string = this.clipboardUrl;
+    const url: string = this.rewrite24vids(this.clipboardUrl);
     this.clipboardUrl = '';
     if (url.length === 0) {
       return;
@@ -2472,17 +2581,24 @@ export struct HomeTab {
         onParseShare: async (text: string): Promise<boolean> => {
           return await this.parseShareForDialog(text, this.shareParseGeneration);
         },
-        registerWebExtractor: (fn: (url: string) => Promise<ShareParseResult>) => {
+        onShareParseCancel: () => {
+          // r772：取消即作废代次，迟到 tiers 不写 shareResult、不污染下一轮
+          ++this.shareParseGeneration;
+          this.shareResult = null;
+          this.shareParseOk = false;
+          logInfo('分享解析已作废（用户取消，迟到结果丢弃）');
+        },
+        registerWebExtractor: (fn: (url: string, quality?: number, estSize?: number) => Promise<ShareParseResult>) => {
           this.shareSession.webExtractor = fn;
         },
-        registerXhsWebExtractor: (fn: (url: string) => Promise<ShareParseResult>) => {
+        registerXhsWebExtractor: (fn: (url: string, quality?: number, estSize?: number) => Promise<ShareParseResult>) => {
           this.shareSession.xhsExtractor = fn;
         },
-        registerTwWebExtractor: (fn: (url: string) => Promise<ShareParseResult>) => {
+        registerTwWebExtractor: (fn: (url: string, quality?: number, estSize?: number) => Promise<ShareParseResult>) => {
           this.shareSession.twExtractor = fn;
         },
-        registerYtWebExtractor: (fn: (url: string) => Promise<ShareParseResult>) => {
-          this.shareSession.ytExtractor = fn;
+        registerYtWebExtractor: (_fn: (url: string, quality?: number, estSize?: number) => Promise<ShareParseResult>) => {
+          // r758：YouTube 录制走根层常驻宿主，弹窗面板不注册（防覆盖宿主）
         },
         onShareResultReady: (): ShareParseResult | null => {
           return this.shareResult;
@@ -2496,6 +2612,12 @@ export struct HomeTab {
         },
         onDownloadSelected: (indices: number[]): boolean[] => {
           const r: ShareParseResult | null = this.shareResult;
+          if (r !== null && indices.length > 0 && indices[0] < r.candidates.length &&
+            r.candidates[indices[0]].recordQuality > 0) {
+            const flags: boolean[] = r.candidates.map((): boolean => false);
+            flags[indices[0]] = this.dispatchShareCandidate(indices[0], false);
+            return flags;
+          }
           return r !== null ? ShareCandidateDispatcher.dispatchAllShareCandidates(r,
             getContext(this) as common.UIAbilityContext, indices) : [];
         },
@@ -2512,7 +2634,10 @@ export struct HomeTab {
       // r439：按用户决定退回 r434 之前的居中弹窗（撤 Bottom + width 100%
       // + keyboardAvoidMode 的底页口径，与删除确认/解析结果弹窗同式）
       alignment: DialogAlignment.Center,
-      autoCancel: true,
+      autoCancel: false, // r779：加号入口保留取消钮，点空白不关
+      onWillDismiss: (action: DismissDialogAction) => { // r778：侧滑/返回=取消（清理与取消钮同体），点空白不关
+        if (action.reason === DismissReason.PRESS_BACK) { this.qualityGeneration++; this.qualityBusy = false; ++this.shareParseGeneration; this.shareResult = null; this.shareParseOk = false; action.dismiss(); }
+      },
       customStyle: false,
       backgroundColor: Color.Transparent,
       cornerRadius: 24,
@@ -2546,6 +2671,7 @@ export struct HomeTab {
         url = extracted;
       }
     }
+    url = this.rewrite24vids(url);
     if (url.length === 0) {
       promptAction.showToast({ message: '请输入下载链接' });
       return '';
@@ -2587,6 +2713,12 @@ export struct HomeTab {
     }
     if (looksLikeDirectFileUrl(url)) {
       await this.confirmDirectDownload(url, fileName);
+      return '';
+    }
+    // r812：PikPak 分享页跳过 HEAD 直链判定，直接进适配器
+    const hostMatch2: RegExpExecArray | null = /^https?:\/\/([^/?#]+)/i.exec(url);
+    if (hostMatch2 !== null && PikPakShare.isShareHost(hostMatch2[1].toLowerCase())) {
+      await this.probePageQualityAndAdd(url, fileName);
       return '';
     }
     // 无扩展名/未知扩展名：先 HEAD 查 Content-Type/Disposition，
@@ -2720,7 +2852,12 @@ export struct HomeTab {
           : `估算码率 ${Math.max(1, Math.round(src.bandwidth / 1000))} Kbps`;
         parts.push(rateText);
       }
-      if (i === 0 && options.length > 1) {
+      // 最高画质只标多档视频的首档：图片/文件/音频混排与未知画质不标
+      const videoOptions: QualityOption[] = options.filter(
+        (o: QualityOption): boolean => !o.groupKey.startsWith('image-') &&
+          !o.groupKey.startsWith('archive-') && !o.groupKey.startsWith('installer-') &&
+          !o.groupKey.startsWith('audio-'));
+      if (videoOptions.length > 1 && videoOptions[0] === src && src.height > 0) {
         parts.push('最高画质');
       }
       if (options.length === 1) {
@@ -2739,7 +2876,8 @@ export struct HomeTab {
   private openQualityDialog(title: string, options: QualityOption[],
     onPick: (indices: number[]) => void, errorText: string = '',
     fallbackText: string = '', fallbackHint: string = '',
-    noteText: string = ''): void {
+    noteText: string = '',
+    sizeCandidates: PageMediaCandidate[] = []): void {
     const normalizedOptions: QualityOption[] = this.normalizeQualityOptions(options);
     const openQuality = (): void => {
       this.qualityController?.close();
@@ -2747,6 +2885,7 @@ export struct HomeTab {
         builder: QualitySelectDialog({
           title: title,
           options: normalizedOptions,
+          sizeCandidates: sizeCandidates,
           noteText: noteText,
           errorText: errorText,
           fallbackText: fallbackText,
@@ -2765,7 +2904,10 @@ export struct HomeTab {
         alignment: DialogAlignment.Center,
         // 弹窗位置固定：不随键盘起落避让位移（开始嗅探收键盘后不跳变）
         keyboardAvoidMode: KeyboardAvoidMode.NONE,
-        autoCancel: true,
+        autoCancel: false, // r781：加号流程保留取消钮，点空白不关
+        onWillDismiss: (action: DismissDialogAction) => { // 侧滑/返回=取消（清理与取消钮同体）
+        if (action.reason === DismissReason.PRESS_BACK) { this.qualityGeneration++; this.qualityBusy = false; action.dismiss(); }
+      },
         customStyle: false,
         backgroundColor: Color.Transparent,
         cornerRadius: 24,
@@ -2877,7 +3019,9 @@ export struct HomeTab {
         getContext(this) as common.UIAbilityContext, undefined,
         candidate.qualityKey.length > 0 ? candidate.qualityKey : undefined,
         candidate.bandwidth > 0 ? candidate.bandwidth : undefined,
-        candidate.height > 0 ? candidate.height : undefined);
+        candidate.height > 0 ? candidate.height : undefined,
+        candidate.sizeExact && candidate.estimatedBytes > 0 ?
+          candidate.estimatedBytes : undefined);
       this.engine.startTask(task.id).catch((e: Error) => {
         logWarn(`下载失败: ${e.message}`);
       });
@@ -2892,16 +3036,31 @@ export struct HomeTab {
   private async createPageCandidateTasks(candidates: PageMediaCandidate[],
     title: string): Promise<void> {
     let added: number = 0;
+    let lazyFailed: number = 0;
     for (const candidate of candidates) {
+      // r812：PikPak 懒取直链，勾选后才取 file_info
+      if (PikPakShare.isLazyUrl(candidate.url)) {
+        // r813：share/file id 落 qualityKey，引擎据此单连接+416刷新直链
+        candidate.qualityKey = candidate.url;
+      }
+      if (PikPakShare.isLazyUrl(candidate.url) &&
+        !await PikPakShare.fetchDirectLink(candidate)) {
+        lazyFailed++;
+        continue;
+      }
       if (await this.createPageCandidateTask(candidate, title)) {
         added++;
       }
     }
     this.closeEditor();
     if (added > 0) {
-      promptAction.showToast({ message: `已开始下载 ${added} 个` });
+      promptAction.showToast({ message: lazyFailed > 0
+        ? `已开始下载 ${added} 个，${lazyFailed} 个取直链失败（非视频需登录转存）`
+        : `已开始下载 ${added} 个` });
     } else {
-      promptAction.showToast({ message: '新建下载失败，请重试' });
+      promptAction.showToast({ message: lazyFailed > 0
+        ? '取直链失败：非视频文件需登录 PikPak 转存后下载'
+        : '新建下载失败，请重试' });
     }
   }
 
@@ -2914,35 +3073,7 @@ export struct HomeTab {
       return;
     }
     const candidates: PageMediaCandidate[] = result.candidates;
-    if (candidates.length === 1) {
-      const only: PageMediaCandidate = candidates[0];
-      if (!only.isHls && !only.isDash && !only.isAudio &&
-        (only.estimatedBytes <= 0 || only.height <= 0)) {
-        promptAction.showToast({ message: '正在获取文件大小…' });
-        let timerId: number = -1;
-        const timeoutPromise: Promise<boolean> = new Promise<boolean>(
-          (resolve: (value: boolean) => void) => {
-            timerId = setTimeout(() => {
-              resolve(false);
-            }, 8000);
-          });
-        try {
-          await Promise.race([
-            PageMediaProbe.probeDirectCandidate(only).then((): boolean => true),
-            timeoutPromise]);
-        } catch (e) {
-          logWarn(`单档直链复探失败: ${(e as Error).message}`);
-        } finally {
-          if (timerId >= 0) {
-            clearTimeout(timerId);
-          }
-        }
-        if (generation !== this.qualityGeneration || !this.showEditor) {
-          return;
-        }
-        result.options = PageMediaProbe.buildOptions(candidates);
-      }
-    }
+    // r785 P2：单候选大小/分辨率不再弹窗前阻塞复探，弹窗打开后后台回填
     let options: QualityOption[] = result.options.slice();
     if (options.length !== candidates.length) {
       options = [];
@@ -2990,7 +3121,7 @@ export struct HomeTab {
       if (picked.length > 0) {
         this.createPageCandidateTasks(picked, result.title);
       }
-    }, '', '', '', result.noteText);
+    }, '', '', '', result.noteText, candidates);
   }
 
   /** 候选可疑判定（触发通用嗅探兜底）：无候选/未知单档/预览小图低画质 */
@@ -2998,6 +3129,25 @@ export struct HomeTab {
     const candidates: PageMediaCandidate[] = result.candidates;
     if (candidates.length === 0) {
       return 'no-candidate';
+    }
+    let hasMedia: boolean = false;
+    for (let i: number = 0; i < candidates.length; i++) {
+      if (!PageMediaProbe.isNonMedia(candidates[i])) {
+        hasMedia = true;
+        break;
+      }
+    }
+    if (!hasMedia) {
+      return 'non-media-only';
+    }
+    // 单视频候选尺寸未知（清单无 RESOLUTION 且分片探测被 CDN 指纹拒绝，
+    // 如 18mh）：静态结果本身可用，只补一轮隐藏 Web 读 video 尺寸回填，
+    // 不走整轮通用嗅探合并，避免重复候选（2026-12-20 第五轮）。
+    const videoCandidates: PageMediaCandidate[] = candidates.filter(
+      (c: PageMediaCandidate): boolean =>
+        !PageMediaProbe.isNonMedia(c) && !c.isAudio);
+    if (videoCandidates.length === 1 && videoCandidates[0].height <= 0) {
+      return 'unknown-height';
     }
     if (candidates.length === 1) {
       const c: PageMediaCandidate = candidates[0];
@@ -3014,11 +3164,98 @@ export struct HomeTab {
     return '';
   }
 
+  /**
+   * 尺寸未知补探：隐藏 Web（浏览器内核同 profile）载页读 video 元素
+   * videoWidth/videoHeight 回填单视频候选。CDN 拒系统栈/uTLS/aria2
+   * 指纹时浏览器内核仍可过（2026-12-20 18mh 五轮实证）。
+   * 超时封顶 12 秒，失败保留未知画质不阻塞下载；不合并嗅探候选。
+   */
+  private async fillUnknownHeightFromWeb(url: string,
+    result: PageMediaResult,
+    preStarted: Promise<GenericPageSniffResult> | null = null,
+    preStartedOwner: number = 0): Promise<void> {
+    const videoCandidates: PageMediaCandidate[] = result.candidates.filter(
+      (c: PageMediaCandidate): boolean =>
+        !PageMediaProbe.isNonMedia(c) && !c.isAudio);
+    if (videoCandidates.length !== 1 || videoCandidates[0].height > 0) {
+      return;
+    }
+    logInfo('[r688] web-size-probe start timeoutMs=12000');
+    try {
+      let sniff: GenericPageSniffResult;
+      if (preStarted !== null) {
+        // 投机嗅探预算20s，本分支仍按原12s封顶等待
+        let timerId: number = -1;
+        const capped: Promise<GenericPageSniffResult | null> =
+          new Promise<GenericPageSniffResult | null>(
+            (resolve: (value: GenericPageSniffResult | null) => void) => {
+              timerId = setTimeout(() => {
+                resolve(null);
+              }, 12000);
+            });
+        const raced: GenericPageSniffResult | null =
+          await Promise.race([preStarted, capped]);
+        if (timerId >= 0) {
+          clearTimeout(timerId);
+        }
+        if (raced === null) {
+          GenericPageSniff.cancelCurrentSniff(preStartedOwner);
+          logWarn('[r785] web-size-probe speculative capped, keep unknown');
+          return;
+        }
+        sniff = raced;
+      } else {
+        sniff = await GenericPageSniff.sniff(url, 12000);
+      }
+      const height: number = Math.max(sniff.maxVideoHeight, sniff.videoHeight);
+      if (height > 0) {
+        videoCandidates[0].height = height;
+        if (sniff.videoWidth > 0) {
+          videoCandidates[0].width = sniff.videoWidth;
+        }
+        result.options = PageMediaProbe.buildOptions(result.candidates);
+        logInfo(`[r688] web-size-probe applied width=${videoCandidates[0].width} height=${height}`);
+      } else {
+        logWarn('[r688] web-size-probe no-size keep unknown');
+      }
+    } catch (e) {
+      logWarn(`[r688] web-size-probe failed keep unknown: ${(e as Error).message}`);
+    }
+  }
+
   /** 通用嗅探兜底：隐藏 Web 载页收集媒体，再组候选弹画质确认 */
-  private async tryGenericSniff(url: string, generation: number): Promise<boolean> {
+  private async tryGenericSniff(url: string, generation: number,
+    first: PageMediaResult | null = null, timeoutMs: number = 20000,
+    preStarted: Promise<GenericPageSniffResult> | null = null,
+    preStartedOwner: number = 0): Promise<boolean> {
     promptAction.showToast({ message: '正在通用嗅探页面媒体…' });
     try {
-      const sniff: GenericPageSniffResult = await GenericPageSniff.sniff(url);
+      let sniff: GenericPageSniffResult;
+      if (preStarted !== null) {
+        // r785 P2：投机并行已启动的嗅探按本分支预算封顶等待，
+        // 超时取消投机嗅探、按无结果走原兜底（不拖满其20s预算）
+        let timerId: number = -1;
+        const capped: Promise<GenericPageSniffResult | null> =
+          new Promise<GenericPageSniffResult | null>(
+            (resolve: (value: GenericPageSniffResult | null) => void) => {
+              timerId = setTimeout(() => {
+                resolve(null);
+              }, timeoutMs);
+            });
+        const raced: GenericPageSniffResult | null =
+          await Promise.race([preStarted, capped]);
+        if (timerId >= 0) {
+          clearTimeout(timerId);
+        }
+        if (raced === null) {
+          GenericPageSniff.cancelCurrentSniff(preStartedOwner);
+          logWarn('[r785] speculative sniff wait capped, cancelled');
+          return false;
+        }
+        sniff = raced;
+      } else {
+        sniff = await GenericPageSniff.sniff(url, timeoutMs);
+      }
       this.lastSniffChallengePending = sniff.challengePending;
       if (generation !== this.qualityGeneration || !this.showEditor) {
         return false;
@@ -3037,8 +3274,18 @@ export struct HomeTab {
         item.bandwidth = pc.bandwidth;
         hinted.push(item);
       }
-      const result: PageMediaResult = await PageMediaProbe.fetchCandidatesFromSniffedUrls(
-        url, sniff.urls, sniff.title, sniff.videoWidth, sniff.maxVideoHeight, hinted);
+      const sniffedResult: PageMediaResult =
+        await PageMediaProbe.fetchCandidatesFromSniffedUrls(
+          url, sniff.urls, sniff.title, sniff.videoWidth, sniff.maxVideoHeight, hinted);
+      const merged: PageMediaResult = PageMediaProbe.mergeResults(first, sniffedResult);
+      // r817：只有头像/垃圾图不算成功（验证后播放器未唤醒曾弹一堆头像），
+      // 剔除后为空走兜底弹窗引导浏览器验证/抓取
+      merged.candidates = merged.candidates.filter(
+        (c: PageMediaCandidate): boolean =>
+          !(PageMediaProbe.kindOf(c) === 'image' &&
+            PageMediaProbe.isJunkImageUrl(c.url)));
+      merged.options = PageMediaProbe.buildOptions(merged.candidates);
+      const result: PageMediaResult = merged;
       if (generation !== this.qualityGeneration || !this.showEditor) {
         return false;
       }
@@ -3097,6 +3344,23 @@ export struct HomeTab {
     const hostMatch: RegExpExecArray | null = /^https?:\/\/([^/?#]+)/i.exec(url);
     const host: string = hostMatch !== null ? hostMatch[1].toLowerCase() : '';
     try {
+      if (PikPakShare.isShareHost(host)) {
+        promptAction.showToast({ message: '正在解析 PikPak 分享链接…' });
+        const resolved: PageMediaResult | null = await PikPakShare.resolve(url,
+          (): boolean => generation !== this.qualityGeneration || !this.showEditor);
+        if (generation !== this.qualityGeneration || !this.showEditor) {
+          return;
+        }
+        if (resolved !== null && resolved.candidates.length > 0) {
+          this.releaseQualityBusy(generation);
+          await this.openPageQualityOptions(resolved, generation);
+          return;
+        }
+        logWarn('[r811] pikpak resolve failed, fallback dialog');
+        this.releaseQualityBusy(generation);
+        this.openFallbackDialog(url);
+        return;
+      }
       if (OneDriveShare.isShareHost(host)) {
         this.lastOneDriveShare = true;
         promptAction.showToast({ message: '正在解析 OneDrive 分享链接…' });
@@ -3121,28 +3385,73 @@ export struct HomeTab {
       promptAction.showToast({ message: '正在解析页面画质…' });
       let result: PageMediaResult | null = null;
       let probeError: string = '';
+      // r785 P2 条件并行竞速：静态解析 3.5 秒未回才投机启动隐藏 Web
+      // 嗅探并行跑；静态结果不可疑（高清多档）直接用并取消投机嗅探，
+      // 防低清抢先/宿主白占；可疑则等已启动的嗅探合并（省串行等待）。
+      let speculative: Promise<GenericPageSniffResult> | null = null;
+      let speculativeSettled: boolean = false;
+      let speculativeOwner: number = 0;
+      const cancelSpeculative = (): void => {
+        if (speculative !== null && !speculativeSettled) {
+          GenericPageSniff.cancelCurrentSniff(speculativeOwner);
+        }
+      };
+      const speculativeTimer: number = setTimeout(() => {
+        if (generation === this.qualityGeneration && this.showEditor &&
+          speculative === null) {
+          logInfo('[r785] static slow, speculative sniff start');
+          speculative = GenericPageSniff.sniff(url, 20000);
+          speculativeOwner = GenericPageSniff.currentSniffOwner();
+          speculative.then((): void => {
+            speculativeSettled = true;
+          }, (): void => {
+            speculativeSettled = true;
+          });
+        }
+      }, 3500);
       try {
         result = await PageMediaProbe.fetchCandidates(url);
       } catch (e) {
         probeError = (e as Error).message;
+      } finally {
+        clearTimeout(speculativeTimer);
       }
       if (generation !== this.qualityGeneration || !this.showEditor) {
+        cancelSpeculative();
         return;
       }
       if (result !== null && result.directMedia && result.candidates.length > 0) {
+        cancelSpeculative();
         this.releaseQualityBusy(generation);
         await this.openPageQualityOptions(result, generation);
         return;
       }
       const reason: string = result !== null ? this.suspiciousReason(result) : 'probe-exception';
+      if (reason === 'unknown-height' && result !== null) {
+        logInfo('[r681] generic-sniff trigger=unknown-height web-size-probe');
+        await this.fillUnknownHeightFromWeb(url, result, speculative, speculativeOwner);
+        if (generation !== this.qualityGeneration || !this.showEditor) {
+          return;
+        }
+        this.releaseQualityBusy(generation);
+        await this.openPageQualityOptions(result, generation);
+        return;
+      }
       if (reason.length > 0) {
         logInfo(`[r681] generic-sniff trigger=${reason}`);
-        const sniffed: boolean = await this.tryGenericSniff(url, generation);
+        const sniffed: boolean = await this.tryGenericSniff(url, generation, result,
+          reason === 'non-media-only' ? 8000 : 20000, speculative, speculativeOwner);
         if (sniffed) {
           this.releaseQualityBusy(generation);
           return;
         }
         if (generation !== this.qualityGeneration || !this.showEditor) {
+          return;
+        }
+        if (reason === 'non-media-only' && result !== null &&
+          result.candidates.length > 0) {
+          this.releaseQualityBusy(generation);
+          await this.openPageQualityOptions(result, generation);
           return;
         }
         if (this.lastSniffChallengePending) {
@@ -3163,6 +3472,7 @@ export struct HomeTab {
         this.openFallbackDialog(url);
         return;
       }
+      cancelSpeculative();
       if (result !== null && result.candidates.length > 0) {
         this.releaseQualityBusy(generation);
         await this.openPageQualityOptions(result, generation);
@@ -3223,26 +3533,22 @@ export struct HomeTab {
     const generation: number = ++this.qualityGeneration;
     this.qualityBusy = true;
     this.qualityBusyGeneration = generation;
-    promptAction.showToast({ message: '正在获取文件大小…' });
     try {
-      const info: DirectProbeInfo = presetSize > 0
-        ? { size: presetSize, width: 0, height: 0 }
-        : await this.probeDirectDownloadInfo(url);
-      if (generation !== this.qualityGeneration || !this.showEditor) {
-        return;
-      }
+      // r785 P2：直链不再弹窗前阻塞探大小（旧竞速8s），先出确认弹窗，
+      // 大小/分辨率后台探测回填行内；预探大小先标、回填补分辨率
       const name: string = fileName.length > 0 ? fileName
         : (presetName.length > 0 ? presetName : guessFileName(url));
       const option: QualityOption = this.makeSingleQualityOption('direct',
-        name.length > 0 ? name : '下载文件', info.size, 0, info.width, info.height);
+        name.length > 0 ? name : '下载文件', presetSize);
+      const candidate: PageMediaCandidate = new PageMediaCandidate();
+      candidate.url = url;
       this.releaseQualityBusy(generation);
       this.openQualityDialog('选择画质', [option], (indices: number[]) => {
         if (indices.length > 0) {
-          // Content-Disposition 文件名透传建任务（无扩展名直链靠它命名）
           this.createDirectTask(url,
             fileName.length > 0 ? fileName : presetName);
         }
-      });
+      }, '', '', '', '', [candidate]);
     } catch (e) {
       logWarn(`直链画质确认失败: ${(e as Error).message}`);
       promptAction.showToast({ message: '获取下载信息失败，请重试' });
@@ -3311,20 +3617,26 @@ export struct HomeTab {
       builder: ShareParseDialog({
         initialText: this.sharePrefillText,
         autoParse: autoParse,
-        registerWebExtractor: (fn: (url: string) => Promise<ShareParseResult>) => {
+        registerWebExtractor: (fn: (url: string, quality?: number, estSize?: number) => Promise<ShareParseResult>) => {
           this.shareSession.webExtractor = fn;
         },
-        registerXhsWebExtractor: (fn: (url: string) => Promise<ShareParseResult>) => {
+        registerXhsWebExtractor: (fn: (url: string, quality?: number, estSize?: number) => Promise<ShareParseResult>) => {
           this.shareSession.xhsExtractor = fn;
         },
-        registerTwWebExtractor: (fn: (url: string) => Promise<ShareParseResult>) => {
+        registerTwWebExtractor: (fn: (url: string, quality?: number, estSize?: number) => Promise<ShareParseResult>) => {
           this.shareSession.twExtractor = fn;
         },
-        registerYtWebExtractor: (fn: (url: string) => Promise<ShareParseResult>) => {
-          this.shareSession.ytExtractor = fn;
+        registerYtWebExtractor: (_fn: (url: string, quality?: number, estSize?: number) => Promise<ShareParseResult>) => {
+          // r758：YouTube 录制走根层常驻宿主，弹窗面板不注册（防覆盖宿主）
         },
         onParse: async (text: string): Promise<boolean> => {
           return await this.parseShareForDialog(text, generation);
+        },
+        onCancelParse: () => {
+          ++this.shareParseGeneration;
+          this.shareResult = null;
+          this.shareParseOk = false;
+          logInfo('分享解析已作废（用户取消，迟到结果丢弃）');
         },
         onDismiss: () => {
           if (this.shareParseOk) {
@@ -3338,7 +3650,10 @@ export struct HomeTab {
       // 不变（keyboardAvoidMode NONE 不随键盘起落位移）；贴底+NONE 会被
       // 键盘整窗盖住输入框，故不用贴底。
       alignment: DialogAlignment.Center,
-      autoCancel: true,
+      autoCancel: false,
+      onWillDismiss: (action: DismissDialogAction) => { // r778：侧滑/返回=取消（清理与取消钮同体），点空白不关
+        if (action.reason === DismissReason.PRESS_BACK) { ++this.shareParseGeneration; this.shareResult = null; this.shareParseOk = false; action.dismiss(); }
+      },
       customStyle: false,
       backgroundColor: Color.Transparent,
       cornerRadius: 24,
@@ -3388,6 +3703,7 @@ export struct HomeTab {
     this.shareResultController?.close();
     this.shareResultController = new CustomDialogController({
       builder: ShareResultDialog({
+        showCancel: true, // r781：加号流程候选保留取消钮
         result: r,
         onDownloadOne: (index: number): boolean => {
           return this.dispatchShareCandidate(index, false);
@@ -3396,12 +3712,19 @@ export struct HomeTab {
           return this.dispatchAllShareCandidates(r);
         },
         onDownloadSelected: (indices: number[]): boolean[] => {
+          if (indices.length > 0 && indices[0] < r.candidates.length &&
+            r.candidates[indices[0]].recordQuality > 0) {
+            const flags: boolean[] = r.candidates.map((): boolean => false);
+            flags[indices[0]] = this.dispatchShareCandidate(indices[0], false);
+            return flags;
+          }
           return ShareCandidateDispatcher.dispatchAllShareCandidates(r,
             getContext(this) as common.UIAbilityContext, indices);
         }
       }),
       alignment: DialogAlignment.Center,
-      autoCancel: true,
+      autoCancel: false, // r781：加号流程保留取消钮，点空白不关
+      onWillDismiss: (action: DismissDialogAction) => { if (action.reason === DismissReason.PRESS_BACK) { action.dismiss(); } },
       customStyle: false,
       backgroundColor: Color.Transparent,
       cornerRadius: 24,
@@ -3423,6 +3746,34 @@ export struct HomeTab {
     if (!r || index < 0 || index >= r.candidates.length) {
       return false;
     }
+    // r759：录制选档候选——用户选了分辨率才建录制任务开录，锁档按所选
+    const cand = r.candidates[index];
+    if (cand.recordQuality > 0) {
+      const extractor = this.shareSession.ytExtractor;
+      if (extractor === null || cand.recordWatchUrl.length === 0) {
+        promptAction.showToast({ message: '录制不可用，请重试' });
+        return false;
+      }
+      if (!ShareParser.youtubeLoginPresent()) {
+        promptAction.showToast({ message: '请先在 App 浏览器登录已满 18 岁的 YouTube 账号后重试' });
+        return false;
+      }
+      if (this.ytRecordStarting) {
+        promptAction.showToast({ message: '录制已在进行中' });
+        return true;
+      }
+      this.ytRecordStarting = true;
+      logInfo(`ShareParse youtube 用户选档录制 quality=${cand.recordQuality}p label=${cand.label}`);
+      extractor(cand.recordWatchUrl, cand.recordQuality, cand.sizeBytes).then(() => {
+        this.ytRecordStarting = false;
+        promptAction.showToast({ message: '录制完成' });
+      }).catch((e: Error) => {
+        this.ytRecordStarting = false;
+        const msg: string = e.message;
+        if (msg.length > 0) { promptAction.showToast({ message: msg }); }
+      });
+      return true;
+    }
     ShareCandidateDispatcher.dispatchAllShareCandidates(r,
       getContext(this) as common.UIAbilityContext, [index]);
     return true;
@@ -3435,6 +3786,12 @@ export struct HomeTab {
 
   /** r751：同步派发全部默认候选（快照去重+三态汇总在派发器） */
   private dispatchAllShareCandidates(r: ShareParseResult): boolean[] {
+    // r759：录制选档「全部下载」只录最高档（默认选中档）
+    if (r.candidates.length > 0 && r.candidates[0].recordQuality > 0) {
+      const flags: boolean[] = r.candidates.map((): boolean => false);
+      flags[0] = this.dispatchShareCandidate(0, false);
+      return flags;
+    }
     return ShareCandidateDispatcher.dispatchAllShareCandidates(r,
       getContext(this) as common.UIAbilityContext);
   }
@@ -3542,8 +3899,7 @@ export struct HomeTab {
     return task;
   }
 
-  private menuOffsetFor(area: ItemArea, menuH: number): MenuOffset {
-    const MENU_W: number = 240;
+  private menuOffsetFor(area: ItemArea, menuH: number, MENU_W: number): MenuOffset { // r781：宽按文字自适应
     const GAP: number = 8;
     const winSize: number[] = this.taskMenuWindowSize();
     const sw: number = winSize[0];
@@ -3575,17 +3931,46 @@ export struct HomeTab {
 
   // ---------------- 菜单与底弹窗 ----------------
 
+  /** r781：任务长按菜单可见项文案（与 taskMenuContent 条件同口径，供自适应宽） */
+  private taskMenuLabels(task: DownloadTaskInfo): string[] {
+    const labels: string[] = ['多选', '详细信息', '删除任务'];
+    if (task.status === TaskStatus.COMPLETED && this.canShareTask(task)) {
+      labels.push('分享', '另存为', '浏览位置');
+    } else if (task.status === TaskStatus.DOWNLOADING) {
+      labels.push('暂停下载');
+    } else if (task.status === TaskStatus.PAUSED || task.status === TaskStatus.QUEUED) {
+      labels.push('继续下载');
+    } else if (task.status === TaskStatus.FAILED) {
+      labels.push('重试');
+    }
+    if (task.status === TaskStatus.DOWNLOADING || task.status === TaskStatus.PAUSED ||
+      task.status === TaskStatus.QUEUED || task.status === TaskStatus.FAILED) {
+      labels.push(task.speedLimitKBps > 0 ? `限速（${task.speedLimitKBps} KB/s）` : '限速');
+      labels.push(task.priority === 1 ? '取消极速优先' : '设为极速优先');
+      labels.push('添加备用源');
+    }
+    if (task.status === TaskStatus.PAUSED || task.status === TaskStatus.QUEUED ||
+      task.status === TaskStatus.FAILED) {
+      labels.push(task.scheduledAt > Date.now() ?
+        `取消定时（${formatScheduleTime(task.scheduledAt)}）` : '定时开始');
+    }
+    return labels;
+  }
+
   /** 任务卡片长按菜单（磨砂玻璃弹窗，r270：位置改为贴卡片下方、左对齐，照奇妙下载；拿不到卡片位置时退回居中） */
   private openTaskMenu(task: DownloadTaskInfo): void {
     const generation: number = ++this.taskMenuGeneration;
     this.menuController?.close();
     this.menuTask = task;
-    // 全部窗口居中：任务菜单不再锚点定位，屏幕居中显示
-    const alignment: DialogAlignment = DialogAlignment.Center;
-    const offset: Offset = { dx: 0, dy: 0 };
+    const area: ItemArea | undefined = this.taskItemAreas.get(task.id);
+    const alignment: DialogAlignment = area ? DialogAlignment.TopStart : DialogAlignment.Center;
+    const menuW: number = calcMenuWidth(this.taskMenuLabels(task), false); // r781
+    const off: MenuOffset = area ? this.menuOffsetFor(area, 320, menuW) : { dx: 0, dy: 0 };
+    const offset: Offset = { dx: off.dx, dy: off.dy };
     this.menuController = new CustomDialogController({
       builder: GlassDialog({
-        alignStart: false,
+        showCancel: false, // r778：纯菜单/单选/信息窗无取消钮，点空白/返回/侧滑关闭
+        alignStart: true,
         contentBuilder: () => {
           this.taskMenuContent();
         },
@@ -3599,10 +3984,10 @@ export struct HomeTab {
       // 弹窗位置固定：不随键盘起落避让位移（开始嗅探收键盘后不跳变）
       keyboardAvoidMode: KeyboardAvoidMode.NONE,
       offset: offset,
-      autoCancel: true,
+      autoCancel: true, // r778：点空白关闭
       // r278：显式给窗口宽 240（= 内容卡宽）。SDK 文档：customStyle:false 且未设
       // 宽高时窗口宽按栅格自适应（约 334），卡片右边会挂一块空玻璃；设了宽按宽渲染。
-      width: 240,
+      width: menuW, // r781：按文字自适应宽
       // r277：customStyle 必须为 false，系统背板（沉浸光感）才会渲染；r275 改
       // true 后菜单全透明。位置靠 alignStart + menuOffsetFor 的 topInsetVp 补偿。
       customStyle: false,
@@ -3638,6 +4023,7 @@ export struct HomeTab {
       // 弹窗位置固定：不随键盘起落避让位移（开始嗅探收键盘后不跳变）
       keyboardAvoidMode: KeyboardAvoidMode.NONE,
       autoCancel: true,
+      onWillDismiss: (action: DismissDialogAction) => { if (action.reason === DismissReason.PRESS_BACK) { action.dismiss(); } }, // r778：侧滑/返回关闭，点空白不关
       customStyle: false,
       backgroundColor: Color.Transparent,
       cornerRadius: 24,
@@ -3678,6 +4064,7 @@ export struct HomeTab {
       // 弹窗位置固定：不随键盘起落避让位移（开始嗅探收键盘后不跳变）
       keyboardAvoidMode: KeyboardAvoidMode.NONE,
       autoCancel: true,
+      onWillDismiss: (action: DismissDialogAction) => { if (action.reason === DismissReason.PRESS_BACK) { action.dismiss(); } }, // r778：侧滑/返回关闭，点空白不关
       customStyle: false,
       backgroundColor: Color.Transparent,
       cornerRadius: 24,
@@ -3720,87 +4107,79 @@ export struct HomeTab {
   @Builder
   private taskMenuContent() {
     if (this.menuTask) {
-    Column() {
-      Button('多选').width('100%').height(48).fontSize(16).fontColor(Theme.text())
-        .backgroundColor(Color.Transparent).onClick(() => {
+    Column({ space: 0 }) {
+      Button('多选').width('100%').height(42).fontSize(16).fontColor(Theme.text())
+        .backgroundColor(Color.Transparent).borderRadius(0).border({ width: { bottom: 0.5 }, color: 'rgba(128,128,128,0.18)' }).onClick(() => {
           const t: DownloadTaskInfo | null = this.takeTaskMenuTask();
           this.multiSelect = true;
           if (t && !this.selectedTaskIds.includes(t.id)) {
             this.selectedTaskIds = [...this.selectedTaskIds, t.id];
           }
         })
-      Divider().strokeWidth(0.5).color('rgba(128,128,128,0.18)').margin({ left: 24, right: 24 })
-      if (this.menuTask!.status === TaskStatus.COMPLETED && this.canShareTask(this.menuTask!)) {
+            if (this.menuTask!.status === TaskStatus.COMPLETED && this.canShareTask(this.menuTask!)) {
         // 已完成且文件存在：奇妙下载同款 6 项（多选 / 分享 / 另存为 / 浏览位置 / 详细信息 / 删除任务）
-        Button('分享').width('100%').height(48).fontSize(16).fontColor(Theme.text())
-          .backgroundColor(Color.Transparent).onClick(() => {
+        Button('分享').width('100%').height(42).fontSize(16).fontColor(Theme.text())
+          .backgroundColor(Color.Transparent).borderRadius(0).border({ width: { bottom: 0.5 }, color: 'rgba(128,128,128,0.18)' }).onClick(() => {
             const t: DownloadTaskInfo | null = this.takeTaskMenuTask();
             if (t) {
               this.shareTask(t);
             }
           })
-        Divider().strokeWidth(0.5).color('rgba(128,128,128,0.18)').margin({ left: 24, right: 24 })
-        Button('另存为').width('100%').height(48).fontSize(16).fontColor(Theme.text())
-          .backgroundColor(Color.Transparent).onClick(() => {
+                Button('另存为').width('100%').height(42).fontSize(16).fontColor(Theme.text())
+          .backgroundColor(Color.Transparent).borderRadius(0).border({ width: { bottom: 0.5 }, color: 'rgba(128,128,128,0.18)' }).onClick(() => {
             const t: DownloadTaskInfo | null = this.takeTaskMenuTask();
             if (t) {
               this.saveAsTask(t);
             }
           })
-        Divider().strokeWidth(0.5).color('rgba(128,128,128,0.18)').margin({ left: 24, right: 24 })
-        Button('浏览位置').width('100%').height(48).fontSize(16).fontColor(Theme.text())
-          .backgroundColor(Color.Transparent).onClick(() => {
+                Button('浏览位置').width('100%').height(42).fontSize(16).fontColor(Theme.text())
+          .backgroundColor(Color.Transparent).borderRadius(0).border({ width: { bottom: 0.5 }, color: 'rgba(128,128,128,0.18)' }).onClick(() => {
             const t: DownloadTaskInfo | null = this.takeTaskMenuTask();
             if (t) {
               this.browseTaskLocation(t);
             }
           })
-        Divider().strokeWidth(0.5).color('rgba(128,128,128,0.18)').margin({ left: 24, right: 24 })
-      } else if (this.menuTask!.status === TaskStatus.DOWNLOADING) {
-        Button('暂停下载').width('100%').height(48).fontSize(16).fontColor(Theme.text())
-          .backgroundColor(Color.Transparent).onClick(() => {
+              } else if (this.menuTask!.status === TaskStatus.DOWNLOADING) {
+        Button('暂停下载').width('100%').height(42).fontSize(16).fontColor(Theme.text())
+          .backgroundColor(Color.Transparent).borderRadius(0).border({ width: { bottom: 0.5 }, color: 'rgba(128,128,128,0.18)' }).onClick(() => {
             const t: DownloadTaskInfo | null = this.takeTaskMenuTask();
             if (t) {
               this.togglePause(t);
             }
           })
-        Divider().strokeWidth(0.5).color('rgba(128,128,128,0.18)').margin({ left: 24, right: 24 })
-      } else if (this.menuTask!.status === TaskStatus.PAUSED || this.menuTask!.status === TaskStatus.QUEUED) {
-        Button('继续下载').width('100%').height(48).fontSize(16).fontColor(Theme.text())
-          .backgroundColor(Color.Transparent).onClick(() => {
+              } else if (this.menuTask!.status === TaskStatus.PAUSED || this.menuTask!.status === TaskStatus.QUEUED) {
+        Button('继续下载').width('100%').height(42).fontSize(16).fontColor(Theme.text())
+          .backgroundColor(Color.Transparent).borderRadius(0).border({ width: { bottom: 0.5 }, color: 'rgba(128,128,128,0.18)' }).onClick(() => {
             const t: DownloadTaskInfo | null = this.takeTaskMenuTask();
             if (t) {
               this.togglePause(t);
             }
           })
-        Divider().strokeWidth(0.5).color('rgba(128,128,128,0.18)').margin({ left: 24, right: 24 })
-      } else if (this.menuTask!.status === TaskStatus.FAILED) {
-        Button('重试').width('100%').height(48).fontSize(16).fontColor(Theme.text())
-          .backgroundColor(Color.Transparent).onClick(() => {
+              } else if (this.menuTask!.status === TaskStatus.FAILED) {
+        Button('重试').width('100%').height(42).fontSize(16).fontColor(Theme.text())
+          .backgroundColor(Color.Transparent).borderRadius(0).border({ width: { bottom: 0.5 }, color: 'rgba(128,128,128,0.18)' }).onClick(() => {
             const t: DownloadTaskInfo | null = this.takeTaskMenuTask();
             if (t) {
               this.togglePause(t);
             }
           })
-        Divider().strokeWidth(0.5).color('rgba(128,128,128,0.18)').margin({ left: 24, right: 24 })
-      }
+              }
       if (this.menuTask!.status === TaskStatus.DOWNLOADING || this.menuTask!.status === TaskStatus.PAUSED ||
         this.menuTask!.status === TaskStatus.QUEUED || this.menuTask!.status === TaskStatus.FAILED) {
         Button(this.menuTask!.speedLimitKBps > 0 ? `限速（${this.menuTask!.speedLimitKBps} KB/s）` : '限速')
-          .width('100%').height(48).fontSize(16).fontColor(Theme.text())
-          .backgroundColor(Color.Transparent).onClick(() => {
+          .width('100%').height(42).fontSize(16).fontColor(Theme.text())
+          .backgroundColor(Color.Transparent).borderRadius(0).border({ width: { bottom: 0.5 }, color: 'rgba(128,128,128,0.18)' }).onClick(() => {
             const t: DownloadTaskInfo = this.menuTask!;
             this.menuController?.close();
             this.openSpeedLimitDialog(t);
           })
-        Divider().strokeWidth(0.5).color('rgba(128,128,128,0.18)').margin({ left: 24, right: 24 })
-      }
+              }
       if (this.menuTask!.status === TaskStatus.DOWNLOADING || this.menuTask!.status === TaskStatus.PAUSED ||
         this.menuTask!.status === TaskStatus.QUEUED || this.menuTask!.status === TaskStatus.FAILED) {
         // Phase 4：极速优先开关 + 添加备用源（真生效：配额/多镜像，见引擎）
         Button(this.menuTask!.priority === 1 ? '取消极速优先' : '设为极速优先')
-          .width('100%').height(48).fontSize(16).fontColor(Theme.text())
-          .backgroundColor(Color.Transparent).onClick(() => {
+          .width('100%').height(42).fontSize(16).fontColor(Theme.text())
+          .backgroundColor(Color.Transparent).borderRadius(0).border({ width: { bottom: 0.5 }, color: 'rgba(128,128,128,0.18)' }).onClick(() => {
             const t: DownloadTaskInfo = this.menuTask!;
             const next: number = t.priority === 1 ? 0 : 1;
             this.menuController?.close();
@@ -3810,21 +4189,19 @@ export struct HomeTab {
               logWarn(`设置极速优先失败: ${e.message}`);
             });
           })
-        Divider().strokeWidth(0.5).color('rgba(128,128,128,0.18)').margin({ left: 24, right: 24 })
-        Button('添加备用源').width('100%').height(48).fontSize(16).fontColor(Theme.text())
-          .backgroundColor(Color.Transparent).onClick(() => {
+                Button('添加备用源').width('100%').height(42).fontSize(16).fontColor(Theme.text())
+          .backgroundColor(Color.Transparent).borderRadius(0).border({ width: { bottom: 0.5 }, color: 'rgba(128,128,128,0.18)' }).onClick(() => {
             const t: DownloadTaskInfo = this.menuTask!;
             this.menuController?.close();
             this.openMirrorDialog(t);
           })
-        Divider().strokeWidth(0.5).color('rgba(128,128,128,0.18)').margin({ left: 24, right: 24 })
-      }
+              }
       if (this.menuTask!.status === TaskStatus.PAUSED || this.menuTask!.status === TaskStatus.QUEUED ||
         this.menuTask!.status === TaskStatus.FAILED) {
         if (this.menuTask!.scheduledAt > Date.now()) {
           Button(`取消定时（${formatScheduleTime(this.menuTask!.scheduledAt)}）`)
-            .width('100%').height(48).fontSize(16).fontColor(Theme.text())
-            .backgroundColor(Color.Transparent).onClick(() => {
+            .width('100%').height(42).fontSize(16).fontColor(Theme.text())
+            .backgroundColor(Color.Transparent).borderRadius(0).border({ width: { bottom: 0.5 }, color: 'rgba(128,128,128,0.18)' }).onClick(() => {
               const t: DownloadTaskInfo = this.menuTask!;
               this.menuController?.close();
               this.engine.clearTaskSchedule(t.id).then(() => {
@@ -3833,31 +4210,28 @@ export struct HomeTab {
                 logWarn(`取消定时失败: ${e.message}`);
               });
             })
-          Divider().strokeWidth(0.5).color('rgba(128,128,128,0.18)').margin({ left: 24, right: 24 })
-        } else {
-          Button('定时开始').width('100%').height(48).fontSize(16).fontColor(Theme.text())
-            .backgroundColor(Color.Transparent).onClick(() => {
+                  } else {
+          Button('定时开始').width('100%').height(42).fontSize(16).fontColor(Theme.text())
+            .backgroundColor(Color.Transparent).borderRadius(0).border({ width: { bottom: 0.5 }, color: 'rgba(128,128,128,0.18)' }).onClick(() => {
               const t: DownloadTaskInfo = this.menuTask!;
               this.menuController?.close();
               this.openSchedulePicker(t);
             })
-          Divider().strokeWidth(0.5).color('rgba(128,128,128,0.18)').margin({ left: 24, right: 24 })
-        }
+                  }
       }
-      Button('详细信息').width('100%').height(48).fontSize(16).fontColor(Theme.text())
-        .backgroundColor(Color.Transparent).onClick(() => {
+      Button('详细信息').width('100%').height(42).fontSize(16).fontColor(Theme.text())
+        .backgroundColor(Color.Transparent).borderRadius(0).border({ width: { bottom: 0.5 }, color: 'rgba(128,128,128,0.18)' }).onClick(() => {
           const t: DownloadTaskInfo | null = this.takeTaskMenuTask();
           if (t) {
             NavStore.push('TaskDetails', { taskId: t.id });
           }
         })
-      Divider().strokeWidth(0.5).color('rgba(128,128,128,0.18)').margin({ left: 24, right: 24 })
-      Button('删除任务').width('100%').height(48).fontSize(16).fontColor(Color.Red)
-        .backgroundColor(Color.Transparent).onClick(() => {
+            Button('删除任务').width('100%').height(42).fontSize(16).fontColor(Color.Red)
+        .backgroundColor(Color.Transparent).borderRadius(0).border({ width: { bottom: 0.5 }, color: 'rgba(128,128,128,0.18)' }).onClick(() => {
           this.menuController?.close();
           this.openDeleteConfirm(this.menuTask!);
         })
-    }.padding({ top: 8, bottom: 8 }).width(240).constraintSize({ maxHeight: this.taskMenuMaxHeight() })
+    }.padding({ top: 6, bottom: 6 }).width('100%').constraintSize({ maxHeight: this.taskMenuMaxHeight() })
     }
   }
 
@@ -3866,20 +4240,21 @@ export struct HomeTab {
     this.moreController?.close();
     this.moreController = new CustomDialogController({
       builder: GlassDialog({
+        showCancel: false, // r778：纯菜单/单选/信息窗无取消钮，点空白/返回/侧滑关闭
         contentBuilder: () => {
           this.moreMenuContent();
         },
         onDismiss: () => {
         }
       }),
-      alignment: DialogAlignment.Center,
-      // 弹窗位置固定：不随键盘起落避让位移（开始嗅探收键盘后不跳变）
+      alignment: DialogAlignment.TopEnd, // r780：右上角按钮下方右对齐
+      offset: { dx: -16, dy: 56 },
       keyboardAvoidMode: KeyboardAvoidMode.NONE,
-      autoCancel: true,
+      autoCancel: true, // r778：点空白关闭
       customStyle: false,
       backgroundColor: Color.Transparent,
-      cornerRadius: 24,
-      width: '92%',
+      cornerRadius: 16,
+      width: calcMenuWidth(['清空已完成', '打开日志', '关于', '退出应用'], false), // r781
       maskColor: 'rgba(0, 0, 0, 0.22)',
       openAnimation: { duration: 0 },
       closeAnimation: { duration: 0 },
@@ -3890,9 +4265,8 @@ export struct HomeTab {
 
   @Builder
   private clearCompletedMenuButton(hasCompleted: boolean) {
-    Button('清空已完成').border({ width: 1, color: Theme.controlBorder() }).padding({ left: 18, right: 18 }).height(40).borderRadius(20).fontSize(15)
-      .systemMaterial(Theme.material()).backgroundColor(Theme.glass())
-      .fontColor(hasCompleted ? Theme.text() : Theme.muted()).backgroundBlurStyle(BlurStyle.Thin)
+    Button('清空已完成').width('100%').height(42).borderRadius(0).fontSize(16).backgroundColor(Color.Transparent).border({ width: { bottom: 0.5 }, color: 'rgba(128,128,128,0.18)' })
+      .fontColor(hasCompleted ? Theme.text() : Theme.muted())
       .enabled(hasCompleted)
       .opacity(hasCompleted ? 1 : 0.5)
       .onClick(() => {
@@ -3903,27 +4277,24 @@ export struct HomeTab {
 
   @Builder
   private moreMenuContent() {
-    Column({ space: 10 }) {
+    Column({ space: 0 }) {
       this.clearCompletedMenuButton(this.completedCount() > 0)
-      Button('打开日志').border({ width: 1, color: Theme.controlBorder() }).padding({ left: 18, right: 18 }).height(40).borderRadius(20).fontSize(15)
-        .systemMaterial(Theme.material()).backgroundColor(Theme.glass()).fontColor(Theme.text()).backgroundBlurStyle(BlurStyle.Thin)
+      Button('打开日志').width('100%').height(42).borderRadius(0).fontSize(16).backgroundColor(Color.Transparent).border({ width: { bottom: 0.5 }, color: 'rgba(128,128,128,0.18)' }).fontColor(Theme.text())
         .onClick(() => {
           this.moreController?.close();
           NavStore.push('Logs');
         })
-      Button('关于').border({ width: 1, color: Theme.controlBorder() }).padding({ left: 18, right: 18 }).height(40).borderRadius(20).fontSize(15)
-        .systemMaterial(Theme.material()).backgroundColor(Theme.glass()).fontColor(Theme.text()).backgroundBlurStyle(BlurStyle.Thin)
+      Button('关于').width('100%').height(42).borderRadius(0).fontSize(16).backgroundColor(Color.Transparent).border({ width: { bottom: 0.5 }, color: 'rgba(128,128,128,0.18)' }).fontColor(Theme.text())
         .onClick(() => {
           this.moreController?.close();
           NavStore.push('About');
         })
-      Button('退出应用').border({ width: 1, color: Theme.controlBorder() }).padding({ left: 18, right: 18 }).height(40).borderRadius(20).fontSize(15)
-        .systemMaterial(Theme.material()).backgroundColor(Theme.glass()).fontColor(Theme.text()).backgroundBlurStyle(BlurStyle.Thin)
+      Button('退出应用').width('100%').height(42).borderRadius(0).fontSize(16).backgroundColor(Color.Transparent).border({ width: { bottom: 0.5 }, color: 'rgba(128,128,128,0.18)' }).fontColor(Theme.text())
         .onClick(() => {
           this.moreController?.close();
           this.showExit = true;
         })
-    }.padding(16).width('100%')
+    }.padding({ top: 6, bottom: 6 }).width('100%')
   }
 
   /** + 号底部“选择下载方式”：只放真正能用的四项（URL链接、M3U8链接、分享解析、FTP下载） */
@@ -3933,13 +4304,16 @@ export struct HomeTab {
       builder: GlassDialog({
         contentBuilder: () => {
           this.addSheetContent();
-        }
+        },
+        // r772：选择下载方式例外——不用取消按钮，点空白关闭
+        showCancel: false
       }),
       // 选择下载方式靠下呈现（贴底底表：92% 宽上抬 16vp 悬浮卡），
       // 其余窗口保持居中；切换目标弹窗先关净延迟开，无重影跳变
       alignment: DialogAlignment.Bottom,
       offset: { dx: 0, dy: -16 },
       keyboardAvoidMode: KeyboardAvoidMode.NONE,
+      // r772：例外于只能点取消——点空白/返回关闭
       autoCancel: true,
       customStyle: false,
       backgroundColor: Color.Transparent,
@@ -3956,14 +4330,14 @@ export struct HomeTab {
   @Builder
   private addSheetContent() {
     Column({ space: 8 }) {
-      Text('选择下载方式').fontSize(18).fontWeight(FontWeight.Bold).fontColor(Theme.text())
+      Text('选择下载方式').fontSize(18).fontWeight(FontWeight.Bold).fontColor(Theme.text()).width('100%').textAlign(TextAlign.Start)
         .margin({ bottom: 4 })
       Row({ space: 12 }) {
         SymbolGlyph($r('sys.symbol.link')).fontSize(20).fontColor([Theme.text()])
         Text('URL链接').fontSize(16).fontColor(Theme.text()).layoutWeight(1)
         SymbolGlyph($r('sys.symbol.chevron_right')).fontSize(14).fontColor([Theme.muted()])
       }.padding(16).width('100%')
-      .backgroundColor(Theme.glass()).borderRadius(12)
+      .backgroundColor(Theme.rowBg()).borderRadius(16)
       .onClick(() => {
         this.addSheetController?.close();
         // 先关净底表再开目标弹窗：同帧关开材质重绘叠现重影，延迟一帧收尾
@@ -3974,7 +4348,7 @@ export struct HomeTab {
         Text('M3U8链接').fontSize(16).fontColor(Theme.text()).layoutWeight(1)
         SymbolGlyph($r('sys.symbol.chevron_right')).fontSize(14).fontColor([Theme.muted()])
       }.padding(16).width('100%')
-      .backgroundColor(Theme.glass()).borderRadius(12)
+      .backgroundColor(Theme.rowBg()).borderRadius(16)
       .onClick(() => {
         this.addSheetController?.close();
         // 先关净底表再开目标弹窗：同帧关开材质重绘叠现重影，延迟一帧收尾
@@ -3982,10 +4356,10 @@ export struct HomeTab {
       })
       Row({ space: 12 }) {
         SymbolGlyph($r('sys.symbol.play_circle')).fontSize(20).fontColor([Theme.text()])
-        Text('抖音/小红书/YouTube/推特解析').fontSize(16).fontColor(Theme.text()).layoutWeight(1)
+        Text('抖音/小红书/YouTube/推特').fontSize(16).fontColor(Theme.text()).layoutWeight(1)
         SymbolGlyph($r('sys.symbol.chevron_right')).fontSize(14).fontColor([Theme.muted()])
       }.padding(16).width('100%')
-      .backgroundColor(Theme.glass()).borderRadius(12)
+      .backgroundColor(Theme.rowBg()).borderRadius(16)
       .onClick(() => {
         this.addSheetController?.close();
         setTimeout(() => { this.openShareParse(); }, 150);
@@ -3995,7 +4369,7 @@ export struct HomeTab {
         Text('FTP下载').fontSize(16).fontColor(Theme.text()).layoutWeight(1)
         SymbolGlyph($r('sys.symbol.chevron_right')).fontSize(14).fontColor([Theme.muted()])
       }.padding(16).width('100%')
-      .backgroundColor(Theme.glass()).borderRadius(12)
+      .backgroundColor(Theme.rowBg()).borderRadius(16)
       .onClick(() => {
         this.addSheetController?.close();
         // 先关净底表再开目标弹窗：同帧关开材质重绘叠现重影，延迟一帧收尾
@@ -4028,6 +4402,7 @@ export struct HomeTab {
     try {
       const data: systemShare.SharedData = new systemShare.SharedData({
         utd: MediaHelper.shareUtdOfFileName(task.fileName),
+        label: MediaHelper.shareLabelOfFileName(task.fileName),
         uri: MediaHelper.toShareUri(task.filePath),
         title: task.fileName
       });
@@ -4092,8 +4467,9 @@ export struct HomeTab {
         const res = await MediaHelper.exportToPublicDir(ctx, task.filePath, task.fileName);
         publicPath = res.path;
         if (publicPath.length > 0) {
-          await this.engine.recordTaskArtifact(task.id, publicPath, 'primary').catch(() => {
-            // 登记失败不阻塞打开位置
+          await this.engine.recordTaskArtifact(task.id, publicPath, 'primary').catch((e: Error) => {
+            // r782 P0：登记失败打日志（不阻塞打开位置，但不再无感知）
+            logWarn(`产物登记失败 ${task.fileName}: ${e.message}`);
           });
         }
       }
@@ -4182,28 +4558,21 @@ export struct HomeTab {
 
   /**
    * r346：任务卡左侧砖的符号按文件类型选（与文件页 fileIcon 同口径）：图片
-   * picture_fill、视频 video_fill（原写死值）、其余 doc_plaintext_fill。音频在
-   * taskCard 砖内单独走 '♫' 文字（文件页音频同为 '♫' 而非 Symbol，见 isAudioTaskFile）。
+   * 全类型映射见 MediaHelper.fileTileSymbol（音频 music_note_list、压缩包
+   * doc_zipper_fill、安装包 install 等），与文件页/文件夹页同口径。
    */
   private taskTileSymbol(task: DownloadTaskInfo): Resource {
-    if (MediaHelper.isImageFile(task.fileName)) {
-      return $r('sys.symbol.picture_fill');
+    // 无扩展名任务按任务类型判定：HLS/DASH 为视频；音轨阶段/纯音频
+    // 画质键为音频；其余再按 URL 路径扩展名兜底（见 MediaHelper）
+    let hint: string = '';
+    if (task.isM3u8 || task.isMpd) {
+      hint = 'video';
+    } else if (task.audioStage === 'audio' ||
+      task.qualityKey.toLowerCase().includes('audio')) {
+      hint = 'audio';
     }
-    if (MediaHelper.isVideoFile(task.fileName)) {
-      return $r('sys.symbol.video_fill');
-    }
-    return $r('sys.symbol.doc_plaintext_fill');
-  }
-
-  /** r346：音频文件名判定（扩展名与文件页 FileLister 的 AUDIO_EXTS 同表） */
-  private isAudioTaskFile(fileName: string): boolean {
-    const lower: string = fileName.toLowerCase();
-    for (const ext of HomeTab.AUDIO_EXTS) {
-      if (lower.endsWith(ext)) {
-        return true;
-      }
-    }
-    return false;
+    const name: string = task.fileName.length > 0 ? task.fileName : task.filePath;
+    return MediaHelper.fileTileSymbol(name, hint, task.url);
   }
 
   /** r348：左滑单钮（与文件页 swipeCircleButton 同形：圆钮、白色
@@ -4259,7 +4628,7 @@ export struct HomeTab {
     Column() {
       Row({ space: 12 }) {
         // r346：砖内图标按文件类型选（图片/视频/音频/其他，见 taskTileSymbol /
-        // isAudioTaskFile）——原写死 video_fill 致图片任务也顶摄像机（用户截图报障）；
+        // taskTileSymbol）——原写死 video_fill 致图片任务也顶摄像机（用户截图报障）；
         // 砖几何（48×56、圆角 8、底色）与字号 28 不变
         FileThumbnail({
           path: task.filePath,
@@ -4416,10 +4785,10 @@ export struct HomeTab {
         .textOverflow({ overflow: TextOverflow.Ellipsis })
         .fontSize(13)
         .fontColor(Theme.text())
-      Button('下载').border({ width: 1, color: Theme.controlBorder() }).padding({ left: 18, right: 18 }).height(40).borderRadius(20).onClick(() => {
+      Button('下载').border({ width: 1, color: Theme.controlBorder() }).padding({ left: 18, right: 18 }).height(48).borderRadius(24).onClick(() => {
         this.downloadClipboardUrl();
       }).backgroundColor(Theme.glass()).fontColor(Theme.text()).backgroundBlurStyle(BlurStyle.Thick)
-      Button('忽略').border({ width: 1, color: Theme.controlBorder() }).padding({ left: 18, right: 18 }).height(40).borderRadius(20).onClick(() => {
+      Button('忽略').border({ width: 1, color: Theme.controlBorder() }).padding({ left: 18, right: 18 }).height(48).borderRadius(24).onClick(() => {
         this.clipboardUrl = '';
       }).backgroundColor(Theme.glass()).fontColor(Theme.text()).backgroundBlurStyle(BlurStyle.Thick)
     }
@@ -4434,10 +4803,10 @@ export struct HomeTab {
   @Builder
   private dragSelStrip() {
     Column()
-      .width(64)
+      .width('100%') // r804 多选整行区域滑动选择（原右缘64太窄）
       .height('100%')
       .backgroundColor(Color.Transparent)
-      .gesture(
+      .priorityGesture(
         GestureGroup(GestureMode.Exclusive,
           TapGesture({ count: 1 })
             .onAction((event: GestureEvent) => {
@@ -4466,6 +4835,145 @@ export struct HomeTab {
       )
   }
 
+  /** r808 单列表内容（下载中/已完成共用，数据源随 segment 切换） */
+  @Builder
+  private taskPane() {
+// 任务列表 / 空态
+if (this.loading) {
+  Text('加载中…').textAlign(TextAlign.Center).layoutWeight(1).fontColor(Theme.text())
+    .padding({ top: this.barSpacerH() + 8 })
+} else if (this.visibleTasks().length === 0) {
+  // r422：空态分支置顶条件行（零任务时剪贴板提示是新用户主入
+  // 口），与列表分支共用构建器；包裹 padding 复现旧布局流的横
+  // 向 16 与行下 8，顶距 barSpacerH() + 8 避开标题栏。
+  // r430：搜索无匹配时输入行在标题栏常驻（栏内行），本分支不再
+  // 需要置顶搜索行
+  Column() {
+    if (this.clipboardUrl.length > 0) {
+      Column() {
+        this.clipboardRow()
+      }.padding({ left: 16, right: 16, bottom: 8 }).width('100%')
+    }
+    Column({ space: 12 }) {
+      SymbolGlyph($r('sys.symbol.inbox')).fontSize(64).fontColor([Theme.muted()])
+      Text(this.searchKeyword.trim().length > 0 ? '没有匹配的任务'
+        : (this.segment === 'completed' ? '还没有已完成的下载' : '暂无下载任务'))
+        .fontSize(16).fontColor(Theme.text())
+      Text(this.segment === 'completed' ? '下载完成的任务会出现在这里'
+        : '去浏览器抓取视频，或点右下角 + 新建下载')
+        .fontSize(13).fontColor(Theme.muted())
+    }.layoutWeight(1).justifyContent(FlexAlign.Center).alignItems(HorizontalAlign.Center)
+    .padding({ left: 24, right: 24 })
+  }.width('100%').height('100%').padding({ top: this.barSpacerH() + 8 })
+} else {
+  // r448：列表与拖选条带同 Stack 叠放（条带见 dragSelStrip，
+  // 仅多选态挂载、右对齐覆盖选择圈列）
+  Stack({ alignContent: Alignment.End }) {
+  List({ space: 8, scroller: TabScrollers.home }) {
+    // r422：占位行（高 barSpacerH()，见该方法注）——静止时把首行顶
+    // 到分段底缘之下，滚动时随列表滑走、卡片钻到栏下
+    ListItem() {
+      Column().width('100%').height(this.barSpacerH())
+    }
+    // r422：条件行作列表首部 ListItem（本体见 clipboardRow；
+    // 横向 16 由 List padding 承担，行距由 List space 8 给出，
+    // 与旧布局流的 8 间距一致）。r430：搜索行已迁标题栏常驻，
+    // 本处只剩剪贴板行
+    if (this.clipboardUrl.length > 0) {
+      ListItem() {
+        this.clipboardRow()
+      }
+    }
+    // r355 改稳定 id key 是误判——数据对象是普通类（非 @Observed）时，
+    // V1 ForEach 对同 key 的项直接复用、item builder 不重跑，新克隆对象
+    // 永远进不了卡片，进度事件再勤卡片也不动（r387 诊断日志实证）。
+    // r388 起复合 key 带字节/速度靠换 key 重建卡面；r566 又把 1 秒
+    // 节拍塞进 key，下载中项身份每秒变化、remove/insert 动画致
+    // 卡片双影重叠（真机录屏实证）。r567 key 恢复稳定：id+状态，
+    // 非下载中附字节/总量/定时/错误段（只在真实数据变化时换
+    // key，如暂停后字节落定）；下载中卡面刷新改走表达式内节拍
+    // 依赖 + 活对象现读（见 stallTickDep / liveTask），项不重建、
+    // 无增删动画，进度仍逐秒重算
+    ForEach(this.renderLimit > 0 ? this.visibleTasks().slice(0, this.renderLimit) : this.visibleTasks(), (task: DownloadTaskInfo) => {
+      // r348：列表行改回 ArkUI ListItem（撤 r284 的 HdsListItem，原因见
+      // taskSwipeEndActions 注）：卡片内容仍走 taskCard，左滑走
+      // .swipeAction 的圆钮 end builder；多选模式传 {} 不启用左滑
+      ListItem() {
+        this.taskCard(task)
+      }
+      .swipeAction(this.multiSelect ? {} : { end: { builder: () => { this.taskSwipeEndActions(task); } } })
+      // r270：记卡片屏幕位置，长按菜单贴卡片下方弹出
+      .onAreaChange((oldArea: Area, newArea: Area) => {
+        // r808：单列表行坐标登记（照文件页，当前可见行坐标即拖选命中表）
+        this.taskItemAreas.set(task.id, {
+          x: this.areaNum(newArea.globalPosition.x),
+          y: this.areaNum(newArea.globalPosition.y),
+          w: this.areaNum(newArea.width),
+          h: this.areaNum(newArea.height)
+        });
+      })
+    }, (task: DownloadTaskInfo) => (task.status === TaskStatus.DOWNLOADING
+      ? `${task.id}|${task.status}|${task.priority}`
+      : `${task.id}|${task.status}|${task.downloadedSize}|${task.totalSize}|${task.scheduledAt}|${task.priority}|${task.errorMessage}|${task.recoveryText}`)
+      // r805 照文件页：key 带选中态与多选态，滑动选择后行重建、选择圈刷新
+      + '|' + (this.selectedTaskIds.includes(task.id) ? '1' : '0') + '|' + (this.multiSelect ? '1' : '0'))
+  }.width('100%').height('100%').padding({ left: 16, right: 16, bottom: 0 })
+  // r406：多选时列表底部留白 = 弹窗操作条壳高 58 + 距底（页签栏同式
+  // max(bottomInsetVp, 28) + 8）+ 间隙 8——操作条改弹窗悬浮覆盖后
+  // 不再占在流布局，最后一行靠这段留白滚到条上方、不被遮
+  // r445：撤掉多选留白（两模式恒 0，与非多选/主底栏同）——审计
+  // 定案：留白 102–110vp 高过整条栏带，内容永远到不了栏后方、
+  // 两侧才透不出东西；撤后内容可滑到胶囊下、经材质与渐变罩
+  // 羽化，与主底栏压列表的行为一致（末行可停在胶囊下，靠材质
+  // 透视与两侧穿透操作，同主栏口径）
+  // r347：弹性越界手感（照奇妙下载录屏：卡片跟手滑出边界、松手弹回）——
+  // Spring 本是 List 默认边缘效果，但 alwaysEnabled 默认 false、内容不足
+  // 一屏时不触发；单任务列表正是用户录屏场景，故显式开启 alwaysEnabled
+  .edgeEffect(EdgeEffect.Spring, { alwaysEnabled: true })
+  // r807：撤 r806 多选禁滚动——禁滚动后拖选只能靠边缘自动滚动，
+  // 拖到底部选不到下面；与文件页对齐恢复原生滚动，拖选层已有
+  // priorityGesture 不被滚动吞
+  // r448：滑动多选改条带分区模型（推翻 r447 的整表手势仲裁）
+  // ——列表滚动交互两态都恢复原生（不再关 enableScrollInteraction、
+  // List 本体不再挂 PanGesture），拖选改由右缘条带独占（见
+  // dragSelStrip）；条带外拖动一律原生滚动，多选与滚动共存。
+  // 条带内拖选进行中手指停到列表上下边缘区时另有边缘自动
+  // 滚动（见 dragSelAuto* 系列），其区界基准是 List 本体区段
+  .onAreaChange((oldArea: Area, newArea: Area) => {
+    this.dragSelListTop = this.areaNum(newArea.globalPosition.y);
+    this.dragSelListBottom = this.dragSelListTop + this.areaNum(newArea.height);
+  })
+  .onTouch((event: TouchEvent) => {
+    // r447：新触摸 Down 即清 click 守卫（守卫只拦拖选那一次
+    // 触摸收尾的 click，见 dragSelClickGuard 字段注）
+    if (event.type === TouchType.Down) {
+      this.dragSelClickGuard = '';
+    }
+  })
+  // r451：页签栏滚动隐藏——滚动中把当前 offset 喂跟踪器
+  // （判定见 onBarScrollFeed 与 TabBarScrollHideTracker 注）。
+  // r452：r450 给 FAB 独立挂的 onScrollStart / onScrollStop
+  // 滚动门已整段撤除——FAB 显隐改随本跟踪器写的同一座桥、
+  // 与页签栏同步（见 fabBarHidden 字段注）
+  .onScrollStart(() => {
+    UiActivity.noteScrollStart();
+  })
+  .onScrollStop(() => {
+    UiActivity.noteScrollStop();
+  })
+  .onDidScroll(() => {
+    this.onBarScrollFeed();
+  })
+    // r448：拖选条带（仅多选态挂载）——右对齐覆盖选择圈列，
+    // 条带内点按/拖动归条带，条带外仍是列表原生滚动
+    // r808：拖选层挂单列表（照文件页当前页口径）
+    if (this.multiSelect) {
+      this.dragSelStrip()
+    }
+  }.width('100%').height('100%')
+}
+  }
+
   build() {
     Stack() {
       Column() {
@@ -4481,127 +4989,11 @@ export struct HomeTab {
         // r430：搜索行自本版起不在页内——改常驻标题栏 bottomBuilder
         // （见 MainTabs 的 homeBarSearchRow），页内只剩剪贴板条件行。
 
-        // 任务列表 / 空态
-        if (this.loading) {
-          Text('加载中…').textAlign(TextAlign.Center).layoutWeight(1).fontColor(Theme.text())
-            .padding({ top: this.barSpacerH() + 8 })
-        } else if (this.visibleTasks().length === 0) {
-          // r422：空态分支置顶条件行（零任务时剪贴板提示是新用户主入
-          // 口），与列表分支共用构建器；包裹 padding 复现旧布局流的横
-          // 向 16 与行下 8，顶距 barSpacerH() + 8 避开标题栏。
-          // r430：搜索无匹配时输入行在标题栏常驻（栏内行），本分支不再
-          // 需要置顶搜索行
-          Column() {
-            if (this.clipboardUrl.length > 0) {
-              Column() {
-                this.clipboardRow()
-              }.padding({ left: 16, right: 16, bottom: 8 }).width('100%')
-            }
-            Column({ space: 12 }) {
-              SymbolGlyph($r('sys.symbol.inbox')).fontSize(64).fontColor([Theme.muted()])
-              Text(this.searchKeyword.trim().length > 0 ? '没有匹配的任务'
-                : (this.segment === 'completed' ? '还没有已完成的下载' : '暂无下载任务'))
-                .fontSize(16).fontColor(Theme.text())
-              Text(this.segment === 'completed' ? '下载完成的任务会出现在这里'
-                : '去浏览器抓取视频，或点右下角 + 新建下载')
-                .fontSize(13).fontColor(Theme.muted())
-            }.layoutWeight(1).justifyContent(FlexAlign.Center).alignItems(HorizontalAlign.Center)
-            .padding({ left: 24, right: 24 })
-          }.width('100%').layoutWeight(1).padding({ top: this.barSpacerH() + 8 })
-        } else {
-          // r448：列表与拖选条带同 Stack 叠放（条带见 dragSelStrip，
-          // 仅多选态挂载、右对齐覆盖选择圈列）
-          Stack({ alignContent: Alignment.End }) {
-          List({ space: 8, scroller: TabScrollers.home }) {
-            // r422：占位行（高 barSpacerH()，见该方法注）——静止时把首行顶
-            // 到分段底缘之下，滚动时随列表滑走、卡片钻到栏下
-            ListItem() {
-              Column().width('100%').height(this.barSpacerH())
-            }
-            // r422：条件行作列表首部 ListItem（本体见 clipboardRow；
-            // 横向 16 由 List padding 承担，行距由 List space 8 给出，
-            // 与旧布局流的 8 间距一致）。r430：搜索行已迁标题栏常驻，
-            // 本处只剩剪贴板行
-            if (this.clipboardUrl.length > 0) {
-              ListItem() {
-                this.clipboardRow()
-              }
-            }
-            // r355 改稳定 id key 是误判——数据对象是普通类（非 @Observed）时，
-            // V1 ForEach 对同 key 的项直接复用、item builder 不重跑，新克隆对象
-            // 永远进不了卡片，进度事件再勤卡片也不动（r387 诊断日志实证）。
-            // r388 起复合 key 带字节/速度靠换 key 重建卡面；r566 又把 1 秒
-            // 节拍塞进 key，下载中项身份每秒变化、remove/insert 动画致
-            // 卡片双影重叠（真机录屏实证）。r567 key 恢复稳定：id+状态，
-            // 非下载中附字节/总量/定时/错误段（只在真实数据变化时换
-            // key，如暂停后字节落定）；下载中卡面刷新改走表达式内节拍
-            // 依赖 + 活对象现读（见 stallTickDep / liveTask），项不重建、
-            // 无增删动画，进度仍逐秒重算
-            ForEach(this.renderLimit > 0 ? this.visibleTasks().slice(0, this.renderLimit) : this.visibleTasks(), (task: DownloadTaskInfo) => {
-              // r348：列表行改回 ArkUI ListItem（撤 r284 的 HdsListItem，原因见
-              // taskSwipeEndActions 注）：卡片内容仍走 taskCard，左滑走
-              // .swipeAction 的圆钮 end builder；多选模式传 {} 不启用左滑
-              ListItem() {
-                this.taskCard(task)
-              }
-              .swipeAction(this.multiSelect ? {} : { end: { builder: () => { this.taskSwipeEndActions(task); } } })
-              // r270：记卡片屏幕位置，长按菜单贴卡片下方弹出
-              .onAreaChange((oldArea: Area, newArea: Area) => {
-                this.taskItemAreas.set(task.id, {
-                  x: this.areaNum(newArea.globalPosition.x),
-                  y: this.areaNum(newArea.globalPosition.y),
-                  w: this.areaNum(newArea.width),
-                  h: this.areaNum(newArea.height)
-                });
-              })
-            }, (task: DownloadTaskInfo) => task.status === TaskStatus.DOWNLOADING
-              ? `${task.id}|${task.status}|${task.priority}`
-              : `${task.id}|${task.status}|${task.downloadedSize}|${task.totalSize}|${task.scheduledAt}|${task.priority}|${task.errorMessage}|${task.recoveryText}`)
-          }.width('100%').height('100%').padding({ left: 16, right: 16, bottom: 0 })
-          // r406：多选时列表底部留白 = 弹窗操作条壳高 58 + 距底（页签栏同式
-          // max(bottomInsetVp, 28) + 8）+ 间隙 8——操作条改弹窗悬浮覆盖后
-          // 不再占在流布局，最后一行靠这段留白滚到条上方、不被遮
-          // r445：撤掉多选留白（两模式恒 0，与非多选/主底栏同）——审计
-          // 定案：留白 102–110vp 高过整条栏带，内容永远到不了栏后方、
-          // 两侧才透不出东西；撤后内容可滑到胶囊下、经材质与渐变罩
-          // 羽化，与主底栏压列表的行为一致（末行可停在胶囊下，靠材质
-          // 透视与两侧穿透操作，同主栏口径）
-          // r347：弹性越界手感（照奇妙下载录屏：卡片跟手滑出边界、松手弹回）——
-          // Spring 本是 List 默认边缘效果，但 alwaysEnabled 默认 false、内容不足
-          // 一屏时不触发；单任务列表正是用户录屏场景，故显式开启 alwaysEnabled
-          .edgeEffect(EdgeEffect.Spring, { alwaysEnabled: true })
-          // r448：滑动多选改条带分区模型（推翻 r447 的整表手势仲裁）
-          // ——列表滚动交互两态都恢复原生（不再关 enableScrollInteraction、
-          // List 本体不再挂 PanGesture），拖选改由右缘条带独占（见
-          // dragSelStrip）；条带外拖动一律原生滚动，多选与滚动共存。
-          // 条带内拖选进行中手指停到列表上下边缘区时另有边缘自动
-          // 滚动（见 dragSelAuto* 系列），其区界基准是 List 本体区段
-          .onAreaChange((oldArea: Area, newArea: Area) => {
-            this.dragSelListTop = this.areaNum(newArea.globalPosition.y);
-            this.dragSelListBottom = this.dragSelListTop + this.areaNum(newArea.height);
-          })
-          .onTouch((event: TouchEvent) => {
-            // r447：新触摸 Down 即清 click 守卫（守卫只拦拖选那一次
-            // 触摸收尾的 click，见 dragSelClickGuard 字段注）
-            if (event.type === TouchType.Down) {
-              this.dragSelClickGuard = '';
-            }
-          })
-          // r451：页签栏滚动隐藏——滚动中把当前 offset 喂跟踪器
-          // （判定见 onBarScrollFeed 与 TabBarScrollHideTracker 注）。
-          // r452：r450 给 FAB 独立挂的 onScrollStart / onScrollStop
-          // 滚动门已整段撤除——FAB 显隐改随本跟踪器写的同一座桥、
-          // 与页签栏同步（见 fabBarHidden 字段注）
-          .onDidScroll(() => {
-            this.onBarScrollFeed();
-          })
-            // r448：拖选条带（仅多选态挂载）——右对齐覆盖选择圈列，
-            // 条带内点按/拖动归条带，条带外仍是列表原生滚动
-            if (this.multiSelect) {
-              this.dragSelStrip()
-            }
-          }.width('100%').layoutWeight(1)
-        }
+        // r808 单列表（去掉双页 Swiper）：分段点按只换数据源，
+        // 拖选/滚动与文件页单当前列表同构
+        Column() {
+          this.taskPane();
+        }.width('100%').layoutWeight(1).backgroundColor(Theme.background())
 
         // r406：页内操作条（r285–r404 的 HdsActionBar + 玻璃壳）整段删除——
         // 操作条改由 promptAction 自定义弹窗承载（见 onMultiSelectChanged
@@ -4637,7 +5029,7 @@ export struct HomeTab {
         .hitTestBehavior(HitTestMode.Transparent)
         .transition(TransitionEffect.asymmetric(
           TransitionEffect.OPACITY.combine(TransitionEffect.translate({ y: 16 }))
-            .animation({ duration: 200, curve: Curve.EaseOut }),
+            .animation({ duration: 250, curve: Curve.EaseOut }),
           TransitionEffect.OPACITY.animation({ duration: 0 })
         ))
       }
@@ -4681,7 +5073,7 @@ export struct HomeTab {
           .margin({ right: 16, bottom: 104 })
           .translate({ x: this.fabShiftX })
           .animation({ duration: 250, curve: Curve.EaseInOut })
-          .transition(TransitionEffect.OPACITY.animation({ duration: 200, curve: Curve.EaseInOut }))
+          .transition(TransitionEffect.OPACITY.animation({ duration: 250, curve: Curve.EaseInOut }))
           .onChange((isOn: boolean) => {
             this.fabToggleOn = false;
             if (isOn) {
@@ -4700,23 +5092,23 @@ export struct HomeTab {
               this.showExit = false;
             })
           Column({ space: 8 }) {
-            Text('退出应用').fontSize(18).fontWeight(FontWeight.Bold).fontColor(Theme.text())
+            Text('退出应用').fontSize(18).fontWeight(FontWeight.Bold).fontColor(Theme.text()).width('100%').textAlign(TextAlign.Start)
             Text('“退出并停止下载”会停掉正在下载的任务再关应用；“退到后台继续下载”只把应用收到后台，下载继续跑。')
               .fontSize(13).fontColor(Theme.muted())
-            Button('退出并停止下载').border({ width: 1, color: Theme.controlBorder() }).padding({ left: 18, right: 18 }).height(40).borderRadius(20).fontSize(15)
+            Button('退出并停止下载').border({ width: 1, color: Theme.controlBorder() }).padding({ left: 18, right: 18 }).height(48).borderRadius(24).fontSize(15)
               .backgroundColor('rgba(128, 128, 128, 0.18)').fontColor($r('sys.color.font_primary')).borderRadius(20)
               .onClick(() => {
                 this.exitApp(true);
               }).systemMaterial(Theme.material())
-            Button('退到后台继续下载').border({ width: 1, color: Theme.controlBorder() }).padding({ left: 18, right: 18 }).height(40).borderRadius(20).fontSize(15)
+            Button('退到后台继续下载').border({ width: 1, color: Theme.controlBorder() }).padding({ left: 18, right: 18 }).height(48).borderRadius(24).fontSize(15)
               .backgroundColor('rgba(128, 128, 128, 0.18)').fontColor($r('sys.color.font_primary')).borderRadius(20)
               .onClick(() => {
                 this.exitApp(false);
               }).systemMaterial(Theme.material())
-          }.padding(12).backgroundColor(Theme.glass())
+          }.padding(16).backgroundColor(Theme.glass())
           .border({ width: 0.8, color: Theme.glassBorder() })
           .shadow({ radius: 32, color: 'rgba(0, 0, 0, 0.22)', offsetY: 12 })
-          .borderRadius(12).clip(true).width('72%').systemMaterial(Theme.material())
+          .borderRadius(24).clip(true).width('92%').systemMaterial(Theme.material())
         }.width('100%').height('100%')
       }
 
@@ -4726,6 +5118,25 @@ export struct HomeTab {
         RegrabHost({
           registerRegrab: (fn: RegrabFn) => {
             this.regrabFn = fn;
+          }
+        })
+      }
+      // r758：YouTube SABR 录制常驻宿主（隐藏 Web，录制进任务列表后
+      // 解析弹窗关闭、后台继续录；与 Regrab 同延后挂载口径）
+      if (this.regrabMounted) {
+        ShareParsePanel({
+          hostOnly: true,
+          embedded: true,
+          registerYtWebExtractor: (fn: (url: string, quality?: number, estSize?: number) => Promise<ShareParseResult>) => {
+            this.shareSession.ytExtractor = fn;
+            registerHostYtExtractor(fn);
+          },
+          onYtRecordingStarted: () => {
+            logInfo('录制任务卡已建，关闭解析弹窗后台录制');
+            this.editorController?.close();
+            this.shareParseController?.close();
+            this.shareResultController?.close();
+            promptAction.showToast({ message: '已加入下载列表，正在后台录制' });
           }
         })
       }

@@ -15,6 +15,12 @@ export class QualityOption {
   groupKey: string = '';
 }
 
+export class HlsEstimates {
+  durations: Map<string, number> = new Map<string, number>();
+  /** 分片实测采样校准的真实大小（key 同 durations） */
+  sampledBytes: Map<string, number> = new Map<string, number>();
+}
+
 export class QualityFetchResult {
   options: QualityOption[] = [];
   playlistText: string = '';
@@ -140,14 +146,22 @@ export class QualityProbe {
    */
   static async fetchHlsDurations(text: string, baseUrl: string, headers: Record<string, string>,
     deadlineMs: number = 0): Promise<Map<string, number>> {
-    const durations: Map<string, number> = new Map<string, number>();
+    const estimates: HlsEstimates =
+      await QualityProbe.fetchHlsEstimates(text, baseUrl, headers, deadlineMs);
+    return estimates.durations;
+  }
+
+  static async fetchHlsEstimates(text: string, baseUrl: string, headers: Record<string, string>,
+    deadlineMs: number = 0): Promise<HlsEstimates> {
+    const estimates: HlsEstimates = new HlsEstimates();
+    const durations: Map<string, number> = estimates.durations;
     try {
       if (text.indexOf('#EXT-X-STREAM-INF:') < 0) {
         const duration: number = QualityProbe.parseHlsDuration(text);
         if (duration > 0) {
           durations.set('', duration);
         }
-        return durations;
+        return estimates;
       }
       const lines: string[] = text.split('\n');
       const variantUrls: string[] = [];
@@ -178,27 +192,27 @@ export class QualityProbe {
         }
       }
       if (variantUrls.length === 0) {
-        return durations;
+        return estimates;
       }
       const budgetMs: number = deadlineMs > 0 ? deadlineMs - Date.now() : 15000;
       if (budgetMs <= 0) {
-        return durations;
+        return estimates;
       }
-      return new Promise<Map<string, number>>((resolve: (value: Map<string, number>) => void) => {
+      return new Promise<HlsEstimates>((resolve: (value: HlsEstimates) => void) => {
         let settled: boolean = false;
         let nextIndex: number = 0;
         let active: number = 0;
         const budgetTimer: number = setTimeout(() => {
           if (!settled) {
             settled = true;
-            resolve(durations);
+            resolve(estimates);
           }
         }, budgetMs);
         const finishIfDone: () => void = () => {
           if (!settled && nextIndex >= variantUrls.length && active === 0) {
             settled = true;
             clearTimeout(budgetTimer);
-            resolve(durations);
+            resolve(estimates);
           }
         };
         const worker: () => Promise<void> = async (): Promise<void> => {
@@ -212,6 +226,11 @@ export class QualityProbe {
                 const duration: number = QualityProbe.parseHlsDuration(variantText);
                 if (duration > 0) {
                   durations.set(QualityProbe.stripQuery(url), duration);
+                  const sampled: number = await QualityProbe.sampleHlsBytes(
+                    variantText, url, headers);
+                  if (sampled > 0) {
+                    estimates.sampledBytes.set(QualityProbe.stripQuery(url), sampled);
+                  }
                 }
               }
             } catch (e) {
@@ -227,8 +246,82 @@ export class QualityProbe {
         }
       });
     } catch (e) {
-      return durations;
+      return estimates;
     }
+  }
+
+  /**
+   * r785 分片实测校准：抽首/中/尾分片探真实 Content-Length，按采样
+   * 字节率×总时长估总大小；BYTERANGE 分片长度清单内已知则精确求和。
+   * 探不到回 0，调用方退回码率估算（标「约」）。
+   */
+  static async sampleHlsBytes(text: string, baseUrl: string,
+    headers: Record<string, string>): Promise<number> {
+    const segUrls: string[] = [];
+    const segDurations: number[] = [];
+    const segRanges: number[] = [];
+    let pendingDuration: number = 0;
+    let pendingRange: number = 0;
+    for (const rawLine of text.split('\n')) {
+      const line: string = rawLine.trim();
+      if (line.startsWith('#EXTINF:')) {
+        const value: number = parseFloat(line.substring(8).split(',')[0].trim());
+        pendingDuration = Number.isFinite(value) && value > 0 ? value : 0;
+      } else if (line.startsWith('#EXT-X-BYTERANGE:')) {
+        const value: number = parseInt(line.substring(17).split('@')[0].trim(), 10);
+        pendingRange = Number.isFinite(value) && value > 0 ? value : 0;
+      } else if (line.length > 0 && !line.startsWith('#')) {
+        segUrls.push(resolveUrl(baseUrl, line));
+        segDurations.push(pendingDuration);
+        segRanges.push(pendingRange);
+        pendingDuration = 0;
+        pendingRange = 0;
+      }
+    }
+    if (segUrls.length === 0) {
+      return 0;
+    }
+    let rangeTotal: number = 0;
+    let allRanged: boolean = true;
+    for (const range of segRanges) {
+      if (range <= 0) {
+        allRanged = false;
+        break;
+      }
+      rangeTotal += range;
+    }
+    if (allRanged && rangeTotal > 0) {
+      return rangeTotal;
+    }
+    const totalDuration: number = QualityProbe.parseHlsDuration(text);
+    if (totalDuration <= 0) {
+      return 0;
+    }
+    const picks: Set<number> = new Set<number>();
+    picks.add(0);
+    picks.add(Math.floor(segUrls.length / 2));
+    picks.add(segUrls.length - 1);
+    let sampledBytes: number = 0;
+    let sampledDuration: number = 0;
+    const tasks: Promise<void>[] = [];
+    picks.forEach((idx: number) => {
+      tasks.push((async (): Promise<void> => {
+        try {
+          const info = await HttpClient.probe(segUrls[idx], headers, true);
+          if (info.totalSize > 0 && segDurations[idx] > 0) {
+            sampledBytes += info.totalSize;
+            sampledDuration += segDurations[idx];
+          }
+        } catch (e) {
+          // 单分片探不到跳过
+        }
+      })());
+    });
+    await Promise.all(tasks);
+    if (sampledBytes <= 0 || sampledDuration <= 0) {
+      return 0;
+    }
+    return Math.round(sampledBytes / sampledDuration * totalDuration);
   }
 
   static durationFor(durations: Map<string, number>, key: string): number {
@@ -263,12 +356,14 @@ export class QualityProbe {
       return result;
     }
     const qualities = HlsDownloader.listQualities(text, url);
-    const durations: Map<string, number> = await QualityProbe.fetchHlsDurations(text, url, headers ?? {},
+    const estimates: HlsEstimates = await QualityProbe.fetchHlsEstimates(text, url, headers ?? {},
       deadlineMs > 0 ? deadlineMs : Date.now() + 15000);
     for (let i: number = 0; i < qualities.length; i++) {
       const quality = qualities[i];
-      const estimatedBytes: number = QualityProbe.estimateHlsBytes(quality.bandwidth,
-        QualityProbe.durationFor(durations, quality.key));
+      const sampled: number = estimates.sampledBytes.get(quality.key) ?? 0;
+      const estimatedBytes: number = sampled > 0 ? sampled
+        : QualityProbe.estimateHlsBytes(quality.bandwidth,
+          QualityProbe.durationFor(estimates.durations, quality.key));
       result.options.push(QualityProbe.createOption(quality.key, quality.bandwidth, quality.width,
         quality.height, estimatedBytes, i === 0));
     }
@@ -329,12 +424,14 @@ export class QualityProbe {
       }
     } else {
       const qualities = HlsDownloader.listQualities(text, url);
-      const durations: Map<string, number> =
-        await QualityProbe.fetchHlsDurations(text, url, headers, deadlineMs);
+      const estimates: HlsEstimates =
+        await QualityProbe.fetchHlsEstimates(text, url, headers, deadlineMs);
       for (let i: number = 0; i < qualities.length; i++) {
         const quality = qualities[i];
-        const estimatedBytes: number = QualityProbe.estimateHlsBytes(quality.bandwidth,
-          QualityProbe.durationFor(durations, quality.key));
+        const sampled: number = estimates.sampledBytes.get(quality.key) ?? 0;
+        const estimatedBytes: number = sampled > 0 ? sampled
+          : QualityProbe.estimateHlsBytes(quality.bandwidth,
+            QualityProbe.durationFor(estimates.durations, quality.key));
         result.options.push(QualityProbe.createOption(quality.key, quality.bandwidth, quality.width,
           quality.height, estimatedBytes, i === 0));
       }

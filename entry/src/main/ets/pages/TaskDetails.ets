@@ -8,7 +8,6 @@
  */
 import promptAction from '@ohos.promptAction';
 import fs from '@ohos.file.fs';
-import { HdsListItemCard, SuffixText } from '@kit.UIDesignKit';
 import common from '@ohos.app.ability.common';
 import { DownloadEngine } from '../services/DownloadEngine';
 import { HlsDownloader } from '../services/HlsDownloader';
@@ -121,10 +120,12 @@ export struct TaskDetails {
     updated.status = e.status;
     this.task = updated;
     this.pushSpeedSample(e.speed);
+    this.syncLiveTick();
   };
   private statusListener: (task: DownloadTaskInfo) => void = (task: DownloadTaskInfo) => {
     if (this.task && task.id === this.task.id) {
       this.task = task;
+      this.syncLiveTick();
     }
   };
   private removeListener: (taskId: string) => void = (taskId: string) => {
@@ -234,10 +235,25 @@ export struct TaskDetails {
     this.engine.addProgressListener(this.progressListener);
     this.engine.addStatusListener(this.statusListener);
     this.engine.addRemoveListener(this.removeListener);
+    this.syncLiveTick();
+  }
+
+  /** Batch 优化第一轮：1 秒活同步节拍只在 DOWNLOADING 时转。
+   * 旧口径进页即起表、非下载中每拍空转 return（Batch 0 实测
+   * task-details-1s 满格唤醒）；现按状态启停：进页/状态或进度
+   * 事件后调本方法对齐，暂停/完成/失败即停表，恢复下载再起。 */
+  private syncLiveTick(): void {
+    const downloading: boolean =
+      this.task !== null && this.task.status === TaskStatus.DOWNLOADING;
+    if (!downloading) {
+      this.stopLiveTick();
+      return;
+    }
     if (this.liveTickTimer < 0) {
       this.liveTickTimer = setInterval((): void => {
         const cur: DownloadTaskInfo | null = this.task;
         if (!cur || cur.status !== TaskStatus.DOWNLOADING) {
+          this.stopLiveTick();
           return;
         }
         const live: DownloadTaskInfo | undefined = this.engine.getTask(cur.id);
@@ -264,11 +280,15 @@ export struct TaskDetails {
     }
   }
 
-  aboutToDisappear(): void {
+  private stopLiveTick(): void {
     if (this.liveTickTimer >= 0) {
       clearInterval(this.liveTickTimer);
       this.liveTickTimer = -1;
     }
+  }
+
+  aboutToDisappear(): void {
+    this.stopLiveTick();
     this.engine.removeProgressListener(this.progressListener);
     this.engine.removeStatusListener(this.statusListener);
     this.engine.removeRemoveListener(this.removeListener);
@@ -988,8 +1008,8 @@ export struct TaskDetails {
         onConfirm: () => {
           this.closeDeleteConfirm();
           // r618：先删相册副本，未删掉（弹窗取消等）保留任务不退出
-          this.deleteWithGallery(task).catch(() => {
-            // 忽略
+          this.deleteWithGallery(task).catch((e: Error) => {
+            promptAction.showToast({ message: `删除失败：${e.message}` });
           });
         },
         onDismiss: () => {
@@ -1002,6 +1022,7 @@ export struct TaskDetails {
       openAnimation: { duration: 0 },
       closeAnimation: { duration: 0 },
       autoCancel: true,
+      onWillDismiss: (action: DismissDialogAction) => { if (action.reason === DismissReason.PRESS_BACK) { action.dismiss(); } }, // r778：侧滑/返回关闭，点空白不关
       customStyle: false,
       backgroundColor: Color.Transparent,
       cornerRadius: 24,
@@ -1078,6 +1099,7 @@ export struct TaskDetails {
       openAnimation: { duration: 0 },
       closeAnimation: { duration: 0 },
       autoCancel: true,
+      onWillDismiss: (action: DismissDialogAction) => { if (action.reason === DismissReason.PRESS_BACK) { action.dismiss(); } }, // r778：侧滑/返回关闭，点空白不关
       customStyle: false,
       backgroundColor: Color.Transparent,
       cornerRadius: 24,
@@ -1167,27 +1189,12 @@ export struct TaskDetails {
 
   // ---------------- 渲染 ----------------
 
-  /** r286 A2：短值信息行改 HDS 原生 HdsListItemCard（主文本=标签、后缀文本=值，
-   * 透明底嵌在现有“基本信息”卡片里，不另起卡片底色） */
-  @Builder
-  private infoRow(label: string, value: string) {
-    HdsListItemCard({
-      textItem: { primaryText: { text: label } },
-      suffixItem: new SuffixText({ text: value }),
-      cardBackgroundColor: Color.Transparent
-    })
-  }
-
-  /** 长值行（文件名/保存路径/下载链接）：值要占满整行宽、最多换行 3 行，
-   * HdsListItemCard 的后缀槽是给短值用的，放长路径/链接会被截断，保持手写行。 */
-  @Builder
-  private infoRowWide(label: string, value: string) {
-    Row() {
-      Text(label).fontSize(14).fontColor(Theme.muted()).width(96)
-      Text(value).fontSize(14).fontColor(Theme.text()).layoutWeight(1)
-        .maxLines(3).textOverflow({ overflow: TextOverflow.Ellipsis })
-    }.width('100%').padding({ top: 4, bottom: 4 })
-  }
+  /** 信息行一律内联在 build 里（不用 @Builder 传值）：华为官方口径
+   * @Builder 默认按值传参，状态变量变化不引起 Builder 内 UI 刷新
+   * （HomeTab 速度行同病实证）。2026-12-20 两轮真机冻结：先 HdsListItemCard
+   * SuffixText 不采纳新值，改普通 Row 后仍经 infoRow(label,value) 按值
+   * 传参冻结在进页瞬间；进度条/页眉按钮内联在 build 故能动。内联后
+   * 值随 @State task 整体替换（clone 后赋值）每秒/每事件重算。 */
 
   @Builder
   private actionButton(label: string, isDanger: boolean, action: () => void) {
@@ -1241,23 +1248,53 @@ export struct TaskDetails {
             Column() {
               Text('基本信息').fontSize(16).fontWeight(FontWeight.Bold).fontColor(Theme.text())
                 .margin({ bottom: 4 })
-              this.infoRowWide('文件名', this.task!.fileName)
-              this.infoRow('状态', (this.task!.recoveryText.length > 0 && this.task!.status !== TaskStatus.DOWNLOADING) ? this.task!.recoveryText : (audioStageText(this.task!).length > 0 ? audioStageText(this.task!) : statusText(this.task!.status)))
-              this.infoRow('文件大小', this.task!.totalSize > 0 ? formatSize(this.task!.totalSize) : '未知')
-              this.infoRow('已下载', `${formatSize(this.displayDownloadedBytes())}（${this.progressPercent()}%）`)
-              this.infoRow('下载速度', this.task!.status === TaskStatus.DOWNLOADING && this.task!.speed > 0
-                ? `${formatSize(this.task!.speed)}/s` : '—')
-              this.infoRow('预计剩余', this.etaText())
-              this.infoRow('分块大小', this.hlsGridTotal() > 0
-                ? (this.task!.hlsDoneSegments > 0 && this.task!.hlsBytesDone > 0
-                  ? formatSize(Math.round(this.task!.hlsBytesDone / this.task!.hlsDoneSegments)) : '—')
-                : (this.chunkSize() > 0 ? formatSize(this.chunkSize()) : '—'))
-              this.infoRow('分块数', this.hlsGridTotal() > 0
-                ? `${this.hlsGridTotal()} 片`
-                : (this.chunkCount() > 0 ? `${this.chunkCount()} 块` : '—'))
-              this.infoRow('连接数', `${SettingsStore.getInstance().aria2MaxConnectionPerServer}`)
-              this.infoRowWide('保存路径', this.task!.filePath)
-              this.infoRowWide('下载链接', maskUrlPassword(this.task!.url))
+              Row() {
+                Text('文件名').fontSize(14).fontColor(Theme.muted()).width(96)
+                Text(this.task!.fileName).fontSize(14).fontColor(Theme.text()).layoutWeight(1)
+                  .maxLines(3).textOverflow({ overflow: TextOverflow.Ellipsis })
+              }.width('100%').padding({ top: 4, bottom: 4 })
+              Row({ space: 8 }) {
+                Text('状态').fontSize(16).fontColor(Theme.text()).layoutWeight(1)
+                Text((this.task!.recoveryText.length > 0 && this.task!.status !== TaskStatus.DOWNLOADING) ? this.task!.recoveryText : (audioStageText(this.task!).length > 0 ? audioStageText(this.task!) : statusText(this.task!.status))).fontSize(16).fontColor(Theme.muted())
+              }.width('100%').padding({ top: 13, bottom: 13 })
+              Row({ space: 8 }) {
+                Text('文件大小').fontSize(16).fontColor(Theme.text()).layoutWeight(1)
+                Text(this.task!.totalSize > 0 ? formatSize(this.task!.totalSize) : '未知').fontSize(16).fontColor(Theme.muted())
+              }.width('100%').padding({ top: 13, bottom: 13 })
+              Row({ space: 8 }) {
+                Text('已下载').fontSize(16).fontColor(Theme.text()).layoutWeight(1)
+                Text(`${formatSize(this.displayDownloadedBytes())}（${this.progressPercent()}%）`).fontSize(16).fontColor(Theme.muted())
+              }.width('100%').padding({ top: 13, bottom: 13 })
+              Row({ space: 8 }) {
+                Text('下载速度').fontSize(16).fontColor(Theme.text()).layoutWeight(1)
+                Text(this.task!.status === TaskStatus.DOWNLOADING && this.task!.speed > 0 ? `${formatSize(this.task!.speed)}/s` : '—').fontSize(16).fontColor(Theme.muted())
+              }.width('100%').padding({ top: 13, bottom: 13 })
+              Row({ space: 8 }) {
+                Text('预计剩余').fontSize(16).fontColor(Theme.text()).layoutWeight(1)
+                Text(this.etaText()).fontSize(16).fontColor(Theme.muted())
+              }.width('100%').padding({ top: 13, bottom: 13 })
+              Row({ space: 8 }) {
+                Text('分块大小').fontSize(16).fontColor(Theme.text()).layoutWeight(1)
+                Text(this.hlsGridTotal() > 0 ? (this.task!.hlsDoneSegments > 0 && this.task!.hlsBytesDone > 0 ? formatSize(Math.round(this.task!.hlsBytesDone / this.task!.hlsDoneSegments)) : '—') : (this.chunkSize() > 0 ? formatSize(this.chunkSize()) : '—')).fontSize(16).fontColor(Theme.muted())
+              }.width('100%').padding({ top: 13, bottom: 13 })
+              Row({ space: 8 }) {
+                Text('分块数').fontSize(16).fontColor(Theme.text()).layoutWeight(1)
+                Text(this.hlsGridTotal() > 0 ? `${this.hlsGridTotal()} 片` : (this.chunkCount() > 0 ? `${this.chunkCount()} 块` : '—')).fontSize(16).fontColor(Theme.muted())
+              }.width('100%').padding({ top: 13, bottom: 13 })
+              Row({ space: 8 }) {
+                Text('连接数').fontSize(16).fontColor(Theme.text()).layoutWeight(1)
+                Text(`${SettingsStore.getInstance().aria2MaxConnectionPerServer}`).fontSize(16).fontColor(Theme.muted())
+              }.width('100%').padding({ top: 13, bottom: 13 })
+              Row() {
+                Text('保存路径').fontSize(14).fontColor(Theme.muted()).width(96)
+                Text(this.task!.filePath).fontSize(14).fontColor(Theme.text()).layoutWeight(1)
+                  .maxLines(3).textOverflow({ overflow: TextOverflow.Ellipsis })
+              }.width('100%').padding({ top: 4, bottom: 4 })
+              Row() {
+                Text('下载链接').fontSize(14).fontColor(Theme.muted()).width(96)
+                Text(maskUrlPassword(this.task!.url)).fontSize(14).fontColor(Theme.text()).layoutWeight(1)
+                  .maxLines(3).textOverflow({ overflow: TextOverflow.Ellipsis })
+              }.width('100%').padding({ top: 4, bottom: 4 })
               Progress({ value: this.progressPercent(), total: 100, type: ProgressType.Linear })
                 .width('100%').margin({ top: 8 })
               // 提音频（仅已完成视频任务）：转码进度
@@ -1294,9 +1331,14 @@ export struct TaskDetails {
               Column() {
                 Text('下载设置').fontSize(16).fontWeight(FontWeight.Bold).fontColor(Theme.text())
                   .margin({ bottom: 4 })
-                this.infoRow('限速', this.task!.speedLimitKBps > 0 ? `${this.task!.speedLimitKBps} KB/s` : '不限速')
-                this.infoRow('定时开始', this.task!.scheduledAt > Date.now()
-                  ? formatScheduleTime(this.task!.scheduledAt) : '未设置')
+                Row({ space: 8 }) {
+                  Text('限速').fontSize(16).fontColor(Theme.text()).layoutWeight(1)
+                  Text(this.task!.speedLimitKBps > 0 ? `${this.task!.speedLimitKBps} KB/s` : '不限速').fontSize(16).fontColor(Theme.muted())
+                }.width('100%').padding({ top: 13, bottom: 13 })
+                Row({ space: 8 }) {
+                  Text('定时开始').fontSize(16).fontColor(Theme.text()).layoutWeight(1)
+                  Text(this.task!.scheduledAt > Date.now() ? formatScheduleTime(this.task!.scheduledAt) : '未设置').fontSize(16).fontColor(Theme.muted())
+                }.width('100%').padding({ top: 13, bottom: 13 })
                 Row({ space: 8 }) {
                   this.actionButton('设置限速', false, () => {
                     this.openSpeedLimitDialog();

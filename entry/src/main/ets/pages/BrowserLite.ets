@@ -41,7 +41,7 @@ import { HttpClient, RawHttpResponse, ERR_MAIN_DOC_ABORTED } from '../utils/Http
 import { SniffRuleManager, SniffSiteOverride } from '../services/SniffRuleManager';
 import { tryRouteShareUrl } from '../services/ShareRoute';
 import { ShareParser, ShareParseResult } from '../services/ShareParser';
-import { ShareParseSession } from '../services/ShareParseSession';
+import { ShareParseSession, getHostYtExtractor } from '../services/ShareParseSession';
 import { ShareCandidateDispatcher } from '../services/ShareCandidateDispatcher';
 import { ShareParseDialog, ShareResultDialog } from '../components/TaskDialogs';
 import { StrongSniffStore } from '../services/StrongSniff';
@@ -52,6 +52,7 @@ import { BrowserGateHosts } from '../services/BrowserGateHosts';
 import { NavWebFetcher } from '../services/NavWebFetcher';
 import { formatSize, isHashLikeName, isGenericMediaName, fallbackMediaName, guessFileName, hostOf, registrableDomain, redirectorTarget, sameUrl, isMediaContentType, isM3u8ContentType, encodeUrlForLoad, isHlsTechName, hlsTitleFileName, titleAsPrefix, isStubMediaName, hostnameOf } from '../utils/UrlUtils';
 import { logInfo, logWarn, redactUrlForLog } from '../utils/Logger';
+import { calcMenuWidth } from '../utils/MenuWidth';
 import { MountTrace } from '../utils/MountTrace';
 import { Immersive, AvoidAreaSize } from '../services/Immersive';
 
@@ -1246,6 +1247,9 @@ class GrabItem {
   selected: boolean = false;
   /** 第二行显示的元信息，如“MP4 视频 · 12.5 MB”或“查询中…” */
   meta: string = '查询中…';
+  /** r787：DASH 估算大小缓存（按 playlistText 长度失效，防逐帧解析 MPD） */
+  private dashBytesCache: number = -1;
+  private dashPlaylistCache: string = '';
 
   constructor(link: GrabbedLink, selected: boolean = false) {
     this.link = link;
@@ -1280,7 +1284,10 @@ class GrabItem {
     const durSec: number = this.link.durationSec > 0 ? this.link.durationSec : this.link.pageDurationSec;
     const dur: string = durSec > 0 ? ` · ${formatDurationLabel(durSec)}` : '';
     if (this.link.isMpd) {
-      return `${star}${ad}DASH 视频${dur}`;
+      // r787：DASH 同 HLS 标估算大小（清单时长×最高视频+音频码率，标约）
+      const dashBytes: number = this.dashEstimatedBytes();
+      const dashSize: string = dashBytes > 0 ? ` · 约 ${formatSize(dashBytes)}` : '';
+      return `${star}${ad}DASH 视频${dur}${dashSize}`;
     }
     if (this.link.isM3u8) {
       const q: string = this.qualityLabel;
@@ -1298,6 +1305,63 @@ class GrabItem {
       sizePart = this.meta.substring(sep); // 含前导“ · ”
     }
     return `${star}${ad}${typePart}${dur}${sizePart}`;
+  }
+
+  /** r787：MPD 正文估算成品大小——mediaPresentationDuration ×
+   * (最高视频 Representation bandwidth + 最高音频 bandwidth)/8。
+   * bandwidth 为清单声明码率（偏峰值），故只作「约」估算；正文
+   * 未抓到/时长缺失返回 -1 不标大小。结果按正文长度缓存。 */
+  private dashEstimatedBytes(): number {
+    const text: string = this.link.playlistText ?? '';
+    if (this.dashPlaylistCache === text && text.length > 0) {
+      return this.dashBytesCache;
+    }
+    this.dashPlaylistCache = text;
+    this.dashBytesCache = -1;
+    if (text.length === 0 || text.indexOf('<MPD') < 0) {
+      return -1;
+    }
+    const durMatch: RegExpExecArray | null =
+      /mediaPresentationDuration="PT(?:(\d+(?:\.\d+)?)H)?(?:(\d+(?:\.\d+)?)M)?(?:(\d+(?:\.\d+)?)S)?"/.exec(text);
+    if (!durMatch) {
+      return -1;
+    }
+    const durSec: number = Number(durMatch[1] ?? 0) * 3600 +
+      Number(durMatch[2] ?? 0) * 60 + Number(durMatch[3] ?? 0);
+    if (!Number.isFinite(durSec) || durSec <= 0) {
+      return -1;
+    }
+    let videoBps: number = 0;
+    let audioBps: number = 0;
+    // 只算第一个 Period（与 MpdParser 选轨口径一致，多 Period 不叠加虚高）；
+    // 抓取下载默认最高视频+最高音频轨，估算按该组合标「约」
+    const periodParts: string[] = text.split('<Period');
+    const firstPeriod: string = periodParts.length > 1 ? periodParts[1] : text;
+    const sets: string[] = firstPeriod.split('<AdaptationSet');
+    for (let i: number = 1; i < sets.length; i++) {
+      const block: string = sets[i];
+      const head: string = block.substring(0, Math.min(block.length, 600)).toLowerCase();
+      const isAudio: boolean = head.indexOf('audio') >= 0 ||
+        head.indexOf('mp4a') >= 0 || head.indexOf('opus') >= 0;
+      const bwRe: RegExp = /bandwidth="(\d+)"/g;
+      let m: RegExpExecArray | null = bwRe.exec(block);
+      while (m !== null) {
+        const bw: number = parseInt(m[1], 10);
+        if (Number.isFinite(bw) && bw > 0) {
+          if (isAudio) {
+            if (bw > audioBps) { audioBps = bw; }
+          } else if (bw > videoBps) {
+            videoBps = bw;
+          }
+        }
+        m = bwRe.exec(block);
+      }
+    }
+    if (videoBps <= 0) {
+      return -1;
+    }
+    this.dashBytesCache = Math.round((videoBps + audioBps) * durSec / 8);
+    return this.dashBytesCache;
   }
 }
 
@@ -1789,12 +1853,29 @@ function estimateHlsBytes(link: GrabbedLink): number {
   // 改为按自身画质档匹配清单里 RESOLUTION 对应的 BANDWIDTH，各档各算各的。
   const selfQ: number = primaryQualityOf(link);
   let bps: number = 0;
+  let avgBps: number = 0;
   const lines: string[] = (link.playlistText ?? '').split('\n');
   let maxBps: number = 0;
+  let maxAvgBps: number = 0;
   for (const raw of lines) {
     const line: string = raw.trim();
     if (!line.startsWith('#EXT-X-STREAM-INF')) {
       continue;
+    }
+    const rm: RegExpExecArray | null = /RESOLUTION=\d+x(\d+)/.exec(line);
+    const selfMatch: boolean = selfQ > 0 && rm !== null &&
+      parseInt(rm[1], 10) === selfQ;
+    // r787：AVERAGE-BANDWIDTH 是真实平均码率优先，BANDWIDTH 为峰值，
+    // 按峰值估大小可虚高数倍（与 HlsDownloader r785 口径一致）
+    const am: RegExpExecArray | null = /AVERAGE-BANDWIDTH=(\d+)/.exec(line);
+    if (am) {
+      const abw: number = parseInt(am[1], 10);
+      if (abw > maxAvgBps) {
+        maxAvgBps = abw;
+      }
+      if (selfMatch && abw > avgBps) {
+        avgBps = abw;
+      }
     }
     const bm: RegExpExecArray | null = /(?:^|[,:\\s])BANDWIDTH=(\d+)/.exec(line);
     if (!bm) {
@@ -1804,10 +1885,12 @@ function estimateHlsBytes(link: GrabbedLink): number {
     if (bw > maxBps) {
       maxBps = bw;
     }
-    const rm: RegExpExecArray | null = /RESOLUTION=\d+x(\d+)/.exec(line);
-    if (selfQ > 0 && rm && parseInt(rm[1], 10) === selfQ && bw > bps) {
+    if (selfMatch && bw > bps) {
       bps = bw;
     }
+  }
+  if (avgBps > 0) {
+    bps = avgBps;
   }
   if (bps <= 0) {
     // 没匹配到该档带宽：按自身画质给经验码率（通用经验值，非针对特定站）
@@ -1824,8 +1907,8 @@ function estimateHlsBytes(link: GrabbedLink): number {
     } else if (selfQ > 0) {
       bps = 250000;
     } else {
-      // 纯 master、连自身画质都没有：退回清单最大码率
-      bps = maxBps;
+      // 纯 master、连自身画质都没有：退回清单最大平均码率，无则峰值
+      bps = maxAvgBps > 0 ? maxAvgBps : maxBps;
     }
   }
   return bps > 0 ? Math.round(bps * dur / 8) : -1;
@@ -1922,29 +2005,20 @@ struct SearchEngineDialog {
   }
 
   build() {
-    Column({ space: 10 }) {
-      Text('搜索引擎').fontSize(16).fontWeight(FontWeight.Bold).fontColor($r('sys.color.font_primary'))
-      Flex({ wrap: FlexWrap.Wrap }) {
-        ForEach(SEARCH_ENGINES, (engine: SearchEngine) => {
-          Button(engine.name).border({ width: 1, color: Theme.controlBorder() }).padding({ left: 18, right: 18 })
-            .height(34)
-            .fontSize(13)
-            .margin({ right: 8, bottom: 8 })
-            .padding({ left: 14, right: 14 })
-            .borderRadius(17)
-            .backgroundColor(this.local === engine.name ? Theme.glass() : 'rgba(128, 128, 128, 0.18)')
-            .fontColor(this.local === engine.name ? '#007AFF' : $r('sys.color.font_primary'))
-            .onClick(() => {
-              this.local = engine.name;
-              this.onPick(engine.name);
-            })
-            .systemMaterial(Theme.material(this.local === engine.name ? Theme.glass() : '')).backgroundBlurStyle(BlurStyle.Thin)
-        })
-      }
-      Text('切换后立即生效：在输入框里输文字就按这个引擎搜，输网址则直接打开。')
-        .fontSize(11)
-        .fontColor(Theme.muted())
-    }.padding(16).alignItems(HorizontalAlign.Start)
+    Column({ space: 0 }) {
+      ForEach(SEARCH_ENGINES, (engine: SearchEngine) => {
+        Row() {
+          Text(engine.name).fontSize(16).layoutWeight(1).maxLines(1)
+            .textOverflow({ overflow: TextOverflow.Ellipsis })
+            .fontColor(this.local === engine.name ? '#007AFF' : Theme.text())
+          if (this.local === engine.name) {
+            SymbolGlyph($r('sys.symbol.checkmark')).fontSize(16).fontColor(['#007AFF'])
+          }
+        }.width('100%').height(44).padding({ left: 14, right: 14 }).borderRadius(12)
+        .backgroundColor(this.local === engine.name ? (Theme.isDark() ? 'rgba(10,132,255,0.24)' : 'rgba(0,122,255,0.12)') : Color.Transparent)
+        .onClick(() => { this.local = engine.name; this.onPick(engine.name); })
+      })
+    }.padding(6).width('100%')
   }
 }
 
@@ -1972,6 +2046,9 @@ struct MoreMenuDialog {
   onRefresh: () => void = () => {};
   onDismiss: () => void = () => {};
 
+  aboutToAppear(): void {
+  }
+
   aboutToDisappear(): void {
     this.onDismiss();
   }
@@ -1983,7 +2060,7 @@ struct MoreMenuDialog {
     Column({ space: 6 }) {
       SymbolGlyph(icon).fontSize(26).fontColor([active ? '#007AFF' : $r('sys.color.font_primary')])
       Text(label).fontSize(12).fontColor(active ? '#007AFF' : $r('sys.color.font_primary'))
-    }.layoutWeight(1).padding({ top: 10, bottom: 10 })
+    }.layoutWeight(1).padding({ top: 10, bottom: 10 }).margin({ left: 4, right: 4 }).borderRadius(16).backgroundColor(Theme.rowBg())
     .onClick(() => {
       this.controller?.close();
       action();
@@ -2005,7 +2082,7 @@ struct MoreMenuDialog {
         Image(icon).width(26).height(26)
       }
       Text(label).fontSize(12).fontColor(active ? '#007AFF' : $r('sys.color.font_primary'))
-    }.layoutWeight(1).padding({ top: 10, bottom: 10 })
+    }.layoutWeight(1).padding({ top: 10, bottom: 10 }).margin({ left: 4, right: 4 }).borderRadius(16).backgroundColor(Theme.rowBg())
     .onClick(() => {
       this.controller?.close();
       action();
@@ -2080,6 +2157,8 @@ struct GrabListDialog {
   @State localItems: GrabItem[] = [];
   /** r584：诊断详情开关——展开后每条候选显示来源/请求头/清单/评分，便于定位哪条源没进来 */
   @State showDiagnostics: boolean = false;
+  /** r768：预览钮点击时间戳，整行点击据此防冒泡误切换选中 */
+  private previewTapAt: number = 0;
 
   aboutToAppear(): void {
     this.localItems = this.items.slice();
@@ -2193,26 +2272,33 @@ struct GrabListDialog {
     }
     const n: GrabItem = new GrabItem(it.link, selected);
     n.meta = it.meta;
-    this.localItems.splice(index, 1, n);
+    // r770：赋值新数组触发刷新（splice 原地改 @State 数组不通知，底部钮会冻）
+    const next: GrabItem[] = this.localItems.slice();
+    next.splice(index, 1, n);
+    this.localItems = next;
   }
 
   build() {
     Column() {
+      // r768：单标题+副行已选x/y左/全选胶囊右（与候选弹窗图二同款）
       Row({ space: 8 }) {
-        Text('抓取结果').fontSize(18).fontWeight(FontWeight.Bold).fontColor($r('sys.color.font_primary'))
-        Text(`已选 ${this.selectedUrls().length} 个`).fontColor($r('sys.color.font_primary')).fontSize(12)
-        Blank()
-        Button('全选').border({ width: 1, color: Theme.controlBorder() }).systemMaterial(Theme.material()).padding({ left: 12, right: 12 }).height(30).fontSize(12)
-          .backgroundColor('rgba(128, 128, 128, 0.18)').fontColor($r('sys.color.font_primary')).borderRadius(20)
-          .onClick(() => {
-            this.setAll(true);
-          })
-        Button('全不选').border({ width: 1, color: Theme.controlBorder() }).systemMaterial(Theme.material()).padding({ left: 12, right: 12 }).height(30).fontSize(12)
-          .backgroundColor('rgba(128, 128, 128, 0.18)').fontColor($r('sys.color.font_primary')).borderRadius(20)
-          .onClick(() => {
-            this.setAll(false);
-          })
-      }.padding({ left: 16, right: 16, top: 10, bottom: 6 })
+        Text('抓取结果').fontSize(18).fontWeight(FontWeight.Bold).fontColor(Theme.text()).layoutWeight(1).textAlign(TextAlign.Start)
+      }.width('100%').padding({ left: 16, right: 16, top: 16, bottom: 6 })
+      if (this.localItems.length > 1) {
+        Row({ space: 12 }) {
+          Text(`已选 ${this.selectedUrls().length} / ${this.localItems.length}`)
+            .fontSize(13).fontColor(Theme.muted()).layoutWeight(1)
+          Button(this.localItems.length > 0 && this.selectedUrls().length >= this.localItems.length ? '全不选' : '全选')
+            .border({ width: 1, color: Theme.controlBorder() })
+            .systemMaterial(Theme.material()).padding({ left: 16, right: 16 })
+            .height(36).borderRadius(18).fontSize(14)
+            .backgroundColor(Theme.glass()).backgroundBlurStyle(BlurStyle.Thin)
+            .fontColor(Theme.text()).focusable(false)
+            .onClick(() => {
+              this.setAll(!(this.localItems.length > 0 && this.selectedUrls().length >= this.localItems.length));
+            })
+        }.width('100%').padding({ left: 16, right: 38, bottom: 8 })
+      }
 
       if (this.loading || this.hint.length > 0) {
         Row({ space: 8 }) {
@@ -2231,12 +2317,19 @@ struct GrabListDialog {
       List({ space: 4 }) {
         ForEach(this.localItems, (item: GrabItem, index: number) => {
           ListItem() {
-            Row() {
-              Checkbox({ group: 'grab' })
-                .select(item.selected)
-                .onChange((value: boolean) => {
-                  this.toggle(index, value);
-                })
+            Row({ space: 8 }) {
+              // r773：统一 44x44 缩略图槽对齐标题（图片真图，其余官方图标占位）
+              Stack() {
+                if (/\.(jpe?g|png|webp|gif|bmp|avif)(\?|#|$)/i.test(item.link.url)) {
+                  Image(item.link.url).width(44).height(44).borderRadius(8)
+                    .objectFit(ImageFit.Cover)
+                } else {
+                  SymbolGlyph(MediaHelper.fileTileSymbol(item.link.fileName, '', item.link.url))
+                    .fontSize(24).fontColor(['#007AFF'])
+                }
+              }.width(44).height(44).borderRadius(8).flexShrink(0)
+              .backgroundColor('rgba(128,128,128,0.12)')
+              .alignContent(Alignment.Center)
               Column() {
                 Text(this.displayName(item))
                   .maxLines(1)
@@ -2276,31 +2369,54 @@ struct GrabListDialog {
                 Button('预览').border({ width: 1, color: Theme.controlBorder() }).systemMaterial(Theme.material()).padding({ left: 12, right: 12 }).height(32).fontSize(13)
                   .backgroundColor('rgba(128, 128, 128, 0.18)').fontColor($r('sys.color.font_primary')).borderRadius(16)
                   .onClick(() => {
+                    this.previewTapAt = Date.now();
                     this.controller?.close();
                     this.onPreview(item.link);
                   })
               }
-            }.padding(8)
+              // r773：勾选圆移尾部右端，去蓝底与「✓ 已选」文字，未选空心圆
+              SymbolGlyph(item.selected ? $r('sys.symbol.checkmark_circle_fill') :
+                $r('sys.symbol.circle')).fontSize(24)
+                .fontColor([item.selected ? '#007AFF' : Theme.muted()]).flexShrink(0)
+            }.padding({ left: 12, right: 14, top: 8, bottom: 8 })
+              .borderRadius(16)
+              .backgroundColor(Theme.rowBg())
+              .onClick(() => {
+                if (Date.now() - this.previewTapAt > 350) {
+                  this.toggle(index, !item.selected);
+                }
+              })
           }
         })
-      }.layoutWeight(1).padding({ left: 16, right: 16 }).scrollBarWidth(4)
-      Row({ space: 8 }) {
-        Button(`下载选中（${this.selectedUrls().length}）`).border({ width: 1, color: Theme.controlBorder() }).systemMaterial(Theme.material()).height(40).fontSize(14)
-          .backgroundColor('rgba(128, 128, 128, 0.18)').fontColor($r('sys.color.font_primary')).borderRadius(20).layoutWeight(1)
-          .onClick(() => {
-            this.onDownload(this.localItems.filter((it: GrabItem) => it.selected).map((it: GrabItem) => it.link));
-          })
-        // r587：删“全部加入/导出”（用户从不使用），腾出的位置放诊断开关。
-        Button(this.showDiagnostics ? '收起诊断' : '展开诊断').border({ width: 1, color: Theme.controlBorder() }).systemMaterial(Theme.material()).height(40).fontSize(14)
-          .backgroundColor(this.showDiagnostics ? 'rgba(230, 168, 23, 0.25)' : 'rgba(128, 128, 128, 0.18)').fontColor($r('sys.color.font_primary')).borderRadius(20).layoutWeight(1)
+      }.layoutWeight(1).padding({ left: 16, right: 24 }).scrollBarWidth(4)
+      // r779：无取消钮点空白/侧滑关；展开诊断移到底部左侧与下载等宽，右上角不再放
+      Row({ space: 12 }) {
+        Button(this.showDiagnostics ? '收起诊断' : '展开诊断')
+          .border({ width: 1, color: Theme.controlBorder() })
+          .systemMaterial(Theme.material()).layoutWeight(1).height(48).borderRadius(24).fontSize(15)
+          .backgroundColor(Theme.glass()).backgroundBlurStyle(BlurStyle.Thin)
+          .fontColor(Theme.text()).focusable(false)
           .onClick(() => {
             this.showDiagnostics = !this.showDiagnostics;
-            // r588：展开时主动补拉一次空清单，尽量不靠播放就拿到时长
             if (this.showDiagnostics) {
               this.onRefreshPlaylists();
             }
           })
-      }.width('100%').padding({ left: 16, right: 16, top: 10, bottom: 12 })
+        Button('下载')
+          .border({ width: 1, color: Theme.controlBorder() })
+          .systemMaterial(Theme.material()).layoutWeight(1).height(48).borderRadius(24).fontSize(15)
+          .backgroundColor(Theme.glass()).backgroundBlurStyle(BlurStyle.Thin)
+          // r771：取消勾选也不变灰；未选点按提示先勾选
+          .fontColor(Theme.text()).focusable(false)
+          .onClick(() => {
+            const picked: GrabItem[] = this.localItems.filter((it: GrabItem) => it.selected);
+            if (picked.length === 0) {
+              promptAction.showToast({ message: '请先勾选' });
+              return;
+            }
+            this.onDownload(picked.map((it: GrabItem) => it.link));
+          })
+      }.width('100%').padding({ left: 16, right: 16, top: 10, bottom: 16 })
     }
     .width('100%')
     .height(520)
@@ -2324,19 +2440,18 @@ struct SavePasswordDialog {
 
   build() {
     Column() {
-      Text(`保存 ${this.host} 的密码？`).fontSize(16).fontWeight(FontWeight.Bold).fontColor($r('sys.color.font_primary'))
+      Text(`保存 ${this.host} 的密码？`).fontSize(18).fontWeight(FontWeight.Bold).fontColor($r('sys.color.font_primary')).width('100%').textAlign(TextAlign.Start)
       Text(`账号：${this.username}`).fontSize(14).fontColor($r('sys.color.font_primary'))
-      Row({ space: 8 }) {
-        Button('保存').border({ width: 1, color: Theme.controlBorder() }).padding({ left: 18, right: 18 }).height(40).fontSize(15)
-          .backgroundColor('rgba(128, 128, 128, 0.18)').fontColor($r('sys.color.font_primary')).borderRadius(20)
+      Row({ space: 12 }) {
+        Button('保存').border({ width: 1, color: Theme.controlBorder() }).layoutWeight(1).height(48).borderRadius(24).fontSize(15)
+          .systemMaterial(Theme.material()).backgroundColor(Theme.glass()).backgroundBlurStyle(BlurStyle.Thin)
+          .fontColor(Theme.text()).focusable(false)
           .onClick(() => {
             this.onSave();
-          }).systemMaterial(Theme.material())
-        // r290：「取消」按钮已按用户要求删除；取消走点弹窗外/侧滑（宿主 autoCancel: true，
-        // 关闭后 aboutToDisappear 照常走 onDismiss；原 onCancel 仅关弹窗、无其他副作用）
-      }.padding({ top: 12 })
+          })
+      }.width('100%').padding({ top: 12 })
     }
-    .width('80%')
+    .width('100%')
     .padding(16)
   }
 }
@@ -2384,7 +2499,7 @@ struct TabsManagerDialog {
     Column() {
       Row() {
         // r178 M-05：标题栏显示“当前序号/总数”，如“标签页（2/5）”
-        Text(`标签页（${this.localTabs.length > 0 ? this.currentTabIndex() + 1 : 0}/${this.localTabs.length}）`).fontSize(18).fontWeight(FontWeight.Bold).fontColor($r('sys.color.font_primary'))
+        Text(`标签页（${this.localTabs.length > 0 ? this.currentTabIndex() + 1 : 0}/${this.localTabs.length}）`).fontSize(18).fontWeight(FontWeight.Bold).fontColor($r('sys.color.font_primary')).width('100%').textAlign(TextAlign.Start)
         // r290：「关闭」按钮已按用户要求删除（与「取消」同属关闭类；宿主 onClose 仅关弹窗），
         // 关弹窗走点外侧/侧滑（宿主 autoCancel: true）
       }.padding({ left: 16, right: 16, top: 12, bottom: 12 })
@@ -2431,7 +2546,7 @@ struct TabsManagerDialog {
           }.draggable(true)
         })
       }
-      .layoutWeight(1).padding({ left: 16, right: 16 }).scrollBarWidth(4)
+      .layoutWeight(1).padding({ left: 16, right: 24 }).scrollBarWidth(4) // r778：滑轨槽拉开不贴行/×钮
       // r178 M-01：拖拽排序——拖动时实时换位（返回 true 才允许落下），松手后把新顺序回传给页面保存
       .onItemMove((from: number, to: number) => {
         if (from < 0 || to < 0 || from >= this.localTabs.length || to >= this.localTabs.length || from === to) {
@@ -2449,12 +2564,12 @@ struct TabsManagerDialog {
         }
       })
       Row({ space: 8 }) {
-        Button('新标签').border({ width: 1, color: Theme.controlBorder() }).padding({ left: 18, right: 18 }).height(40).fontSize(15)
+        Button('新标签').border({ width: 1, color: Theme.controlBorder() }).padding({ left: 18, right: 18 }).height(48).borderRadius(24).fontSize(15)
           .backgroundColor('rgba(128, 128, 128, 0.18)').fontColor($r('sys.color.font_primary')).borderRadius(20)
           .onClick(() => {
             this.onNew();
           }).systemMaterial(Theme.material())
-        Button('复制全部标签链接').border({ width: 1, color: Theme.controlBorder() }).padding({ left: 18, right: 18 }).height(40).fontSize(15)
+        Button('复制全部标签链接').border({ width: 1, color: Theme.controlBorder() }).padding({ left: 18, right: 18 }).height(48).borderRadius(24).fontSize(15)
           .backgroundColor('rgba(128, 128, 128, 0.18)').fontColor($r('sys.color.font_primary')).borderRadius(20)
           .onClick(() => {
             this.onCopyAll();
@@ -2482,7 +2597,7 @@ struct UrlMappingDialog {
 
   build() {
     Column() {
-      Text('用其他应用打开？').fontSize(18).fontWeight(FontWeight.Bold).fontColor($r('sys.color.font_primary'))
+      Text('用其他应用打开？').fontSize(18).fontWeight(FontWeight.Bold).fontColor($r('sys.color.font_primary')).width('100%').textAlign(TextAlign.Start)
       Text(`该域名已映射到应用（${this.packages}），是否用对应应用打开？`)
         .fontSize(14).fontColor($r('sys.color.font_primary'))
       Text(this.url).fontSize(12).fontColor($r('sys.color.font_primary')).maxLines(1)
@@ -2490,13 +2605,13 @@ struct UrlMappingDialog {
       // 超过弹窗内宽（85% 屏宽 − 32vp 内边距 ≈ 279vp），右按钮被挤出弹窗右缘、文字截断。
       // 改 Row 满宽 + 两按钮 layoutWeight(1) 等分、内边距收窄，文字 maxLines(1) 居中兜底省略。
       Row({ space: 8 }) {
-        Button('用其他应用打开').border({ width: 1, color: Theme.controlBorder() }).padding({ left: 6, right: 6 }).height(40).fontSize(15)
+        Button('用其他应用打开').border({ width: 1, color: Theme.controlBorder() }).padding({ left: 6, right: 6 }).height(48).borderRadius(24).fontSize(15)
           .layoutWeight(1).labelStyle({ maxLines: 1, overflow: TextOverflow.Ellipsis })
           .backgroundColor('rgba(128, 128, 128, 0.18)').fontColor($r('sys.color.font_primary')).borderRadius(20)
           .onClick(() => {
             this.onOpenInApp();
           }).systemMaterial(Theme.material())
-        Button('继续在浏览器打开').border({ width: 1, color: Theme.controlBorder() }).padding({ left: 6, right: 6 }).height(40).fontSize(15)
+        Button('继续在浏览器打开').border({ width: 1, color: Theme.controlBorder() }).padding({ left: 6, right: 6 }).height(48).borderRadius(24).fontSize(15)
           .layoutWeight(1).labelStyle({ maxLines: 1, overflow: TextOverflow.Ellipsis })
           .backgroundColor('rgba(128, 128, 128, 0.18)').fontColor($r('sys.color.font_primary')).borderRadius(20)
           .onClick(() => {
@@ -2797,10 +2912,10 @@ struct SiteSettingsDialog {
       .width('100%')
       .layoutWeight(1)
       .scrollBar(BarState.Auto)
-      Row() {
+      Row({ space: 12 }) {
         Button('保存').border({ width: 1, color: Theme.controlBorder() }).systemMaterial(Theme.material()).padding({ left: 18, right: 18 })
-          .width('100%')
-          .height(40)
+          .layoutWeight(1)
+          .height(48)
           .fontSize(15)
           .backgroundColor('rgba(128, 128, 128, 0.18)')
           .fontColor($r('sys.color.font_primary'))
@@ -3007,7 +3122,10 @@ export struct BrowserLite {
   private normalSessionUrl: string = '';
   private shareSession: ShareParseSession = new ShareParseSession();
   private shareResult: ShareParseResult | null = null;
+  /** r772：分享解析代次，取消/新一轮递增，迟到结果丢弃 */
+  private shareParseGen: number = 0;
   private shareParseController: CustomDialogController | null = null;
+  private localYtExtractor: ((url: string, quality?: number, estSize?: number) => Promise<ShareParseResult>) | null = null;
   private shareResultController: CustomDialogController | null = null;
   private douyuRateLabel: string = '';
   private huyaRateLabel: string = '';
@@ -3222,7 +3340,7 @@ export struct BrowserLite {
       keyboardAvoidMode: KeyboardAvoidMode.NONE,
       openAnimation: { duration: 0 },
       closeAnimation: { duration: 0 },
-      autoCancel: true,
+      autoCancel: true, // r778：纯菜单/单选无取消钮，点空白关闭
       customStyle: false, // 关键：必须设为 false，系统背板才会渲染出整块圆角玻璃材质！
       // 与首页弹窗同宽悬浮卡（左右各约16vp、底部上抬16vp），不贴屏幕边框
       width: '92%',
@@ -3275,9 +3393,13 @@ export struct BrowserLite {
 
   /** 搜索引擎选择弹窗的控制器 */
   private engineDialogController: CustomDialogController | null = null;
+  private engineAnchor: number[] = []; // r780：[x,y,w,h]
 
   /** 打开“切换搜索引擎”弹窗（顶栏那个按钮触发） */
   private openEngineDialog(): void {
+    const a: number[] = this.engineAnchor;
+    const anchored: boolean = a.length === 4;
+    const menuW: number = calcMenuWidth(SEARCH_ENGINES.map((e: SearchEngine): string => e.name), true); // r781
     this.engineDialogController = new CustomDialogController({
       builder: SearchEngineDialog({
         current: this.searchEngineName,
@@ -3301,16 +3423,16 @@ export struct BrowserLite {
           // 关闭时不做额外处理
         }
       }),
-      alignment: DialogAlignment.Center,
-      // 弹窗位置固定：不随键盘起落避让位移（开始嗅探收键盘后不跳变）
+      alignment: anchored ? DialogAlignment.TopStart : DialogAlignment.Center,
+      offset: anchored ? { dx: Math.max(8, a[0] + a[2] - menuW), dy: a[1] + a[3] + 8 - this.topInsetVp } : { dx: 0, dy: 0 },
       keyboardAvoidMode: KeyboardAvoidMode.NONE,
       openAnimation: { duration: 0 },
       closeAnimation: { duration: 0 },
-      autoCancel: true,
+      autoCancel: true, // r778：纯菜单/单选无取消钮，点空白关闭
       customStyle: false,
       backgroundColor: Color.Transparent,
-      cornerRadius: 24,
-      width: '92%',
+      cornerRadius: 16,
+      width: menuW, // r781：按文字自适应宽
       maskColor: 'rgba(0, 0, 0, 0.25)',
       systemMaterial: Theme.materialOrFallback()
     });
@@ -3333,6 +3455,7 @@ export struct BrowserLite {
       openAnimation: { duration: 0 },
       closeAnimation: { duration: 0 },
       autoCancel: true,
+      onWillDismiss: (action: DismissDialogAction) => { if (action.reason === DismissReason.PRESS_BACK) { action.dismiss(); } }, // r778：侧滑/返回关闭，点空白不关
       customStyle: false,
       backgroundColor: Color.Transparent,
       cornerRadius: 24,
@@ -3397,6 +3520,7 @@ export struct BrowserLite {
       openAnimation: { duration: 0 },
       closeAnimation: { duration: 0 },
       autoCancel: true,
+      onWillDismiss: (action: DismissDialogAction) => { if (action.reason === DismissReason.PRESS_BACK) { action.dismiss(); } }, // r778：侧滑/返回关闭，点空白不关
       customStyle: false,
       backgroundColor: Color.Transparent,
       cornerRadius: 24,
@@ -3429,6 +3553,7 @@ export struct BrowserLite {
       openAnimation: { duration: 0 },
       closeAnimation: { duration: 0 },
       autoCancel: true,
+      onWillDismiss: (action: DismissDialogAction) => { if (action.reason === DismissReason.PRESS_BACK) { action.dismiss(); } }, // r778：侧滑/返回关闭，点空白不关
       customStyle: false,
       backgroundColor: Color.Transparent,
       cornerRadius: 24,
@@ -3490,6 +3615,7 @@ export struct BrowserLite {
       openAnimation: { duration: 0 },
       closeAnimation: { duration: 0 },
       autoCancel: true,
+      onWillDismiss: (action: DismissDialogAction) => { if (action.reason === DismissReason.PRESS_BACK) { action.dismiss(); } }, // r778：侧滑/返回关闭，点空白不关
       customStyle: false,
       backgroundColor: Color.Transparent,
       cornerRadius: 24,
@@ -3949,6 +4075,10 @@ export struct BrowserLite {
       .justifyContent(FlexAlign.Center)
       .onClick(() => {
         this.openEngineDialog();
+      })
+      .onAreaChange((oldArea: Area, newArea: Area) => {
+        const pos: Position | undefined = newArea.globalPosition;
+        if (pos) { this.engineAnchor = [Number(pos.x) || 0, Number(pos.y) || 0, Number(newArea.width) || 0, Number(newArea.height) || 0]; }
       })
       // 搜索按钮（r47）：点一下按当前输入搜 / 打开网址，和回车键一样
       Row() {
@@ -4620,7 +4750,7 @@ export struct BrowserLite {
             // 旧口径 ratio 每变 5% 写一次 @State，本组件整树重建，滚动中反复抢主线程。
             const wantSolid: number = y > 60 ? 1 : (y < 10 ? 0 : this.topBarScroll);
             if (wantSolid !== this.topBarScroll) {
-              animateTo({ duration: 200, curve: Curve.EaseOut }, () => {
+              animateTo({ duration: 250, curve: Curve.EaseOut }, () => {
                 this.topBarScroll = wantSolid;
               });
             }
@@ -5176,7 +5306,17 @@ export struct BrowserLite {
     return true;
   }
   private openShareGrabResult(text: string): void {
+    // r785 P2：开新解析弹窗前关旧（防连点双弹窗；已有 grabLoading 守卫兜底）
+    this.shareParseController?.close();
+    this.shareParseController = null;
+    const gen: number = ++this.shareParseGen;
+    this.shareResult = null;
     this.shareSession = new ShareParseSession();
+    // r785 P2：录制优先走 HomeTab 常驻宿主，弹窗关闭不中断录制
+    const hostYt = getHostYtExtractor();
+    if (hostYt !== null) {
+      this.shareSession.ytExtractor = hostYt;
+    }
     let controller: CustomDialogController | null = null;
     controller = new CustomDialogController({
       builder: ShareParseDialog({
@@ -5185,21 +5325,35 @@ export struct BrowserLite {
         onParse: async (input: string): Promise<boolean> => {
           try {
             const result: ShareParseResult = await this.shareSession.parse(input);
+            if (gen !== this.shareParseGen) { return false; }
             if (result.candidates.length === 0) { return false; }
             this.shareResult = result;
             return true;
           } catch (e) { return false; }
         },
-        registerWebExtractor: (fn: (url: string) => Promise<ShareParseResult>) => { this.shareSession.webExtractor = fn; },
+        registerWebExtractor: (fn: (url: string, quality?: number, estSize?: number) => Promise<ShareParseResult>) => { this.shareSession.webExtractor = fn; },
         registerXhsWebExtractor: (fn: (url: string) => Promise<ShareParseResult>) => { this.shareSession.xhsExtractor = fn; },
         registerTwWebExtractor: (fn: (url: string) => Promise<ShareParseResult>) => { this.shareSession.twExtractor = fn; },
-        registerYtWebExtractor: (fn: (url: string) => Promise<ShareParseResult>) => { this.shareSession.ytExtractor = fn; },
+        registerYtWebExtractor: (fn: (url: string, quality?: number, estSize?: number) => Promise<ShareParseResult>) => {
+          // 本地兜底单独存；会话优先宿主，宿主注销后回退本地（不拿宿主快照当兜底）
+          this.localYtExtractor = fn;
+          this.shareSession.ytExtractor = getHostYtExtractor() ?? fn;
+        },
+        onCancelParse: () => {
+          ++this.shareParseGen;
+          this.shareResult = null;
+          logInfo('分享解析已作废（用户取消，迟到结果丢弃）');
+        },
         onDismiss: () => {
           if (this.shareParseController === controller) { this.shareParseController = null; }
-          if (this.shareResult) { this.openGrabDialogNow(); }
+          // 关净解析窗再开候选窗，防同帧关开重影（与 HomeTab 同口径）
+          if (this.shareResult) { setTimeout(() => { this.openGrabDialogNow(); }, 150); }
         }
       }),
-      alignment: DialogAlignment.Center, autoCancel: true, customStyle: false,
+      alignment: DialogAlignment.Center, autoCancel: false, customStyle: false,
+      onWillDismiss: (action: DismissDialogAction) => { // r778：侧滑/返回=取消（清理与取消钮同体），点空白不关
+        if (action.reason === DismissReason.PRESS_BACK) { ++this.shareParseGen; this.shareResult = null; action.dismiss(); }
+      },
       // 弹窗位置固定：不随键盘起落避让位移（开始嗅探收键盘后不跳变）
       keyboardAvoidMode: KeyboardAvoidMode.NONE,
       openAnimation: { duration: 0 },
@@ -5213,6 +5367,8 @@ export struct BrowserLite {
   private openGrabDialogNow(): void {
     const result: ShareParseResult | null = this.shareResult;
     if (!result) { return; }
+    this.shareResultController?.close();
+    this.shareResultController = null;
     let controller: CustomDialogController | null = null;
     controller = new CustomDialogController({
       builder: ShareResultDialog({
@@ -5220,6 +5376,26 @@ export struct BrowserLite {
         defaultSelectedIndices: ShareCandidateDispatcher.shareDownloadAllIndices(result),
         onDownloadOne: (index: number): boolean => {
           if (index < 0 || index >= result.candidates.length) { return false; }
+          // r759：录制选档候选——选了分辨率才开录，锁档按所选
+          const rc = result.candidates[index];
+          if (rc.recordQuality > 0) {
+            const extractor = getHostYtExtractor() ?? this.localYtExtractor;
+            if (extractor === null || rc.recordWatchUrl.length === 0) {
+              promptAction.showToast({ message: '录制不可用，请重试' });
+              return false;
+            }
+            if (!ShareParser.youtubeLoginPresent()) {
+              promptAction.showToast({ message: '请先在 App 浏览器登录已满 18 岁的 YouTube 账号后重试' });
+              return false;
+            }
+            logInfo(`ShareParse youtube 用户选档录制 quality=${rc.recordQuality}p label=${rc.label}`);
+            extractor(rc.recordWatchUrl, rc.recordQuality, rc.sizeBytes).then(() => {
+              promptAction.showToast({ message: '录制完成' });
+            }).catch((e: Error) => {
+              if (e.message.length > 0) { promptAction.showToast({ message: e.message }); }
+            });
+            return true;
+          }
           const ctx: common.UIAbilityContext = getContext(this) as common.UIAbilityContext;
           ShareCandidateDispatcher.createShareDownloadSnapshot(result, ctx).then((snap) => {
             return ShareCandidateDispatcher.downloadShareCandidate(result, index, false, snap, ctx);
@@ -5233,6 +5409,7 @@ export struct BrowserLite {
         onDismiss: () => { if (this.shareResultController === controller) { this.shareResultController = null; } this.shareResult = null; }
       }),
       alignment: DialogAlignment.Center, autoCancel: true, customStyle: false,
+      onWillDismiss: (action: DismissDialogAction) => { if (action.reason === DismissReason.PRESS_BACK) { action.dismiss(); } }, // r778：侧滑/返回关闭，点空白不关
       // 弹窗位置固定：不随键盘起落避让位移（开始嗅探收键盘后不跳变）
       keyboardAvoidMode: KeyboardAvoidMode.NONE,
       openAnimation: { duration: 0 },
@@ -6235,7 +6412,7 @@ export struct BrowserLite {
     // r221：放宽“只留最长”——新视频不再替换已有视频，直接加进列表最前面；
     // 已有视频时新视频默认不勾，只勾最先那条（原版 1DM 是列表任选）。
     const hasVideo: boolean = this.grabItems.some((it: GrabItem) => isVideoLink(it.link));
-    const item: GrabItem = new GrabItem(link, isVideoLink(link) ? !hasVideo : true);
+    const item: GrabItem = new GrabItem(link, false);
     this.grabItems = [item, ...this.grabItems];
     this.probeGrabItem(item.link.url);
   }
@@ -6340,7 +6517,7 @@ export struct BrowserLite {
     // r710：默认勾选只给排在首位的非广告视频；全广告时不默认勾任何一条。
     const primaryPick: number = sniffedOrdered.findIndex((l: GrabbedLink) => !l.adLike);
     this.grabItems = sniffedOrdered.map((link: GrabbedLink, i: number) => {
-      const selected: boolean = sniffedVideos.length > 0 ? i === primaryPick : true;
+      const selected: boolean = false;
       const item: GrabItem = new GrabItem(link, selected);
       if (link.isM3u8) {
         item.meta = '';
@@ -6417,7 +6594,7 @@ export struct BrowserLite {
       keyboardAvoidMode: KeyboardAvoidMode.NONE,
       openAnimation: { duration: 0 },
       closeAnimation: { duration: 0 },
-      autoCancel: true,
+      autoCancel: true, // r778：点空白/侧滑/返回关闭
       customStyle: false,
       backgroundColor: Color.Transparent,
       cornerRadius: 24,
@@ -6901,7 +7078,7 @@ export struct BrowserLite {
       const ordered: GrabbedLink[] = bestVideos.length > 0 ? [...bestVideos] : [...otherLinks];
       // 默认勾选：有视频只勾排第一的 ★ 主视频；没有视频全勾
       this.grabItems = ordered.map((link: GrabbedLink, i: number) => {
-        const selected: boolean = bestVideos.length > 0 ? (i === 0 && !link.adLike) : true;
+        const selected: boolean = false;
         const item: GrabItem = new GrabItem(link, selected);
         if (link.isM3u8) {
           // m3u8 显示清晰度，清单本身的大小没意义，不用探测
@@ -6976,7 +7153,7 @@ export struct BrowserLite {
       const item: GrabItem | undefined = this.grabItems.find((it: GrabItem) => it.link.url === url);
       if (!item) { return; }
       const typeLabel: string = typeLabelOf(url, result.contentType);
-      const sizeText: string = result.totalSize >= 0 ? formatSize(result.totalSize) : '未知';
+      const sizeText: string = result.totalSize > 0 ? formatSize(result.totalSize) : '未知';
       item.meta = `${typeLabel} · ${sizeText}`;
       const idx: number = this.grabItems.findIndex((it: GrabItem) => it.link.url === url);
       if (idx >= 0) {

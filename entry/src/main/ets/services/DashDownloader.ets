@@ -47,6 +47,10 @@ interface DashTrackPaths {
 interface DashResumeState {
   completedSegments: number[];
   completedBytes: number[];
+  /** 每轨首分片源站版本标识（ETag/总长），续传可验证才续 */
+  validatorEtags: string[];
+  validatorTotals: number[];
+  validatorModified: string[];
 }
 
 /** 双轨缓存认领结果：两轨字节数 */
@@ -75,9 +79,19 @@ interface DashResumeTrackMeta {
   completedBytes: number;
   trackHash: string;
   segmentCount: number;
+  validatorEtag: string;
+  validatorTotal: number;
+  validatorModified: string;
 }
 
 /** 续传元数据（version 3；version 2 旧格式读时按完整轨道 JSON 对账） */
+interface DashValidators {
+  etags: string[];
+  totals: number[];
+  modified: string[];
+  probeOk: boolean[];
+}
+
 interface DashResumeMeta {
   version: number;
   taskId: string;
@@ -449,7 +463,7 @@ export class DashDownloader {
       return;
     }
     const meta: DashResumeMeta = {
-      version: 3,
+      version: 4,
       taskId: task.id,
       url: task.url,
       qualityKey: task.qualityKey,
@@ -462,7 +476,10 @@ export class DashDownloader {
           completedSegments: state.completedSegments[index] ?? 0,
           completedBytes: state.completedBytes[index] ?? 0,
           trackHash: DashDownloader.trackFingerprint(track),
-          segmentCount: track.segments.length
+          segmentCount: track.segments.length,
+          validatorEtag: state.validatorEtags[index] ?? '',
+          validatorTotal: state.validatorTotals[index] ?? -1,
+          validatorModified: state.validatorModified[index] ?? ''
         };
       })
     };
@@ -483,10 +500,15 @@ export class DashDownloader {
    */
   private static prepareResume(task: DownloadTaskInfo, tracks: DashTrack[],
     durationSec: number, resume: DashTrackPaths,
-    generation: number): DashResumeState {
+    generation: number,
+    validators: DashValidators):
+    DashResumeState {
     const state: DashResumeState = {
       completedSegments: tracks.map((): number => 0),
-      completedBytes: tracks.map((): number => 0)
+      completedBytes: tracks.map((): number => 0),
+      validatorEtags: validators.etags.slice(),
+      validatorTotals: validators.totals.slice(),
+      validatorModified: validators.modified.slice()
     };
     let metaExists: boolean = false;
     try {
@@ -572,7 +594,7 @@ export class DashDownloader {
     const metaDuration: number =
       typeof metaDurationRaw === 'number' ? metaDurationRaw : -1;
     const metaTracks: Object | undefined = parsed ? parsed['tracks'] : undefined;
-    if (!parsed || (version !== 2 && version !== 3) ||
+    if (!parsed || (version !== 2 && version !== 3 && version !== 4) ||
       metaTaskId !== task.id ||
       typeof metaUrlRaw !== 'string' ||
       typeof metaQualityKeyRaw !== 'string' ||
@@ -623,7 +645,7 @@ export class DashDownloader {
         } else {
           completedSegments = segValue as number;
           completedBytes = byteValue as number;
-          if (version === 3) {
+          if (version >= 3) {
             const hash: Object | undefined = entry['trackHash'];
             const count: Object | undefined = entry['segmentCount'];
             if (typeof hash !== 'string' ||
@@ -637,6 +659,40 @@ export class DashDownloader {
               Array.isArray(oldTrack) ||
               JSON.stringify(oldTrack) !== JSON.stringify(track)) {
               reason = '清单或画质变化';
+            }
+          }
+          if (reason.length === 0 && completedSegments > 0) {
+            const storedEtagRaw: Object | undefined = entry['validatorEtag'];
+            const storedTotalRaw: Object | undefined = entry['validatorTotal'];
+            const storedEtag: string =
+              typeof storedEtagRaw === 'string' ? storedEtagRaw : '';
+            const storedTotal: number =
+              typeof storedTotalRaw === 'number' ? storedTotalRaw : -1;
+            if (!validators.probeOk[index]) {
+              throw new Error(
+                'DASH 续传版本探测失败（网络），保留断点下轮重试');
+            }
+            const curEtag: string = validators.etags[index] ?? '';
+            const curTotal: number = validators.totals[index] ?? -1;
+            const storedModRaw: Object | undefined =
+              entry['validatorModified'];
+            const storedMod: string =
+              typeof storedModRaw === 'string' ? storedModRaw : '';
+            const curMod: string = validators.modified[index] ?? '';
+            const etagOk: boolean = storedEtag.length > 0 &&
+              curEtag.length > 0 && storedEtag === curEtag;
+            // 无 ETag 时须总长+Last-Modified 双一致，单总长等长替换防不住
+            const totalOk: boolean = storedTotal > 0 && curTotal > 0 &&
+              storedTotal === curTotal && storedMod.length > 0 &&
+              curMod.length > 0 && storedMod === curMod;
+            if (!etagOk && !totalOk) {
+              reason = '源站版本不可验证或已变化';
+            } else if ((storedEtag.length > 0 && curEtag.length > 0 &&
+              storedEtag !== curEtag) ||
+              (storedTotal > 0 && curTotal > 0 && storedTotal !== curTotal) ||
+              (storedMod.length > 0 && curMod.length > 0 &&
+              storedMod !== curMod)) {
+              reason = '源站版本已变化';
             }
           }
         }
@@ -733,7 +789,8 @@ export class DashDownloader {
     DashDownloader.cleanup([`${dir}/.dash_${task.id}_tracks.json`]);
 
     let tracks: DashTrack[] = [];
-    let resumeState: DashResumeState = { completedSegments: [], completedBytes: [] };
+    let resumeState: DashResumeState = { completedSegments: [], completedBytes: [],
+      validatorEtags: [], validatorTotals: [], validatorModified: [] };
     let trackBytes: number[] = [];
     let outputTmp: string = '';
     let committed: boolean = false;
@@ -791,8 +848,40 @@ export class DashDownloader {
           `视频 ${claimed.video}B 音频 ${claimed.audio}B`);
         trackProgress();
       } else {
+        // 可验证才续传：探每轨首分片 ETag/总长，与断点元数据比对；
+        // 同 URL 内容被源站替换时整轨重下，绝不拼新旧流
+        const vEtags: string[] = [];
+        const vTotals: number[] = [];
+        const vModified: string[] = [];
+        const vProbeOk: boolean[] = [];
+        for (const track of tracks) {
+          let etag: string = '';
+          let total: number = -1;
+          let modified: string = '';
+          let ok: boolean = false;
+          if (track.segments.length > 0) {
+            try {
+              const probe = await HttpClient.probe(track.segments[0].url,
+                DashDownloader.segmentHeaders(task, track.segments[0]));
+              etag = probe.etag;
+              total = probe.totalSize;
+              modified = probe.lastModified;
+              ok = probe.statusCode === 200 || probe.statusCode === 206;
+            } catch (e) {
+              ok = false;
+            }
+          }
+          vEtags.push(etag);
+          vTotals.push(total);
+          vModified.push(modified);
+          vProbeOk.push(ok);
+        }
+        if (DashDownloader.stopped(task, generation).length > 0) {
+          return;
+        }
         resumeState = DashDownloader.prepareResume(
-          task, tracks, manifest.durationSec, resume, generation);
+          task, tracks, manifest.durationSec, resume, generation,
+          { etags: vEtags, totals: vTotals, modified: vModified, probeOk: vProbeOk });
         let completedBytes: number = 0;
         for (const bytes of resumeState.completedBytes) {
           completedBytes += bytes;
@@ -1008,9 +1097,9 @@ export class DashDownloader {
    * 请求头按分片域名重新生成：与清单同站才带 Cookie，跨站剥离
    * 敏感凭据头。Range/长度/非空在重试范围内校验，暂停/取消即停。
    */
-  private static async fetchSegmentToFile(task: DownloadTaskInfo,
-    seg: DashSegment, partPath: string, generation: number,
-    onReceived: (received: number) => void): Promise<number> {
+  /** 分片请求头：与清单同站才带 Cookie，跨站剥离敏感凭据头。 */
+  private static segmentHeaders(task: DownloadTaskInfo,
+    seg: DashSegment): Record<string, string> {
     const sameSite: boolean = sameSiteUrl(seg.url, task.url);
     let headers: Record<string, string> = HttpClient.downloadHeaders(
       task.referer, sameSite ? task.cookies : '', task.additionalHeaders, seg.url);
@@ -1023,11 +1112,19 @@ export class DashDownloader {
       }
       headers = stripped;
     }
+    headers['Accept-Encoding'] = 'identity';
+    return headers;
+  }
+
+  private static async fetchSegmentToFile(task: DownloadTaskInfo,
+    seg: DashSegment, partPath: string, generation: number,
+    onReceived: (received: number) => void): Promise<number> {
+    const headers: Record<string, string> =
+      DashDownloader.segmentHeaders(task, seg);
     if (seg.rangeStart >= 0) {
       headers['Range'] = seg.rangeEnd >= seg.rangeStart ?
         `bytes=${seg.rangeStart}-${seg.rangeEnd}` : `bytes=${seg.rangeStart}-`;
     }
-    headers['Accept-Encoding'] = 'identity';
     let lastErr: Error = new Error('DASH 分片拉取失败');
     for (let attempt: number = 0; attempt < SEG_RETRIES; attempt++) {
       if (DashDownloader.stopped(task, generation).length > 0) {

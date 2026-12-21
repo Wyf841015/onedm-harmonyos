@@ -220,7 +220,7 @@ export struct Bookmarks {
             this.showEdit = false;
           })
         Column({ space: 12 }) {
-          Text('编辑书签').fontSize(18).fontWeight(FontWeight.Bold).fontColor(Theme.text())
+          Text('编辑书签').fontSize(18).fontWeight(FontWeight.Bold).fontColor(Theme.text()).width('100%').textAlign(TextAlign.Start)
           TextInput({ placeholder: '标题', text: this.editTitle })
             .onChange((v: string) => {
               this.editTitle = v;

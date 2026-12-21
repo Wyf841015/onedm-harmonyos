@@ -21,59 +21,59 @@ export class TabScrollers {
 }
 
 /**
- * r451：底部页签栏「下滑隐藏 / 上滑出现」的方向跟踪器（每页一个实例，
- * 与 TabScrollers 同处一文件）。判定全在本类，页面只在列表滚动回调里
- * 把当前 yOffset 喂进来：
- * - 迟滞：未隐藏时锚点跟随期间最小 offset，下行累计 ≥ 10vp 才隐藏；
- *   隐藏时锚点跟随期间最大 offset，上行累计 ≥ 5vp 才恢复——锚点取
- *   反向极值，回头即清零累计，小幅抖动不触发、不闪烁；
- * - offset ≤ 0（列表到顶，含弹簧越界的负值区）恒恢复显示；
- * - reset 后首个回调只重对锚点不判定（避免以 0 为锚对深滚位置误判）。
+ * 底部页签栏显隐跟踪器（每页一个实例，与 TabScrollers 同处一文件）。
+ * 2026-12-20 用户定版：主导航栏固定贴底，只有滑到底部才消失——
+ * 推翻 r451「下滑 10vp 隐藏 / 上滑 5vp 出现」的方向判定（文件页下滑
+ * 中途栏就缩没、设置页滚动范围短在底部回弹时反复触发显隐动画，
+ * 栏往上飘）。新判定：
+ * - atEnd（官方 Scroller.isAtEnd()，页面在滚动回调里传入）且
+ *   yOffset > 0（内容确实可滚、不是一屏装下）才隐藏，并记下到底
+ *   时的 offset 作锚点；
+ * - 隐藏后须上滑离开底部超过 24vp 才恢复：底部弹簧越界（offset
+ *   超过锚点）与回弹落回锚点都不改判，不反复播显隐动画、不上飘；
+ * - offset ≤ 0（到顶）恒恢复显示；
+ * - reset 后首个回调只重对状态不判定（避免切页签时以旧锚点误判）。
  * 结果写 AppStorage 'tabBarScrollHidden' 本体，MainTabs 以
- * @StorageProp 镜像消费（与 homeMultiSelect 等既有栏桥同式），显隐
- * 本体仍走 MainTabs 的 syncTabBarVisibility（控制器隐藏动画）。
+ * @StorageProp 镜像消费，显隐本体走 MainTabs 的
+ * syncTabBarVisibility（控制器隐藏动画）。
  * suppressed（多选）期间不判定且强制复位：多选的显隐由 MainTabs 的
  * 多选判据独占，滚动隐藏状态不得进出多选。
  */
 export class TabBarScrollHideTracker {
-  private anchorY: number = 0;
+  private endAnchorY: number = 0;
   private anchorValid: boolean = false;
   private hidden: boolean = false;
 
-  feed(yOffset: number, suppressed: boolean): void {
+  feed(yOffset: number, suppressed: boolean, atEnd: boolean): void {
     if (suppressed) {
       this.reset();
       return;
     }
     if (!this.anchorValid) {
-      this.anchorY = yOffset;
       this.anchorValid = true;
+      this.endAnchorY = yOffset;
       if (yOffset <= 0) {
         this.applyHidden(false);
       }
       return;
     }
     if (yOffset <= 0) {
-      this.anchorY = yOffset;
       this.applyHidden(false);
       return;
     }
     if (!this.hidden) {
-      if (yOffset < this.anchorY) {
-        this.anchorY = yOffset;
-      }
-      if (yOffset - this.anchorY >= 10) {
-        this.anchorY = yOffset;
+      if (atEnd) {
+        this.endAnchorY = yOffset;
         this.applyHidden(true);
       }
-    } else {
-      if (yOffset > this.anchorY) {
-        this.anchorY = yOffset;
+    } else if (atEnd) {
+      // 锚点取到底区间的最小 offset（真底部）：首次到底回调可能已在
+      // 弹簧越界区，回弹落回真底部时不因越界量误判离开底部
+      if (yOffset < this.endAnchorY) {
+        this.endAnchorY = yOffset;
       }
-      if (this.anchorY - yOffset >= 5) {
-        this.anchorY = yOffset;
-        this.applyHidden(false);
-      }
+    } else if (yOffset <= this.endAnchorY - 24) {
+      this.applyHidden(false);
     }
   }
 
@@ -81,7 +81,7 @@ export class TabBarScrollHideTracker {
    * 本类自身也在 suppressed 喂入时自调） */
   reset(): void {
     this.anchorValid = false;
-    this.anchorY = 0;
+    this.endAnchorY = 0;
     this.applyHidden(false);
   }
 

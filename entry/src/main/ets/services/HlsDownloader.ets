@@ -1663,12 +1663,29 @@ export class HlsDownloader {
     }
   }
 
+  /** r813：精确区间拉取——缩短 206 子区间逐段续拉拼齐 */
+  private static async fetchRangeExact(url: string, from: number, to: number,
+    headers: Record<string, string>): Promise<ArrayBuffer> {
+    const total: number = to - from + 1;
+    const body: Uint8Array = new Uint8Array(total);
+    let offset: number = from;
+    while (offset <= to) {
+      const buf: ArrayBuffer = await HttpClient.fetchRange(url, offset, to, headers);
+      if (buf.byteLength <= 0 || buf.byteLength > to - offset + 1) {
+        throw new Error(`Range 长度不符（区间 ${offset}-${to}，实际 ${buf.byteLength}）`);
+      }
+      body.set(new Uint8Array(buf), offset - from);
+      offset += buf.byteLength;
+    }
+    return body.buffer as ArrayBuffer;
+  }
+
   /** r589：BYTERANGE 分片原生精确 Range 拉取（fetchRange 校验 206+区间+
    * 长度），跳过 Aria2 整文件试探。请求头按任务隔离（headersFor）。 */
   private async fetchSegmentNativeRange(task: DownloadTaskInfo, seg: HlsSegment,
     spec: ByteRangeSpec, onBytes?: (task: DownloadTaskInfo) => void): Promise<ArrayBuffer> {
     const headers: Record<string, string> = this.headersFor(task, seg.uri);
-    const buf: ArrayBuffer = await HttpClient.fetchRange(
+    const buf: ArrayBuffer = await HlsDownloader.fetchRangeExact(
       seg.uri, spec.start, spec.start + spec.length - 1, headers);
     if (buf.byteLength !== spec.length) {
       throw new Error(`分片 BYTERANGE 长度不对: 要 ${spec.length}，得 ${buf.byteLength}`);
@@ -1696,7 +1713,7 @@ export class HlsDownloader {
         if (isNaN(len) || isNaN(off) || len <= 0 || off < 0) {
           throw new Error(`分片 BYTERANGE 非法: ${seg.byteRange}`);
         }
-        buf = await HttpClient.fetchRange(seg.uri, off, off + len - 1, session.headers);
+        buf = await HlsDownloader.fetchRangeExact(seg.uri, off, off + len - 1, session.headers);
         counted += buf.byteLength;
         task.downloadedSize += buf.byteLength;
         if (onBytes) {
@@ -4494,9 +4511,13 @@ export class HlsDownloader {
       }
       const attrs: Map<string, string> = HlsDownloader.parseHlsAttrs(
         line.substring('#EXT-X-STREAM-INF:'.length));
+      // r785：优先 AVERAGE-BANDWIDTH（真实平均码率），BANDWIDTH 是峰值，
+      // 按峰值估大小可高估数倍（候选217.9MB vs 实际69.9MB）
+      const parsedAverage: number = parseInt(attrs.get('AVERAGE-BANDWIDTH') ?? '', 10);
       const parsedBandwidth: number = parseInt(attrs.get('BANDWIDTH') ?? '', 10);
-      const bandwidth: number = Number.isFinite(parsedBandwidth) && parsedBandwidth > 0 ?
-        parsedBandwidth : 0;
+      const bandwidth: number = Number.isFinite(parsedAverage) && parsedAverage > 0 ?
+        parsedAverage
+        : (Number.isFinite(parsedBandwidth) && parsedBandwidth > 0 ? parsedBandwidth : 0);
       const resolution: string = attrs.get('RESOLUTION') ?? '';
       const resMatch: RegExpMatchArray | null = resolution.match(/^(\d+)[xX](\d+)$/);
       let width: number = 0;
@@ -4695,6 +4716,7 @@ export class HlsDownloader {
     let keyUri = '';
     let keyIv = '';
     let keyMethod = '';
+    let unsupportedKeyError = '';
     let mediaSequence = 0;
     let index = 0;
     // r186 M-32：#EXT-X-BYTERANGE 是“下一分片的字节区间”，@o 省略时从上一分片结尾接着算
@@ -4756,7 +4778,21 @@ export class HlsDownloader {
           keyUri = '';
           keyIv = '';
           keyMethod = '';
+          unsupportedKeyError = '';
         } else if (method === 'AES-128' || method === 'AES-256' || method === 'SAMPLE-AES' || method === 'SAMPLE-AES-CTR') {
+          // KEYFORMAT 非 identity 是 DRM 密钥系统（FairPlay/Widevine/PlayReady），
+          // 密钥 URI 不是可直接拉取的对称密钥，明确报错不误拉
+          const formatMatch: RegExpExecArray | null = /KEYFORMAT="([^"]+)"/.exec(line);
+          const keyFormat: string = formatMatch ? formatMatch[1].trim() : '';
+          if (keyFormat.length > 0 && keyFormat !== 'identity') {
+            // 同一分片可并列多种 KEYFORMAT，先记下，若随后有 identity
+            // 声明覆盖则可下；到分片行仍无受支持密钥才报错
+            unsupportedKeyError = `该 HLS 流使用 DRM 密钥系统 ${keyFormat}（${method}），` +
+              '密钥需经授权服务器下发，暂不支持下载';
+            keyUri = '';
+            keyIv = '';
+            keyMethod = '';
+          } else {
           // r186 M-31：AES-256 与 AES-128 同格式（密钥地址 + 可选 IV），密钥长度决定算法
           // r188 M-31：SAMPLE-AES 同样是密钥地址 + 可选 IV，但解密走按样本 CTR（decryptSampleAesSegment）
           const uriMatch: RegExpExecArray | null = /URI="([^"]+)"/.exec(line);
@@ -4764,9 +4800,16 @@ export class HlsDownloader {
           if (keyUri.length === 0) {
             throw new Error(`${method} 加密但缺少密钥地址（KEY URI）`);
           }
+          if (!keyUri.startsWith('http://') && !keyUri.startsWith('https://') &&
+            !keyUri.startsWith('data:')) {
+            throw new Error(`${method} 密钥地址不是可拉取的 http(s) 地址` +
+              `（${keyUri.split(':')[0]}:…），多为 DRM 密钥系统，暂不支持下载`);
+          }
           const ivMatch: RegExpExecArray | null = /IV=0[xX]([0-9a-fA-F]+)/.exec(line);
           keyIv = ivMatch ? ivMatch[1] : '';
           keyMethod = method;
+          unsupportedKeyError = '';
+          }
         } else {
           throw new Error(`暂不支持 ${method.length > 0 ? method : '未知'} 加密的 HLS 流（仅支持 AES-128 / AES-256 / SAMPLE-AES / SAMPLE-AES-CTR / 不加密）`);
         }
@@ -4774,6 +4817,9 @@ export class HlsDownloader {
         const m: RegExpExecArray | null = /#EXTINF:([\d.]+)/.exec(line);
         duration = m ? parseFloat(m[1]) : 0;
       } else if (line.length > 0 && !line.startsWith('#')) {
+        if (unsupportedKeyError.length > 0) {
+          throw new Error(unsupportedKeyError);
+        }
         const seg: HlsSegment = new HlsSegment();
         seg.uri = resolveUrl(baseUrl, line);
         seg.duration = duration;
@@ -4841,7 +4887,7 @@ export class HlsDownloader {
           if (isNaN(len) || isNaN(off) || len <= 0 || off < 0) {
             throw new Error(`初始化分片 BYTERANGE 非法: ${byteRange}`);
           }
-          return await HttpClient.fetchRange(uri, off, off + len - 1, headers);
+          return await HlsDownloader.fetchRangeExact(uri, off, off + len - 1, headers);
         }
         return await HttpClient.fetchArrayBuffer(uri, headers);
       } catch (e) {
@@ -5353,7 +5399,7 @@ export class HlsDownloader {
       if (isNaN(len) || isNaN(off) || len <= 0 || off < 0) {
         throw new Error(`分片 BYTERANGE 非法: ${seg.byteRange}`);
       }
-      buf = await HttpClient.fetchRange(seg.uri, off, off + len - 1, headers);
+      buf = await HlsDownloader.fetchRangeExact(seg.uri, off, off + len - 1, headers);
       if (!counted.settled) {
         counted.bytes += buf.byteLength;
         task.downloadedSize += buf.byteLength;
@@ -7669,7 +7715,7 @@ export class HlsDownloader {
         if (isNaN(len) || isNaN(off) || len <= 0 || off < 0) {
           throw new Error(`分片 BYTERANGE 非法: ${seg.byteRange}`);
         }
-        buf = await HttpClient.fetchRange(seg.uri, off, off + len - 1, headers);
+        buf = await HlsDownloader.fetchRangeExact(seg.uri, off, off + len - 1, headers);
         if (!deferAccounting) {
           counted += buf.byteLength;
           task.downloadedSize += buf.byteLength;
@@ -8277,7 +8323,7 @@ export class HlsDownloader {
           if (isNaN(len) || isNaN(off) || len <= 0 || off < 0) {
             throw new Error(`分片 BYTERANGE 非法: ${seg.byteRange}`);
           }
-          buf = await HttpClient.fetchRange(seg.uri, off, off + len - 1, headers);
+          buf = await HlsDownloader.fetchRangeExact(seg.uri, off, off + len - 1, headers);
           task.downloadedSize += buf.byteLength;
           if (onBytes) {
             onBytes(task);

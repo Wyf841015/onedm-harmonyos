@@ -510,6 +510,15 @@ export class Theme {
    * 真机上材质生效时（API 26，见 material()），系统会把 backgroundColor 置透明、背景由材质接管；
    * 这层底色只是低算力设备/旧系统的兜底。
    */
+  /** r769 弹窗行底色统一口径：未选白色行卡（图一为准）、已选浅蓝强调（菜单行用未选档） */
+  static rowBg(): string {
+    return Theme.isDark() ? 'rgba(255,255,255,0.10)' : 'rgba(255,255,255,0.90)';
+  }
+
+  static selectedRowBg(): string {
+    return Theme.isDark() ? 'rgba(10,132,255,0.24)' : 'rgba(0,122,255,0.14)';
+  }
+
   static glass(): string {
     // 内容区不满足“材质生效范围”（只有 Navigation 标题栏 / 底部 Tabs 栏才渲染材质），
     // 所以玻璃观感只能靠这层底色 + 描边 + 投影，厚度开关改成调它们的浓淡。

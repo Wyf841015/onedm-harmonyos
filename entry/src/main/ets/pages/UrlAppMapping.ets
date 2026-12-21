@@ -102,6 +102,6 @@ export struct UrlAppMappingPage {
         })
       }.layoutWeight(1).width('100%').padding({ left: 16, right: 16, top: 8 })
 
-    }.padding({ bottom: Immersive.navBarHeightVp }).width('100%').height('100%').backgroundColor(Theme.background())
+    }.padding({ bottom: Immersive.navBarHeightVp + 24 }).width('100%').height('100%').backgroundColor(Theme.background())
   }
 }

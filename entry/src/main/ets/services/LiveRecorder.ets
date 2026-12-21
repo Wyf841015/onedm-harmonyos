@@ -249,6 +249,18 @@ export class LiveRecorder {
     });
   }
 
+  /** r783：可被停止请求打断的等待（100ms 分片查 stop 标志）。
+   * 此前 HLS 轮询整段 sleep(waitMs 最长 6 秒) 不可打断，删直播任务
+   * 要等睡醒才停录（真机约 2 秒）；分片查标志后轮询等待段的停录
+   * 检查间隔为 100ms（在途请求仍等其返回后丢弃不写）。 */
+  static async sleepInterruptible(ms: number, task: LiveRecordTask): Promise<void> {
+    const until: number = Date.now() + ms;
+    while (Date.now() < until && !task.isCanceled &&
+      !LiveRecorder.stopFlags.has(task.id)) {
+      await LiveRecorder.sleep(Math.min(100, until - Date.now()));
+    }
+  }
+
   /**
    * 清单是否可直播录制：是 HLS 媒体清单、无 ENDLIST/VOD 标记、
    * 非 master、无 MAP/BYTERANGE、未加密（KEY 仅 METHOD=NONE）。
@@ -411,7 +423,7 @@ export class LiveRecorder {
             endReason = reason;
             break;
           }
-          await LiveRecorder.sleep(2000);
+          await LiveRecorder.sleepInterruptible(2000, task); // r783：停录可打断
           continue;
         }
         if (parsed === null) {
@@ -429,6 +441,9 @@ export class LiveRecorder {
           try {
             const resp: RawHttpResponse = await HttpClient.fetchRaw(seg.uri, 'GET',
               LiveRecorder.headers(task));
+            if (LiveRecorder.stopFlags.has(task.id) || task.isCanceled) {
+              break; // r783：拉片途中收到停录，丢弃该片不写盘
+            }
             if (resp.code !== 200 || resp.body.byteLength === 0) {
               logWarn(`直播分片跳过 HTTP ${resp.code} seq=${seg.seq}`);
               continue;
@@ -467,7 +482,7 @@ export class LiveRecorder {
         }
         const waitMs: number = Math.min(6000,
           Math.max(1000, parsed.targetDuration * 500));
-        await LiveRecorder.sleep(waitMs);
+        await LiveRecorder.sleepInterruptible(waitMs, task); // r783：停录可打断，不等整段轮询睡醒
       }
     } finally {
       if (fd >= 0) {

@@ -19,6 +19,7 @@ import photoAccessHelper from '@ohos.file.photoAccessHelper';
 import abilityAccessCtrl from '@ohos.abilityAccessCtrl';
 import bundleManager from '@ohos.bundle.bundleManager';
 import dataSharePredicates from '@ohos.data.dataSharePredicates';
+import uniformTypeDescriptor from '@ohos.data.uniformTypeDescriptor';
 import { BusinessError } from '@ohos.base';
 import { PublicDownloadDir } from './PublicDownloadDir';
 import { logInfo, logWarn } from '../utils/Logger';
@@ -28,6 +29,12 @@ import { readFullyExact, writeTextFully } from '../utils/FsIo';
  * exportToPublicDir 的返回：path 为导出后的原始路径（'' 表示未导出），
  * cancelled 表示用户是否在保存界面点了取消（调用方据此决定不要再弹选择器）。
  */
+/** 多选另存一条：源路径 + 目标文件名 */
+export interface SavePickerItem {
+  filePath: string;
+  fileName: string;
+}
+
 export interface PublicExportResult {
   path: string;
   cancelled: boolean;
@@ -457,7 +464,8 @@ export class MediaHelper {
       }
       const destUri: string = uris[0];
       const beforeSize: number = await MediaHelper.probeDestSize(destUri);
-      const written: number = await MediaHelper.writeFileToUri(filePath, destUri);
+      const written: number =
+        await MediaHelper.writeFileToUri(filePath, destUri, context.filesDir);
       if (written < 0) {
         await MediaHelper.cleanupFailedPickerExport(destUri, beforeSize);
       }
@@ -480,7 +488,8 @@ export class MediaHelper {
    * 同目录 .onedm-backup- 临时名，覆盖失败恢复原文件，恢复也失败
    * 保留备份并报路径，绝不把已有文件写坏了还不吭声。
    */
-  private static async writeFileToUri(filePath: string, destUri: string): Promise<number> {
+  private static async writeFileToUri(filePath: string, destUri: string,
+    backupDir: string = ''): Promise<number> {
     let srcSize: number = 0;
     try {
       const stat: fs.Stat = await fs.stat(filePath);
@@ -513,8 +522,11 @@ export class MediaHelper {
       return -1;
     }
     MediaHelper.exportSeq++;
-    const backupPath: string =
-      `${destPath}.onedm-backup-${Date.now()}-${MediaHelper.exportSeq}`;
+    // 选择器 URI 只授权文件本身（官方：临时读写），同目录建备份文件会因无
+    // 创建权限失败——备份改落应用沙箱 backupDir；原始路径目标仍同目录备份。
+    const backupPath: string = destUri.startsWith('file://') && backupDir.length > 0
+      ? `${backupDir}/.onedm-backup-${Date.now()}-${MediaHelper.exportSeq}`
+      : `${destPath}.onedm-backup-${Date.now()}-${MediaHelper.exportSeq}`;
     if (MediaHelper.pathTaken(backupPath) ||
       MediaHelper.isSameFile(filePath, backupPath) ||
       MediaHelper.isSameFile(destUri, backupPath)) {
@@ -579,8 +591,13 @@ export class MediaHelper {
       }
       const srcSize: number = stat.size;
       srcFile = await fs.open(srcPath, fs.OpenMode.READ_ONLY);
-      dstFile = await fs.open(dest,
-        fs.OpenMode.READ_WRITE | fs.OpenMode.CREATE | fs.OpenMode.TRUNC);
+      // 官方保存用户文件指导：Picker 返回 URI 只具备临时读写权限，打开只用
+      // READ_WRITE（预置空文件已存在）；带 CREATE 打开会被拒（多选另存全失败
+      // 根因）。原始路径目标才 CREATE。
+      dstFile = dest.startsWith('file://')
+        ? await fs.open(dest, fs.OpenMode.READ_WRITE | fs.OpenMode.TRUNC)
+        : await fs.open(dest,
+          fs.OpenMode.READ_WRITE | fs.OpenMode.CREATE | fs.OpenMode.TRUNC);
       const buf: ArrayBuffer = new ArrayBuffer(1024 * 1024);
       let total: number = 0;
       while (total < srcSize) {
@@ -827,7 +844,7 @@ export class MediaHelper {
       }
       assetUri = await helper.createAsset(photoAccessHelper.PhotoType.VIDEO, 'mp4',
         { title: title });
-      const written: number = await MediaHelper.writeFileToUri(filePath, assetUri);
+      const written: number = await MediaHelper.writeFileToUri(filePath, assetUri, context.filesDir);
       if (written < 0) {
         logWarn(`视频写进相册失败: ${fileName}`);
         // 审查 359：写失败删掉刚建的空/残缺资产，不留垃圾
@@ -914,7 +931,7 @@ export class MediaHelper {
       }
       assetUri = await helper.createAsset(photoAccessHelper.PhotoType.IMAGE, ext,
         { title: title });
-      const written: number = await MediaHelper.writeFileToUri(filePath, assetUri);
+      const written: number = await MediaHelper.writeFileToUri(filePath, assetUri, context.filesDir);
       if (written < 0) {
         logWarn(`图片写进相册失败: ${fileName}`);
         await MediaHelper.deleteGalleryAssetQuiet(context, assetUri);
@@ -2196,20 +2213,76 @@ export class MediaHelper {
    * 打开同一文件仍可用。
    */
   static async openPublicFileByUri(context: common.UIAbilityContext, uri: string, fileName: string): Promise<boolean> {
-    const mime: string = MediaHelper.mimeOf(fileName);
-    logInfo(`打开文件: ${uri}（${mime}）`);
+    const type: string = MediaHelper.openTypeOf(fileName);
+    logInfo(`打开文件: ${uri}（${type.length > 0 ? type : '按后缀匹配'}）`);
     try {
-      await context.startAbility({
-        action: 'ohos.want.action.viewData',
-        uri: uri,
-        type: mime,
-        flags: wantConstant.Flags.FLAG_AUTH_READ_URI_PERMISSION
-      });
+      if (type.length > 0) {
+        await context.startAbility({
+          action: 'ohos.want.action.viewData',
+          uri: uri,
+          type: type,
+          flags: wantConstant.Flags.FLAG_AUTH_READ_URI_PERMISSION
+        });
+      } else {
+        // 华为官方《拉起文件处理类应用》：type 不支持 */*，不传时系统按 uri
+        // 后缀名匹配。认不出的扩展名不传 type，让系统按后缀找处理应用，
+        // 不再传 */* 导致明明装了处理应用也弹「暂无可用打开方式」。
+        await context.startAbility({
+          action: 'ohos.want.action.viewData',
+          uri: uri,
+          flags: wantConstant.Flags.FLAG_AUTH_READ_URI_PERMISSION
+        });
+      }
       return true;
     } catch (e) {
       logWarn(`打开文件失败: ${(e as Error).message}`);
       return false;
     }
+  }
+
+  /**
+   * 打开文件时 Want.type 用什么（华为官方推荐 UTD、兼容 MIME，不支持
+   * 通配星号星号）。根因：.hap 无 MIME、旧 mimeOf 回退通配，系统匹配不到
+   * 用户装的 hap 安装器（其 skill 声明的是 UTD openharmony.hap）。
+   * 安装包类先给预置 UTD；已知 MIME 的照旧给具体 MIME；其余按扩展名查
+   * 预置 UTD，查不到/只查到通用文件返回 ''（调用方不传 type 按后缀匹配）。
+   */
+  static openTypeOf(fileName: string): string {
+    const lower: string = fileName.toLowerCase();
+    if (lower.endsWith('.hap')) {
+      return 'openharmony.hap';
+    }
+    if (lower.endsWith('.app')) {
+      return 'openharmony.app';
+    }
+    if (lower.endsWith('.hsp')) {
+      return 'openharmony.hsp';
+    }
+    if (lower.endsWith('.har')) {
+      return 'openharmony.har';
+    }
+    if (lower.endsWith('.apk') || lower.endsWith('.apks') || lower.endsWith('.aab') ||
+      lower.endsWith('.xapk') || lower.endsWith('.apkm')) {
+      return 'com.android.apk';
+    }
+    const mime: string = MediaHelper.mimeOf(fileName);
+    if (mime !== '*/*') {
+      return mime;
+    }
+    const dot: number = lower.lastIndexOf('.');
+    const ext: string = dot >= 0 ? lower.substring(dot + 1) : '';
+    if (ext.length > 0) {
+      try {
+        const utd: string =
+          uniformTypeDescriptor.getUniformDataTypeByFilenameExtension(ext);
+        if (utd.length > 0 && utd !== uniformTypeDescriptor.UniformDataType.FILE) {
+          return utd;
+        }
+      } catch (e) {
+        // 查不到落到不传 type
+      }
+    }
+    return '';
   }
 
   /**
@@ -2242,10 +2315,18 @@ export class MediaHelper {
     return MediaHelper.toDocumentUri(path);
   }
 
-  /** 分享 UTD 类型：图片 general.image，其余（含视频/音频）general.file。
-   * 微信鸿蒙版未声明接收 general.video 及具体视频 UTD（如 mpeg-4），按视频
-   * 分享面板里没有微信；按通用文件分享可匹配微信/QQ/云盘等文件接收方，
-   * 文件名与扩展名在 title/uri 里保留，接收方仍按原文件处理。 */
+  /**
+   * 分享 UTD 类型（r785 P2 改精确类型）：SDK 建议传精确 UTD 匹配最合适
+   * 接收方，匹配按 UTD 归属树（general.mpeg-4 属 general.video 属
+   * general.media；general.file 属 general.entity，与媒体分支不互通）。
+   * 旧口径视频/音频一律 general.file，真机面板无微信——说明微信未声明
+   * general.file（或未声明文件类），文件格式救不了；更早 general.video
+   * 无微信时 uri/title 尚有 bug（标题 VIDEO、uri 未转换），结论不可靠。
+   * 现按扩展名查精确 UTD：视频/音频走媒体分支（微信若声明 video/
+   * audio/media 即出现且按媒体发送），图片 general.image，其余
+   * general.file。若微信三类媒体与文件均未声明，任何合法 UTD 都不会
+   * 出现，只能走微信内选文件/文件管理器分享（见复测说明）。
+   */
   static shareUtdOfFileName(fileName: string): string {
     const dot: number = fileName.lastIndexOf('.');
     const ext: string = dot >= 0 ? fileName.substring(dot + 1).toLowerCase() : '';
@@ -2254,7 +2335,44 @@ export class MediaHelper {
     if (image.indexOf(ext) >= 0) {
       return 'general.image';
     }
+    const video: string[] = ['mp4', 'mov', 'm4v', 'webm', 'mkv', 'avi', 'flv',
+      'ts', '3gp', 'mpeg', 'mpg', 'wmv'];
+    const audio: string[] = ['mp3', 'm4a', 'aac', 'ogg', 'opus', 'wav', 'flac',
+      'wma', 'amr'];
+    if (video.indexOf(ext) >= 0 || audio.indexOf(ext) >= 0) {
+      try {
+        const utd: string =
+          uniformTypeDescriptor.getUniformDataTypeByFilenameExtension('.' + ext);
+        if (utd.length > 0 && utd !== uniformTypeDescriptor.UniformDataType.FILE) {
+          logInfo(`分享UTD ext=${ext} utd=${utd}`);
+          return utd;
+        }
+      } catch (e) {
+        // 查不到落宽泛媒体类型
+      }
+      const fallback: string = video.indexOf(ext) >= 0 ? 'general.video' : 'general.audio';
+      logInfo(`分享UTD ext=${ext} utd=${fallback} fallback`);
+      return fallback;
+    }
+    logInfo(`分享UTD ext=${ext} utd=general.file`);
     return 'general.file';
+  }
+
+  /** 分享记录 label（单选模式类型标签，与 UTD 同口径） */
+  static shareLabelOfFileName(fileName: string): string {
+    const dot: number = fileName.lastIndexOf('.');
+    const ext: string = dot >= 0 ? fileName.substring(dot + 1).toLowerCase() : '';
+    if (['jpg', 'jpeg', 'png', 'gif', 'webp', 'bmp', 'heic', 'heif', 'avif'].indexOf(ext) >= 0) {
+      return 'IMAGE';
+    }
+    if (['mp4', 'mov', 'm4v', 'webm', 'mkv', 'avi', 'flv', 'ts', '3gp', 'mpeg',
+      'mpg', 'wmv'].indexOf(ext) >= 0) {
+      return 'VIDEO';
+    }
+    if (['mp3', 'm4a', 'aac', 'ogg', 'opus', 'wav', 'flac', 'wma', 'amr'].indexOf(ext) >= 0) {
+      return 'AUDIO';
+    }
+    return 'FILE';
   }
 
   /**
@@ -2363,7 +2481,8 @@ export class MediaHelper {
       }
       const destUri: string = uris[0];
       const beforeSize: number = await MediaHelper.probeDestSize(destUri);
-      const written: number = await MediaHelper.writeFileToUri(filePath, destUri);
+      const written: number =
+        await MediaHelper.writeFileToUri(filePath, destUri, context.filesDir);
       if (written < 0) {
         await MediaHelper.cleanupFailedPickerExport(destUri, beforeSize);
         logWarn(`保存选择器导出失败：文件写入或收尾失败: ${destUri}`);
@@ -2375,6 +2494,65 @@ export class MediaHelper {
       logWarn(`保存选择器导出失败: ${(e as Error).message}`);
       return '';
     }
+  }
+
+  /**
+   * 多选另存：一次保存选择器选目录，newFileNames 一次登记全部文件名
+   * （官方多文件保存），返回逐条成功与否（与入参同序）。用户取消全 false。
+   * 同名先改名去重，避免选择器内互相覆盖。
+   */
+  static async exportManyViaSavePicker(context: common.UIAbilityContext,
+    items: SavePickerItem[]): Promise<boolean[]> {
+    const results: boolean[] = items.map((): boolean => false);
+    const validIdx: number[] = [];
+    const names: string[] = [];
+    const used: Set<string> = new Set<string>();
+    for (let i: number = 0; i < items.length; i++) {
+      if (!MediaHelper.isRegularFile(items[i].filePath)) {
+        logWarn(`多选另存跳过：源文件不存在或不是普通文件: ${items[i].filePath}`);
+        continue;
+      }
+      const name: string = MediaHelper.uniqueExportName(items[i].fileName,
+        (n: string): boolean => used.has(n));
+      used.add(name);
+      validIdx.push(i);
+      names.push(name);
+    }
+    if (validIdx.length === 0) {
+      return results;
+    }
+    try {
+      const opts: picker.DocumentSaveOptions = new picker.DocumentSaveOptions();
+      opts.newFileNames = names;
+      const vp: picker.DocumentViewPicker = new picker.DocumentViewPicker(context);
+      const uris: Array<string> = await vp.save(opts);
+      if (!uris || uris.length === 0) {
+        logWarn('多选另存：用户取消');
+        return results;
+      }
+      logInfo(`多选另存：选择器返回 ${uris.length} 个 URI，待写 ${validIdx.length} 个`);
+      for (let k: number = 0; k < validIdx.length; k++) {
+        const i: number = validIdx[k];
+        if (k >= uris.length || uris[k].length === 0) {
+          logWarn(`多选另存失败：选择器未返回目标 URI: ${names[k]}`);
+          continue;
+        }
+        const destUri: string = uris[k];
+        const beforeSize: number = await MediaHelper.probeDestSize(destUri);
+        const written: number = await MediaHelper.writeFileToUri(
+          items[i].filePath, destUri, context.filesDir);
+        if (written < 0) {
+          await MediaHelper.cleanupFailedPickerExport(destUri, beforeSize);
+          logWarn(`多选另存失败：写入失败 ${names[k]} -> ${destUri}`);
+          continue;
+        }
+        results[i] = true;
+        logInfo(`多选另存成功: ${names[k]} -> ${destUri}，已写 ${written} 字节`);
+      }
+    } catch (e) {
+      logWarn(`多选另存失败: ${(e as Error).message}`);
+    }
+    return results;
   }
 
   /** 按扩展名猜 MIME 类型（音视频给具体类型，让播放器选对解封装器） */
@@ -2451,6 +2629,53 @@ export class MediaHelper {
     if (lower.endsWith('.apk')) {
       return 'application/vnd.android.package-archive';
     }
+    if (lower.endsWith('.tar')) {
+      return 'application/x-tar';
+    }
+    if (lower.endsWith('.gz') || lower.endsWith('.tgz')) {
+      return 'application/gzip';
+    }
+    if (lower.endsWith('.bz2')) {
+      return 'application/x-bzip2';
+    }
+    if (lower.endsWith('.xz')) {
+      return 'application/x-xz';
+    }
+    if (lower.endsWith('.doc')) {
+      return 'application/msword';
+    }
+    if (lower.endsWith('.docx')) {
+      return 'application/vnd.openxmlformats-officedocument.wordprocessingml.document';
+    }
+    if (lower.endsWith('.xls')) {
+      return 'application/vnd.ms-excel';
+    }
+    if (lower.endsWith('.xlsx')) {
+      return 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet';
+    }
+    if (lower.endsWith('.ppt')) {
+      return 'application/vnd.ms-powerpoint';
+    }
+    if (lower.endsWith('.pptx')) {
+      return 'application/vnd.openxmlformats-officedocument.presentationml.presentation';
+    }
+    if (lower.endsWith('.epub')) {
+      return 'application/epub+zip';
+    }
+    if (lower.endsWith('.csv')) {
+      return 'text/csv';
+    }
+    if (lower.endsWith('.md')) {
+      return 'text/markdown';
+    }
+    if (lower.endsWith('.json')) {
+      return 'application/json';
+    }
+    if (lower.endsWith('.xml')) {
+      return 'text/xml';
+    }
+    // .hap/.app/.hsp/.har 无 MIME（预置 UTD openharmony.*），打开走
+    // openTypeOf 的 UTD；此处回退 */* 仅供 PreviewKit 判定，不进 Want.type。
     return '*/*';
   }
 
@@ -2482,6 +2707,101 @@ export class MediaHelper {
       }
     }
     return false;
+  }
+
+  /**
+   * 文件类型砖图标（任务卡/文件页/文件夹页共用，官方 HarmonyOS Symbol）。
+   * 按扩展名全表判定；无扩展名时用 hint（任务类型：'audio'/'video'）
+   * 或 url 路径扩展名兜底，仍认不出才回通用文档图标。
+   */
+  /** 是否安装包文件（文件页据此跳过系统问号图标，统一 install 符号） */
+  static isInstallFile(fileName: string): boolean {
+    const install: string[] = ['hap', 'app', 'hsp', 'har', 'apk', 'apks', 'aab', 'xapk',
+      'apkm', 'ipa', 'exe', 'msi', 'dmg', 'pkg', 'deb', 'rpm', 'appimage'];
+    return install.includes(MediaHelper.extOfName(fileName));
+  }
+
+  static fileTileSymbol(fileName: string, hint: string = '', url: string = ''): Resource {
+    let ext: string = MediaHelper.extOfName(fileName);
+    if (ext.length === 0 && url.length > 0) {
+      const path: string = url.split('?')[0].split('#')[0];
+      ext = MediaHelper.extOfName(path.substring(path.lastIndexOf('/') + 1));
+    }
+    const audio: string[] = ['mp3', 'm4a', 'aac', 'flac', 'wav', 'ogg', 'oga', 'opus',
+      'weba', 'wma', 'ape', 'mid', 'midi', 'amr', 'm4b', 'aiff', 'aif', 'caf', 'ac3',
+      'dts', 'mka', 'alac', 'dsf', 'dff'];
+    const video: string[] = ['mp4', 'mkv', 'mov', 'webm', 'm4v', 'ts', 'm2ts', 'mts',
+      'avi', 'wmv', 'flv', 'mpg', 'mpeg', '3gp', '3g2', 'rmvb', 'rm', 'vob', 'asf',
+      'm3u8', 'mpd'];
+    const image: string[] = ['jpg', 'jpeg', 'png', 'gif', 'webp', 'bmp', 'svg', 'heic',
+      'heif', 'avif', 'tif', 'tiff', 'ico'];
+    const archive: string[] = ['zip', 'rar', '7z', 'tar', 'gz', 'tgz', 'bz2', 'xz',
+      'zst', 'lz4', 'cab', 'arj', 'lzh', 'ace', 'zoo', 'cpio', 'rpm2', 'wim', 'swm', 'esd', 'dmg2', 'sit', 'sitx', 'hqx', 'uuf', 'xxe', 'par2', '001', 'z01'];
+    const install: string[] = ['hap', 'app', 'hsp', 'har', 'apk', 'apks', 'aab', 'xapk',
+      'apkm', 'ipa', 'exe', 'msi', 'dmg', 'pkg', 'deb', 'rpm', 'appimage'];
+    const ebook: string[] = ['epub', 'mobi', 'azw', 'azw3', 'chm', 'fb2', 'lit', 'pdb', 'cbr', 'cbz', 'xps', 'oxps', 'djvu', 'djv', 'ps', 'eps'];
+    const doc: string[] = ['doc', 'docx', 'rtf', 'odt', 'txt', 'md', 'log', 'tex', 'pages', 'wps', 'et', 'dps', 'numbers2'];
+    const sheet: string[] = ['xls', 'xlsx', 'csv', 'ods', 'numbers'];
+    const slides: string[] = ['ppt', 'pptx', 'odp', 'key'];
+    const code: string[] = ['js', 'ts', 'ets', 'java', 'kt', 'py', 'c', 'cpp', 'h',
+      'hpp', 'cs', 'go', 'rs', 'swift', 'php', 'rb', 'sh', 'html', 'htm', 'css',
+      'json', 'xml', 'yaml', 'yml', 'toml', 'ini', 'sql', 'cfg', 'conf', 'bat', 'cmd', 'ps1', 'lua', 'pl', 'r', 'scala', 'vue', 'tsx', 'jsx', 'scss', 'less'];
+    const font: string[] = ['ttf', 'otf', 'woff', 'woff2'];
+    const disk: string[] = ['iso', 'img', 'bin', 'cue', 'nrg'];
+    if (audio.includes(ext) || (ext.length === 0 && hint === 'audio')) {
+      return $r('sys.symbol.music_note_list');
+    }
+    if (video.includes(ext) || (ext.length === 0 && hint === 'video')) {
+      return $r('sys.symbol.video_fill');
+    }
+    if (image.includes(ext)) {
+      return $r('sys.symbol.picture_fill');
+    }
+    if (archive.includes(ext)) {
+      return $r('sys.symbol.doc_zipper_fill');
+    }
+    if (install.includes(ext)) {
+      // 官方 install（应用包样式）；此前 square_and_arrow_down 像下载图标
+      return $r('sys.symbol.square_and_arrow_down'); // r799 install真机渲染像倒拇指，改方框下箭头安装包
+    }
+    if (ebook.includes(ext)) {
+      return $r('sys.symbol.book_pages_fill');
+    }
+    if (doc.includes(ext)) {
+      return $r('sys.symbol.doc_plaintext_fill');
+    }
+    if (ext === 'pdf') {
+      return $r('sys.symbol.doc_text_fill');
+    }
+    if (sheet.includes(ext)) {
+      return $r('sys.symbol.list_bullet');
+    }
+    if (slides.includes(ext)) {
+      return $r('sys.symbol.square_and_square');
+    }
+    if (code.includes(ext)) {
+      return $r('sys.symbol.gearshape_fill');
+    }
+    if (font.includes(ext)) {
+      return $r('sys.symbol.a_square_fill');
+    }
+    if (disk.includes(ext)) {
+      return $r('sys.symbol.archivebox_fill');
+    }
+    if (ext === 'torrent') {
+      return $r('sys.symbol.link');
+    }
+    if (ext === 'srt' || ext === 'ass' || ext === 'vtt') {
+      return $r('sys.symbol.AI_subtitles');
+    }
+    return $r('sys.symbol.doc_plaintext_fill');
+  }
+
+  /** 文件名扩展名（小写不含点，无扩展名/隐藏文件返回 ''） */
+  private static extOfName(fileName: string): string {
+    const base: string = fileName.substring(fileName.lastIndexOf('/') + 1);
+    const dot: number = base.lastIndexOf('.');
+    return dot > 0 ? base.substring(dot + 1).toLowerCase() : '';
   }
 
   /** 是否为图片文件（内置图片查看器分流用） */

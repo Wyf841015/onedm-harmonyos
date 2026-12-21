@@ -91,6 +91,6 @@ export struct About {
             .margin({ top: 20 })
         }.padding(16).alignItems(HorizontalAlign.Start).width('100%')
       }.layoutWeight(1).width('100%')
-    }.padding({ bottom: Immersive.navBarHeightVp }).width('100%').height('100%').backgroundColor(Theme.background())
+    }.padding({ bottom: Immersive.navBarHeightVp + 24 }).width('100%').height('100%').backgroundColor(Theme.background())
   }
 }

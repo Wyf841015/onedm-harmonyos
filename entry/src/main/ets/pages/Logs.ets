@@ -42,7 +42,11 @@ export struct Logs {
     // 这里再兜一次，防止某些启动路径没走 onCreate）
     CrashRecorder.loadIntoMemory();
     this.refresh();
-    this.startTimer();
+    // Batch 优化第一轮：自动刷新关着就不起表（旧口径表照转、每拍
+    // 只查标志空转唤醒，Batch 0 实测后台段仍在唤醒）
+    if (this.autoRefresh) {
+      this.startTimer();
+    }
   }
 
   aboutToDisappear(): void {
@@ -52,9 +56,7 @@ export struct Logs {
   private startTimer(): void {
     this.stopTimer();
     this.timerId = setInterval(() => {
-      if (this.autoRefresh) {
-        this.refresh();
-      }
+      this.refresh();
     }, 1500);
   }
 
@@ -197,23 +199,29 @@ export struct Logs {
   @Builder
   private logsExportRow(inList: boolean) {
     Row({ space: 8 }) {
-      Button(this.exporting ? '导出中…' : '导出为文件').border({ width: 1, color: Theme.controlBorder() }).padding({ left: 18, right: 18 }).height(40).fontSize(14).layoutWeight(1)
+      Button(this.exporting ? '导出中…' : '导出为文件').border({ width: 1, color: Theme.controlBorder() }).padding({ left: 8, right: 8 }).height(40).fontSize(13).layoutWeight(1)
         .enabled(!this.exporting)
         .onClick(() => {
           this.exportLogs();
         }).systemMaterial(Theme.material()).backgroundColor(Theme.glass()).fontColor(Theme.text()).backgroundBlurStyle(BlurStyle.Thin)
-      Button('打开导出文件').border({ width: 1, color: Theme.controlBorder() }).padding({ left: 18, right: 18 }).height(40).borderRadius(20).fontSize(14).layoutWeight(1)
+      Button('打开导出文件').border({ width: 1, color: Theme.controlBorder() }).padding({ left: 8, right: 8 }).height(40).borderRadius(20).fontSize(13).layoutWeight(1)
         .enabled(this.exportPath.length > 0)
         .onClick(() => {
           if (this.exportPath.length > 0) {
             NavStore.push('TextViewer', { filePath: this.exportPath });
           }
         }).systemMaterial(Theme.material()).backgroundColor(Theme.glass()).fontColor(Theme.text()).backgroundBlurStyle(BlurStyle.Thin)
-      Button(this.autoRefresh ? '自动刷新：开' : '自动刷新：关').border({ width: 1, color: Theme.controlBorder() }).padding({ left: 18, right: 18 }).height(40).fontSize(13).layoutWeight(1)
+      Button(this.autoRefresh ? '自动刷新：开' : '自动刷新：关').border({ width: 1, color: this.autoRefresh ? Theme.accent() : Theme.controlBorder() }).padding({ left: 8, right: 8 }).height(40).fontSize(13).layoutWeight(1)
         .onClick(() => {
           this.autoRefresh = !this.autoRefresh;
+          // 开→起表，关→停表（不再空转唤醒）；两种都立即刷一次
+          if (this.autoRefresh) {
+            this.startTimer();
+          } else {
+            this.stopTimer();
+          }
           this.refresh(true);
-        }).systemMaterial(Theme.material()).backgroundColor(Theme.glass()).fontColor(Theme.text()).backgroundBlurStyle(BlurStyle.Thin)}.padding({ left: inList ? 0 : 16, right: inList ? 0 : 16, bottom: 6 })
+        }).systemMaterial(Theme.material()).backgroundColor(Theme.glass()).fontColor(this.autoRefresh ? Theme.accent() : Theme.muted()).backgroundBlurStyle(BlurStyle.Thin)}.padding({ left: inList ? 0 : 16, right: inList ? 0 : 16, bottom: 6 })
   }
 
   /** r424：复制/清空按钮行（抽出理由同 logsCountRow） */
@@ -325,6 +333,6 @@ export struct Logs {
     .width('100%')
     .height('100%')
     .backgroundColor(Theme.background())
-    .padding({ bottom: Immersive.navBarHeightVp })
+    .padding({ bottom: Immersive.navBarHeightVp + 24 })
   }
 }

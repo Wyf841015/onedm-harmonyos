@@ -22,6 +22,7 @@ import { TabScrollers, TabBarScrollHideTracker } from '../services/TabScrollers'
 import { DownloadEngine } from '../services/DownloadEngine';
 import { StrongSniffStore } from '../services/StrongSniff';
 import { logInfo, logWarn } from '../utils/Logger';
+import { calcMenuWidth } from '../utils/MenuWidth';
 
 const ACCENT_PRESETS: string[] = ['#007DFF', '#E91E63', '#4CAF50', '#FF9800', '#9C27B0', '#009688'];
 
@@ -395,12 +396,21 @@ export struct Settings {
    * r214 的 onTouch 侧滑之所以在二级菜单里直接跳回下载列表，是因为系统返回手势
    * 本来就会弹页：onTouch 把 subMenu 置空后，系统照样 router.back()。只有 onBackPress
    * 返回 true 才能把这次返回消费掉、阻止弹页。二级菜单里回主菜单，主菜单里放行默认返回。 */
-  /** 子菜单变化统一转场：进子页自右滑入、回主菜单自左滑入，260ms EaseOut；
-   * 同时滚动回顶，避免沿用主菜单滚动偏移导致子页从半屏叠现 */
+  /** 子菜单变化统一转场：进子页自右滑入、回主菜单自左滑入。
+   * 与压栈子页（Aria2/定时/Drive/密码/站点/映射/日志/关于等走
+   * HdsNavigation 系统转场，真机视频逐帧测得约 320ms）统一时长：
+   * 此前页内子菜单（更多下载/语言/外观/搜索引擎/更多浏览器）260ms
+   * 明显快一档，用户反馈速度不统一。先统一 320ms 后用户仍觉不一致：
+   * 根因是位移只有 48vp+淡入，系统压栈是整页宽滑入不透明覆盖，
+   * 同样 320ms 小位移体感快得多。改整页宽滑入（pageWidthVp）、
+   * 不透明（opacity 恒 1），320ms EaseOut，进出同参数反向，与系统
+   * 转场同形同速；同时滚动回顶，避免沿用主菜单滚动偏移导致子页
+   * 从半屏叠现 */
   private onSubMenuChanged(): void {
     const direction: number = this.subMenu === '' ? -1 : 1;
-    this.subAnimX = 40 * direction;
-    this.subAnimOpacity = 0.2;
+    const pageW: number = this.pageWidthVp > 0 ? this.pageWidthVp : 360;
+    this.subAnimX = pageW * direction;
+    this.subAnimOpacity = 1;
     if (this.tabHosted) {
       TabScrollers.settings.scrollTo({ xOffset: 0, yOffset: 0, animation: false });
     } else {
@@ -411,7 +421,7 @@ export struct Settings {
     }
     this.subAnimTimer = setTimeout(() => {
       this.subAnimTimer = -1;
-      animateTo({ duration: 260, curve: Curve.EaseOut }, () => {
+      animateTo({ duration: 320, curve: Curve.EaseOut }, () => {
         this.subAnimX = 0;
         this.subAnimOpacity = 1;
       });
@@ -448,23 +458,24 @@ export struct Settings {
         if (this.subMenu === '') {
           // ---- r254 主菜单：原版分组卡片样式 ----
           // 下载设置
+          // r787：按使用频率重排——常用在前，清空（危险）放组内最后
           this.groupTitle('下载设置')
           Column() {
-            this.groupNavRow('Aria2 配置', '', () => {
-              NavStore.push('Aria2Settings');
-            })
-            this.groupNavRow('清空任务数据', '', () => {
-              this.confirmClearTasks();
+            this.groupNavRow('更多下载设置', '', () => {
+              this.subMenu = 'download';
+              this.ensureDownloadDirSize();
             })
             this.groupNavRow('定时下载', '', () => {
               NavStore.push('SchedulerPage');
             })
+            this.groupNavRow('Aria2 配置', '', () => {
+              NavStore.push('Aria2Settings');
+            })
             this.groupNavRow('Google Drive', '', () => {
               NavStore.push('DriveBrowser');
             })
-            this.groupNavRow('更多下载设置', '', () => {
-              this.subMenu = 'download';
-              this.ensureDownloadDirSize();
+            this.groupNavRow('清空任务数据', '', () => {
+              this.confirmClearTasks();
             })
           }.padding({ left: 16, right: 16, top: 8, bottom: 8 })
           .backgroundColor(Theme.surface()).borderRadius(12)
@@ -473,11 +484,11 @@ export struct Settings {
           Column() {
             // r409：应用语言与其他 nav 行一样带真 chevron，进 'language' 子页
             // （应用无内置语言包，子页如实只有「跟随系统」一项且为当前选中）
-            this.groupNavRow('应用语言', '跟随系统', () => {
-              this.subMenu = 'language';
-            })
             this.groupNavRow('外观模式', this.themeModeLabel(), () => {
               this.subMenu = 'appearance';
+            })
+            this.groupNavRow('应用语言', '跟随系统', () => {
+              this.subMenu = 'language';
             })
           }.padding({ left: 16, right: 16, top: 8, bottom: 8 })
           .backgroundColor(Theme.surface()).borderRadius(12)
@@ -485,6 +496,16 @@ export struct Settings {
           // 的要求不放该组；浏览器子菜单里的全部现有设置改由本组进入，不丢功能）
           this.groupTitle('浏览器设置')
           Column() {
+            this.groupNavRow('更多浏览器设置', '', () => {
+              this.subMenu = 'browser';
+              // r751：规则源懒加载——进浏览器设置才触发加载，回来刷新列表
+              FilterSourceStore.getInstance().ensureLoaded('browser-settings').then(() => {
+                this.filterSources = FilterSourceStore.getInstance().getSources();
+                this.hostsDomains = FilterSourceStore.getInstance().getHostsDomains();
+              }).catch(() => {
+                // 加载失败列表保持现状，添加/更新时会再报错
+              });
+            })
             this.groupNavRow('搜索引擎', this.searchEngineName, () => {
               this.subMenu = 'engine';
             })
@@ -511,19 +532,10 @@ export struct Settings {
             this.groupNavRow('域名→App 映射', '', () => {
               NavStore.push('UrlAppMapping');
             })
-            this.groupNavRow('更多浏览器设置', '', () => {
-              this.subMenu = 'browser';
-              // r751：规则源懒加载——进浏览器设置才触发加载，回来刷新列表
-              FilterSourceStore.getInstance().ensureLoaded('browser-settings').then(() => {
-                this.filterSources = FilterSourceStore.getInstance().getSources();
-                this.hostsDomains = FilterSourceStore.getInstance().getHostsDomains();
-              }).catch(() => {
-                // 加载失败列表保持现状，添加/更新时会再报错
-              });
-            })
           }.padding({ left: 16, right: 16, top: 8, bottom: 8 })
           .backgroundColor(Theme.surface()).borderRadius(12)
-          // ---- 最下面：日志 + 关于（版本更新按钮已删；r232：关于页之前没入口，versionCode 看不到，补上） ----
+          // ---- 其他：日志 + 关于（版本更新按钮已删；r232：关于页之前没入口，versionCode 看不到，补上） ----
+          this.groupTitle('其他')
           Row({ space: 8 }) {
             Button('日志').border({ width: 1, color: Theme.controlBorder() }).height(40).borderRadius(20).padding({ left: 18, right: 18 }).fontSize(13).onClick(() => {
               NavStore.push('Logs');
@@ -531,15 +543,17 @@ export struct Settings {
             Button('关于').border({ width: 1, color: Theme.controlBorder() }).height(40).borderRadius(20).padding({ left: 18, right: 18 }).fontSize(13).onClick(() => {
               NavStore.push('About');
             }).systemMaterial(Theme.material()).backgroundColor(Theme.glass()).fontColor(Theme.text()).backgroundBlurStyle(BlurStyle.Thin)
-          }.padding({ top: 24 })
+          }.padding({ top: 8, bottom: 8 })
         } else if (this.subMenu === 'download') {
         Text('下载').fontSize(16).fontWeight(FontWeight.Bold).fontColor(Theme.text())
           .width('100%').textAlign(TextAlign.Center).padding({ top: 20, bottom: 8 })
         Column({ space: 8 }) {
-          Row({ space: 16 }) {
-            Column() {
-              Text('单任务并行线程数').fontSize(15).fontColor(Theme.text())
-              Button(`${this.maxThreads} ▼`).height(40).padding({ left: 18, right: 18 }).borderRadius(20).fontSize(13)
+          // r781：三按钮一排、标题精简（说明在下方保留）
+          Row({ space: 8 }) {
+            Column({ space: 6 }) {
+              Text('线程数').fontSize(14).fontColor(Theme.text()).maxLines(1)
+                .textOverflow({ overflow: TextOverflow.Ellipsis })
+              Button(`${this.maxThreads}`).width('100%').height(40).padding({ left: 12, right: 12 }).borderRadius(20)
                 .border({ width: 1, color: Theme.controlBorder() })
                 .fontSize(16).systemMaterial(Theme.material()).backgroundColor(Theme.glass()).fontColor(Theme.text()).backgroundBlurStyle(BlurStyle.Thin).onClick(() => {
                   this.openSettingsMenu('threads', ['1', '2', '3', '4', '5', '6', '7', '8'], `${this.maxThreads}`, (item: string) => {
@@ -551,9 +565,10 @@ export struct Settings {
                   this.trackMenuAnchor('threads', newArea);
                 })
             }.layoutWeight(1).alignItems(HorizontalAlign.Start)
-            Column() {
-              Text('同时下载任务数').fontSize(15).fontColor(Theme.text())
-              Button(`${this.maxParallelTasks} ▼`).height(40).padding({ left: 18, right: 18 }).borderRadius(20).fontSize(13)
+            Column({ space: 6 }) {
+              Text('任务数').fontSize(14).fontColor(Theme.text()).maxLines(1)
+                .textOverflow({ overflow: TextOverflow.Ellipsis })
+              Button(`${this.maxParallelTasks}`).width('100%').height(40).padding({ left: 12, right: 12 }).borderRadius(20)
                 .border({ width: 1, color: Theme.controlBorder() })
                 .fontSize(16).systemMaterial(Theme.material()).backgroundColor(Theme.glass()).fontColor(Theme.text()).backgroundBlurStyle(BlurStyle.Thin).onClick(() => {
                   this.openSettingsMenu('parallel', ['1', '2', '3', '4', '5'], `${this.maxParallelTasks}`, (item: string) => {
@@ -565,11 +580,10 @@ export struct Settings {
                   this.trackMenuAnchor('parallel', newArea);
                 })
             }.layoutWeight(1).alignItems(HorizontalAlign.Start)
-          }
-          Row({ space: 16 }) {
-            Column() {
-              Text('门禁接管并发（路）').fontSize(15).fontColor(Theme.text())
-              Button(`${this.takeoverConcurrency} ▼`).height(40).padding({ left: 18, right: 18 }).borderRadius(20).fontSize(13)
+            Column({ space: 6 }) {
+              Text('接管并发').fontSize(14).fontColor(Theme.text()).maxLines(1)
+                .textOverflow({ overflow: TextOverflow.Ellipsis })
+              Button(`${this.takeoverConcurrency}`).width('100%').height(40).padding({ left: 12, right: 12 }).borderRadius(20)
                 .border({ width: 1, color: Theme.controlBorder() })
                 .fontSize(16).systemMaterial(Theme.material()).backgroundColor(Theme.glass()).fontColor(Theme.text()).backgroundBlurStyle(BlurStyle.Thin).onClick(() => {
                   this.openSettingsMenu('takeover', ['2', '4', '8', '12'], `${this.takeoverConcurrency}`, (item: string) => {
@@ -581,10 +595,10 @@ export struct Settings {
                   this.trackMenuAnchor('takeover', newArea);
                 })
             }.layoutWeight(1).alignItems(HorizontalAlign.Start)
-          }
+          }.width('100%').alignItems(VerticalAlign.Top)
           Text('门禁接管并发是被 TLS 指纹门拦的站点走直拉接管时的分片并发（起步与上限，默认 8）；慢速会自动降并发，遇 429/503 降至 4 路退避重试，恢复后逐步升回。普通站点下载不受影响。')
             .fontSize(12).fontColor(Theme.muted())
-          Text('超出“同时下载任务数”的任务会排队，前面的下完自动开始。线程数与任务数越大速度越快，手机也越热；想省电就调到 2 和 1。')
+          Text('超出“任务数”的任务会排队，前面的下完自动开始。线程数与任务数越大速度越快，手机也越热；想省电就调到 2 和 1。')
             .fontSize(12).fontColor(Theme.muted())
           this.toggleRow('仅 Wi-Fi 下载', this.wifiOnly, (v: boolean) => {
             this.wifiOnly = v;
@@ -643,6 +657,68 @@ export struct Settings {
           this.toggleRow('下载后自动解压 ZIP（仅 .zip，解压到同名文件夹）', this.autoUnzipZip, (v: boolean) => {
             this.autoUnzipZip = v;
           })
+        }.padding(12).backgroundColor(Theme.surface()).borderRadius(8).alignItems(HorizontalAlign.Start)
+
+        Text('嗅探').fontSize(16).fontWeight(FontWeight.Bold).fontColor(Theme.text())
+          .width('100%').textAlign(TextAlign.Center).padding({ top: 20, bottom: 8 })
+        Column() {
+          Text('附加嗅探文件类型（逗号分隔，如 mp3,flac,zip）').fontSize(15).fontColor(Theme.text())
+          TextInput({ text: this.sniffExtraTypes, placeholder: 'mp3,flac,zip' }).height(44).borderRadius(22).padding({ left: 16, right: 16 })
+            .onChange((value: string) => {
+              this.sniffExtraTypes = value;
+            })
+            .onSubmit(() => {
+              this.autoSave();
+            })
+          this.toggleRow('抓取链接后关闭标签页', this.closeTabAfterCapture, (v: boolean) => {
+            this.closeTabAfterCapture = v;
+          })
+          this.toggleRow('嗅探时同时记页面标题', this.capturePageTitle, (v: boolean) => {
+            this.capturePageTitle = v;
+          })
+        }.padding(12).backgroundColor(Theme.surface()).borderRadius(8).alignItems(HorizontalAlign.Start)
+        Text('智能下载').fontSize(16).fontWeight(FontWeight.Bold).fontColor(Theme.text())
+          .width('100%').textAlign(TextAlign.Center).padding({ top: 20, bottom: 8 })
+        Column() {
+          this.toggleRow('其他应用分享/发来的下载链接自动用本应用下载', this.smartDownload, (v: boolean) => {
+            this.smartDownload = v;
+          })
+        }.padding(12).backgroundColor(Theme.surface()).borderRadius(8).alignItems(HorizontalAlign.Start)
+
+
+        Text('通知').fontSize(16).fontWeight(FontWeight.Bold).fontColor(Theme.text())
+          .width('100%').textAlign(TextAlign.Center).padding({ top: 20, bottom: 8 })
+        Column() {
+          this.toggleRow('下载通知', this.notificationsEnabled, (v: boolean) => {
+            this.notificationsEnabled = v;
+          })
+          this.toggleRow('下载时常驻进度通知', this.showPersistentNotification, (v: boolean) => {
+            this.showPersistentNotification = v;
+          })
+          this.toggleRow('下载完成提示音', this.playSoundOnComplete, (v: boolean) => {
+            this.playSoundOnComplete = v;
+          })
+          this.toggleRow('下载完成震动', this.vibrateOnComplete, (v: boolean) => {
+            this.vibrateOnComplete = v;
+          })
+        }.padding(12).backgroundColor(Theme.surface()).borderRadius(8).alignItems(HorizontalAlign.Start)
+
+        Text('通知退订').fontSize(16).fontWeight(FontWeight.Bold).fontColor(Theme.text())
+          .width('100%').textAlign(TextAlign.Center).padding({ top: 20, bottom: 8 })
+        Column() {
+          Text('退订后这类通知永久不再弹出（对应原 1DM 的通知退订）。').fontSize(12).fontColor(Theme.muted())
+          this.toggleRow('不再显示下载完成通知', this.optOutComplete, (v: boolean) => {
+            this.optOutComplete = v;
+            NotificationOptOutStore.getInstance().setOptedOut(NotificationType.DOWNLOAD_COMPLETE, v);
+          })
+          this.toggleRow('不再显示下载失败通知', this.optOutFailed, (v: boolean) => {
+            this.optOutFailed = v;
+            NotificationOptOutStore.getInstance().setOptedOut(NotificationType.DOWNLOAD_FAILED, v);
+          })
+          // r373：「不再显示新版本提醒」已按用户决定删除——全应用从无新版本
+          // 提醒的发出方（无应用内更新服务器），该开关无可退订对象、属死开关。
+          // NotificationOptOutStore 里的 UPDATE_AVAILABLE 条目保留（无害，
+          // 旧备份恢复兼容），只是设置页不再有这一行。
         }.padding(12).backgroundColor(Theme.surface()).borderRadius(8).alignItems(HorizontalAlign.Start)
 
         Text('启动时检测剪贴板').fontSize(16).fontWeight(FontWeight.Bold).fontColor(Theme.text())
@@ -713,69 +789,41 @@ export struct Settings {
           })
         }.padding(12).backgroundColor(Theme.surface()).borderRadius(8).alignItems(HorizontalAlign.Start)
 
-        Text('智能下载').fontSize(16).fontWeight(FontWeight.Bold).fontColor(Theme.text())
+        } else if (this.subMenu === 'browser') {
+        Text('搜索引擎与主页').fontSize(16).fontWeight(FontWeight.Bold).fontColor(Theme.text())
           .width('100%').textAlign(TextAlign.Center).padding({ top: 20, bottom: 8 })
-        Column() {
-          this.toggleRow('其他应用分享/发来的下载链接自动用本应用下载', this.smartDownload, (v: boolean) => {
-            this.smartDownload = v;
+        Column({ space: 12 }) {
+          // 搜索引擎的切换挪到浏览器顶部输入框旁的按钮里（r115），这里不再放一排引擎按钮
+          this.toggleRow('搜索建议', this.searchSuggestions, (v: boolean) => {
+            this.searchSuggestions = v;
           })
-        }.padding(12).backgroundColor(Theme.surface()).borderRadius(8).alignItems(HorizontalAlign.Start)
-
-
-        Text('通知').fontSize(16).fontWeight(FontWeight.Bold).fontColor(Theme.text())
-          .width('100%').textAlign(TextAlign.Center).padding({ top: 20, bottom: 8 })
-        Column() {
-          this.toggleRow('下载通知', this.notificationsEnabled, (v: boolean) => {
-            this.notificationsEnabled = v;
-          })
-          this.toggleRow('下载时常驻进度通知', this.showPersistentNotification, (v: boolean) => {
-            this.showPersistentNotification = v;
-          })
-          this.toggleRow('下载完成提示音', this.playSoundOnComplete, (v: boolean) => {
-            this.playSoundOnComplete = v;
-          })
-          this.toggleRow('下载完成震动', this.vibrateOnComplete, (v: boolean) => {
-            this.vibrateOnComplete = v;
-          })
-        }.padding(12).backgroundColor(Theme.surface()).borderRadius(8).alignItems(HorizontalAlign.Start)
-
-        Text('通知退订').fontSize(16).fontWeight(FontWeight.Bold).fontColor(Theme.text())
-          .width('100%').textAlign(TextAlign.Center).padding({ top: 20, bottom: 8 })
-        Column() {
-          Text('退订后这类通知永久不再弹出（对应原 1DM 的通知退订）。').fontSize(12).fontColor(Theme.muted())
-          this.toggleRow('不再显示下载完成通知', this.optOutComplete, (v: boolean) => {
-            this.optOutComplete = v;
-            NotificationOptOutStore.getInstance().setOptedOut(NotificationType.DOWNLOAD_COMPLETE, v);
-          })
-          this.toggleRow('不再显示下载失败通知', this.optOutFailed, (v: boolean) => {
-            this.optOutFailed = v;
-            NotificationOptOutStore.getInstance().setOptedOut(NotificationType.DOWNLOAD_FAILED, v);
-          })
-          // r373：「不再显示新版本提醒」已按用户决定删除——全应用从无新版本
-          // 提醒的发出方（无应用内更新服务器），该开关无可退订对象、属死开关。
-          // NotificationOptOutStore 里的 UPDATE_AVAILABLE 条目保留（无害，
-          // 旧备份恢复兼容），只是设置页不再有这一行。
-        }.padding(12).backgroundColor(Theme.surface()).borderRadius(8).alignItems(HorizontalAlign.Start)
-
-        Text('嗅探').fontSize(16).fontWeight(FontWeight.Bold).fontColor(Theme.text())
-          .width('100%').textAlign(TextAlign.Center).padding({ top: 20, bottom: 8 })
-        Column() {
-          Text('附加嗅探文件类型（逗号分隔，如 mp3,flac,zip）').fontSize(15).fontColor(Theme.text())
-          TextInput({ text: this.sniffExtraTypes, placeholder: 'mp3,flac,zip' }).height(44).borderRadius(22).padding({ left: 16, right: 16 })
+          Text('主页地址').fontSize(15).fontColor(Theme.text())
+          TextInput({ text: this.homepageUrl }).height(44).borderRadius(22).padding({ left: 16, right: 16 })
             .onChange((value: string) => {
-              this.sniffExtraTypes = value;
+              this.homepageUrl = value;
             })
             .onSubmit(() => {
               this.autoSave();
             })
-          this.toggleRow('抓取链接后关闭标签页', this.closeTabAfterCapture, (v: boolean) => {
-            this.closeTabAfterCapture = v;
-          })
-          this.toggleRow('嗅探时同时记页面标题', this.capturePageTitle, (v: boolean) => {
-            this.capturePageTitle = v;
-          })
         }.padding(12).backgroundColor(Theme.surface()).borderRadius(8).alignItems(HorizontalAlign.Start)
-        } else if (this.subMenu === 'browser') {
+
+        Text('标签页与地址栏').fontSize(16).fontWeight(FontWeight.Bold).fontColor(Theme.text())
+          .width('100%').textAlign(TextAlign.Center).padding({ top: 20, bottom: 8 })
+        Column() {
+          this.toggleRow('启动时恢复上次打开的标签页', this.restoreTabsOnStart, (v: boolean) => {
+            this.restoreTabsOnStart = v;
+          })
+          // r179 M-18：允许新窗口
+          this.toggleRow('允许新窗口（新窗口链接在新标签页打开）', this.allowNewWindow, (v: boolean) => {
+            this.allowNewWindow = v;
+          })
+          this.toggleRow('地址栏放底部', this.bottomAddressBar, (v: boolean) => {
+            this.bottomAddressBar = v;
+          })
+          // r373：原“需重启浏览器生效”注已删——该说法不实（设置此前无人读），
+          // 且本版 BrowserLite 已接回页同步，改完回浏览器即时生效、无需重启。
+        }.padding(12).backgroundColor(Theme.surface()).borderRadius(8).alignItems(HorizontalAlign.Start)
+
         Text('网页内容').fontSize(16).fontWeight(FontWeight.Bold).fontColor(Theme.text())
           .width('100%').textAlign(TextAlign.Center).padding({ top: 20, bottom: 8 })
         Column() {
@@ -814,7 +862,7 @@ export struct Settings {
           // r192 M-70：文字大小设置入口（字段与 .textZoomRatio() 早就接好，设置页一直没有改的地方）
           Row({ space: 8 }) {
             Text('文字大小').fontSize(15).fontColor(Theme.text()).layoutWeight(1)
-            Button(`${this.textSizePercent}% ▼`).height(40).padding({ left: 18, right: 18 }).borderRadius(20).fontSize(13)
+            Button(`${this.textSizePercent}%`).height(40).padding({ left: 18, right: 18 }).borderRadius(20).fontSize(13)
               .border({ width: 1, color: Theme.controlBorder() })
               .fontSize(16).systemMaterial(Theme.material()).backgroundColor(Theme.glass()).fontColor(Theme.text()).backgroundBlurStyle(BlurStyle.Thin).onClick(() => {
                 this.openSettingsMenu('textSize', ['50%', '75%', '100%', '125%', '150%', '175%', '200%'], `${this.textSizePercent}%`, (item: string) => {
@@ -832,23 +880,6 @@ export struct Settings {
           this.toggleRow('发送 Do Not Track', this.doNotTrack, (v: boolean) => {
             this.doNotTrack = v;
           })
-        }.padding(12).backgroundColor(Theme.surface()).borderRadius(8).alignItems(HorizontalAlign.Start)
-
-        Text('标签页与地址栏').fontSize(16).fontWeight(FontWeight.Bold).fontColor(Theme.text())
-          .width('100%').textAlign(TextAlign.Center).padding({ top: 20, bottom: 8 })
-        Column() {
-          this.toggleRow('启动时恢复上次打开的标签页', this.restoreTabsOnStart, (v: boolean) => {
-            this.restoreTabsOnStart = v;
-          })
-          // r179 M-18：允许新窗口
-          this.toggleRow('允许新窗口（新窗口链接在新标签页打开）', this.allowNewWindow, (v: boolean) => {
-            this.allowNewWindow = v;
-          })
-          this.toggleRow('地址栏放底部', this.bottomAddressBar, (v: boolean) => {
-            this.bottomAddressBar = v;
-          })
-          // r373：原“需重启浏览器生效”注已删——该说法不实（设置此前无人读），
-          // 且本版 BrowserLite 已接回页同步，改完回浏览器即时生效、无需重启。
         }.padding(12).backgroundColor(Theme.surface()).borderRadius(8).alignItems(HorizontalAlign.Start)
 
         Text('广告拦截').fontSize(16).fontWeight(FontWeight.Bold).fontColor(Theme.text())
@@ -1092,23 +1123,6 @@ export struct Settings {
           })
         }.padding(12).backgroundColor(Theme.surface()).borderRadius(8).alignItems(HorizontalAlign.Start)
 
-        Text('搜索引擎与主页').fontSize(16).fontWeight(FontWeight.Bold).fontColor(Theme.text())
-          .width('100%').textAlign(TextAlign.Center).padding({ top: 20, bottom: 8 })
-        Column({ space: 12 }) {
-          // 搜索引擎的切换挪到浏览器顶部输入框旁的按钮里（r115），这里不再放一排引擎按钮
-          this.toggleRow('搜索建议', this.searchSuggestions, (v: boolean) => {
-            this.searchSuggestions = v;
-          })
-          Text('主页地址').fontSize(15).fontColor(Theme.text())
-          TextInput({ text: this.homepageUrl }).height(44).borderRadius(22).padding({ left: 16, right: 16 })
-            .onChange((value: string) => {
-              this.homepageUrl = value;
-            })
-            .onSubmit(() => {
-              this.autoSave();
-            })
-        }.padding(12).backgroundColor(Theme.surface()).borderRadius(8).alignItems(HorizontalAlign.Start)
-
         Text('退出时清除').fontSize(16).fontWeight(FontWeight.Bold).fontColor(Theme.text())
           .width('100%').textAlign(TextAlign.Center).padding({ top: 20, bottom: 8 })
         Column() {
@@ -1218,7 +1232,7 @@ export struct Settings {
         Column() {
           Row({ space: 8 }) {
             Text('沉浸光感').fontSize(15).fontColor(Theme.text()).layoutWeight(1)
-            Button(`${Theme.materialStrengthLabel(this.materialStrength)} ▼`).height(40)
+            Button(`${Theme.materialStrengthLabel(this.materialStrength)}`).height(40)
               .padding({ left: 18, right: 18 }).borderRadius(20)
               .border({ width: 1, color: Theme.controlBorder() })
               .fontSize(13).systemMaterial(Theme.material()).backgroundColor(Theme.glass()).fontColor(Theme.text()).backgroundBlurStyle(BlurStyle.Thin).onClick(() => {
@@ -1249,7 +1263,7 @@ export struct Settings {
     // 跟踪器（判定见 barScrollHide 字段注与 TabBarScrollHideTracker 注）
     .onScroll((xOffset: number, yOffset: number) => {
       if (this.tabHosted) {
-        this.barScrollHide.feed(yOffset, false);
+        this.barScrollHide.feed(yOffset, false, TabScrollers.settings.isAtEnd());
       }
     })
     .width('100%').height('100%').backgroundColor(Theme.background())
@@ -1342,11 +1356,17 @@ export struct Settings {
   @Builder
   private clearTasksConfirmContent() {
     Column({ space: 12 }) {
-      Text('清空任务数据').fontSize(18).fontWeight(FontWeight.Bold).fontColor(Theme.text())
+      Text('清空任务数据').fontSize(18).fontWeight(FontWeight.Bold).fontColor(Theme.text()).width('100%').textAlign(TextAlign.Start)
       Text('确定要删除全部下载任务吗？下载好的文件也会一起删掉。')
         .fontSize(15).fontColor(Theme.text())
-      Row() {
-        Button('删除').border({ width: 1, color: Theme.controlBorder() }).padding({ left: 18, right: 18 }).height(40).borderRadius(20).fontSize(15)
+      Row({ space: 12 }) {
+        // r783：删除/清空确认类恢复取消钮，与删除等宽；点空白不关、侧滑关
+        Button('取消').border({ width: 1, color: Theme.controlBorder() }).padding({ left: 18, right: 18 }).layoutWeight(1).height(48).borderRadius(24).fontSize(15)
+          .systemMaterial(Theme.material()).backgroundColor(Theme.glass()).fontColor(Theme.text()).backgroundBlurStyle(BlurStyle.Thin)
+          .onClick(() => {
+            this.confirmController?.close();
+          })
+        Button('删除').border({ width: 1, color: Theme.controlBorder() }).layoutWeight(1).height(48).borderRadius(24).fontSize(15)
           .systemMaterial(Theme.material()).backgroundColor(Theme.glass()).fontColor(Color.Red).backgroundBlurStyle(BlurStyle.Thin)
           .onClick(async () => {
             this.confirmController?.close();
@@ -1369,7 +1389,7 @@ export struct Settings {
             }
           })
       }.width('100%').justifyContent(FlexAlign.SpaceAround)
-    }.padding(16).width('100%')
+    }.padding(16).width('100%').backgroundColor(Theme.surface()).borderRadius(24) // r802 不透明底防透影
   }
 
   /** r254：清空任务数据（删全部任务记录，文件也一起删） */
@@ -1377,6 +1397,7 @@ export struct Settings {
     this.confirmController?.close();
     this.confirmController = new CustomDialogController({
       builder: GlassDialog({
+        showCancel: false, // 内容自带取消+删除行
         contentBuilder: () => {
           this.clearTasksConfirmContent();
         },
@@ -1389,6 +1410,7 @@ export struct Settings {
       openAnimation: { duration: 0 },
       closeAnimation: { duration: 0 },
       autoCancel: true,
+      onWillDismiss: (action: DismissDialogAction) => { if (action.reason === DismissReason.PRESS_BACK) { action.dismiss(); } }, // r778：侧滑/返回关闭，点空白不关
       customStyle: false,
       backgroundColor: Color.Transparent,
       cornerRadius: 24,
@@ -1402,10 +1424,16 @@ export struct Settings {
   @Builder
   private clearHistoryConfirmContent() {
     Column({ space: 12 }) {
-      Text('清空使用记录').fontSize(18).fontWeight(FontWeight.Bold).fontColor(Theme.text())
+      Text('清空使用记录').fontSize(18).fontWeight(FontWeight.Bold).fontColor(Theme.text()).width('100%').textAlign(TextAlign.Start)
       Text('确定要清空全部浏览历史记录吗？').fontSize(15).fontColor(Theme.text())
-      Row() {
-        Button('清空').border({ width: 1, color: Theme.controlBorder() }).padding({ left: 18, right: 18 }).height(40).borderRadius(20).fontSize(15)
+      Row({ space: 12 }) {
+        // r783：删除/清空确认类恢复取消钮，与删除等宽；点空白不关、侧滑关
+        Button('取消').border({ width: 1, color: Theme.controlBorder() }).padding({ left: 18, right: 18 }).layoutWeight(1).height(48).borderRadius(24).fontSize(15)
+          .systemMaterial(Theme.material()).backgroundColor(Theme.glass()).fontColor(Theme.text()).backgroundBlurStyle(BlurStyle.Thin)
+          .onClick(() => {
+            this.confirmController?.close();
+          })
+        Button('清空').border({ width: 1, color: Theme.controlBorder() }).layoutWeight(1).height(48).borderRadius(24).fontSize(15)
           .systemMaterial(Theme.material()).backgroundColor(Theme.glass()).fontColor(Color.Red).backgroundBlurStyle(BlurStyle.Thin)
           .onClick(async () => {
             this.confirmController?.close();
@@ -1413,7 +1441,7 @@ export struct Settings {
             promptAction.showToast({ message: '使用记录已清空' });
           })
       }.width('100%').justifyContent(FlexAlign.SpaceAround)
-    }.padding(16).width('100%')
+    }.padding(16).width('100%').backgroundColor(Theme.surface()).borderRadius(24) // r802 不透明底防透影
   }
 
   /** r253：下拉菜单改真 CustomDialog（沉浸光感磨砂玻璃）。
@@ -1424,14 +1452,14 @@ export struct Settings {
    * 四个下拉（线程数/任务数/文字大小/玻璃厚度）共用这一个入口。 */
   private openSettingsMenu(kind: string, items: string[], current: string,
     onPick: (item: string) => void): void {
-    const menuW: number = 180;
+    const menuW: number = calcMenuWidth(items, true); // r781：按文字自适应宽
     const menuH: number = items.length * 48 + 16;
     const anchor: MenuAnchor | undefined = this.menuAnchors.get(kind);
     let dx: number = 8;
     let dy: number = 100;
     if (anchor) {
       const maxDx: number = Math.max(8, this.pageWidthVp - menuW - 8);
-      dx = Math.min(Math.max(8, anchor.x), maxDx);
+      dx = Math.min(Math.max(8, anchor.x + anchor.w - menuW), maxDx); // r780：右对齐按钮
       // r277：customStyle:false 时弹窗显示区排除顶部安全区，offset 原点落在安全区
       // 下缘，比锚点的窗口坐标少 topInsetVp。锚点 y 与页高先一起换算到弹窗坐标系，
       // 下贴/上翻的判断与最终 offset 用同一套坐标（判断结果与换算前等价）。
@@ -1446,7 +1474,8 @@ export struct Settings {
     this.menuController?.close();
     this.menuController = new CustomDialogController({
       builder: GlassDialog({
-        alignStart: false,
+        showCancel: false, // r778：纯菜单/单选/信息窗无取消钮，点空白/返回/侧滑关闭
+        alignStart: true,
         contentBuilder: () => {
           this.menuContent(items, current, (item: string) => {
             this.menuController?.close();
@@ -1457,21 +1486,22 @@ export struct Settings {
           // 点外面 autoCancel 关闭，无状态要同步
         }
       }),
-      alignment: DialogAlignment.Center,
+      alignment: DialogAlignment.TopStart, // r780：锚定按钮下方
+      offset: { dx: dx, dy: dy },
       keyboardAvoidMode: KeyboardAvoidMode.NONE,
       openAnimation: { duration: 0 },
       closeAnimation: { duration: 0 },
-      autoCancel: true,
+      autoCancel: true, // r778：点空白关闭
       // r278：显式给窗口宽 180（= 内容卡宽）。SDK 文档：customStyle:false 且未设
       // 宽高时，窗口宽按栅格系统自适应（实测约 334）；设了宽就按设定的宽渲染。
       // 不设宽背板会比卡片宽出一大截，右边挂一块空玻璃（用户 11-25 11:23 截图）。
-      width: 180,
+      width: menuW, // r781：与偏移计算同宽
       // r277：customStyle 必须为 false，系统背板（沉浸光感）才会渲染（BrowserLite
       // 里同款注释）；r275 改 true 修好了位置却让菜单全透明（用户 11-25 截图）。
       // 位置改靠 alignStart 去掉水平居中平移、dy 减 topInsetVp 补偿安全区。
       customStyle: false,
       backgroundColor: Color.Transparent,
-      cornerRadius: 24,
+      cornerRadius: 16,
       maskColor: Color.Transparent,
       // 材质挂在 Controller 上：弹窗类组件的官方接入方式
       systemMaterial: Theme.materialOrFallback()
@@ -1499,33 +1529,23 @@ export struct Settings {
    * 分隔线：只画在两个都未选中的项之间，选中项上下不画线（选中高亮处是干净的，和系统下拉一致）。 */
   @Builder
   menuContent(items: string[], current: string, onPick: (item: string) => void) {
-    Column() {
-      ForEach(items, (item: string, index: number) => {
-        Column() {
-          Button(item)
-            .width('100%')
-            .height(48)
-            .fontSize(16)
+    Column({ space: 0 }) {
+      ForEach(items, (item: string) => {
+        Row() {
+          Text(item).fontSize(16).layoutWeight(1).maxLines(1)
+            .textOverflow({ overflow: TextOverflow.Ellipsis })
             .fontColor(item === current ? '#007AFF' : Theme.text())
-            .backgroundColor(Color.Transparent)
-            .systemMaterial(Theme.material())
-            .onClick(() => {
-              onPick(item);
-            })
-          if (index < items.length - 1 && item !== current && items[index + 1] !== current) {
-            Divider()
-              .strokeWidth(0.5)
-              .color('rgba(128,128,128,0.18)')
-              .margin({ left: 24, right: 24 })
+          if (item === current) {
+            SymbolGlyph($r('sys.symbol.checkmark')).fontSize(16).fontColor(['#007AFF'])
           }
-        }
+        }.width('100%').height(44).padding({ left: 14, right: 14 }).borderRadius(12)
+        .backgroundColor(item === current ? (Theme.isDark() ? 'rgba(10,132,255,0.24)' : 'rgba(0,122,255,0.12)') : Color.Transparent)
+        .onClick(() => { onPick(item); })
       })
     }
-    .backgroundColor(Color.Transparent)
-    .borderRadius(24)
-    .border({ width: 1, color: Theme.controlBorder() })
-    .padding({ top: 8, bottom: 8 })
-    .width(180)
+    .borderRadius(16)
+    .padding(6)
+    .width('100%')
     .shadow({ radius: 24, color: 'rgba(0,0,0,0.12)', offsetY: 4 })
   }
 

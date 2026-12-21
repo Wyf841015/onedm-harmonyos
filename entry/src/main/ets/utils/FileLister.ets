@@ -105,6 +105,7 @@ export interface FileKindCounts {
   video: number;
   photo: number;
   audio: number;
+  other: number;
 }
 
 export class FileLister {
@@ -129,6 +130,55 @@ export class FileLister {
       return FileKind.AUDIO;
     }
     return FileKind.OTHER;
+  }
+
+  /** 内部临时/诊断文件判定（文件页与文件夹页共用，不展示）：
+   * 成品拷贝 .copytmp_<时间戳>_<随机>/.copybak_ 同款（进程被杀时
+   * 残留，如 APP_FREEZE）、分片 .onedm-part-、日志导出与引擎诊断文件 */
+  static isInternalTempName(name: string): boolean {
+    const lower: string = name.toLowerCase();
+    return (lower.startsWith('onedm-log-') && lower.endsWith('.txt')) ||
+      lower.includes('.onedm-part-') ||
+      new RegExp('\\.copy(tmp|bak)_[0-9]+_[0-9]+$').test(lower) ||
+      new RegExp('^openssl-[0-9]+-[0-9]+\\.cnf$').test(lower) ||
+      new RegExp('^aria2-[0-9]+-[0-9]+\\.log$').test(lower);
+  }
+
+  /** 过期拷贝残留清理：.copytmp 超过 30 分钟未更新视为进程被杀残留
+   * 直接删（新鲜的可能正在拷贝，只隐藏不删）；.copybak 是落位前
+   * 旧文件备份，目标已存在则删备份，目标缺失则改名恢复旧文件。 */
+  private static async cleanStaleCopyTemp(path: string, name: string,
+    mtimeMs: number): Promise<void> {
+    const lower: string = name.toLowerCase();
+    const isTmp: boolean = new RegExp('\\.copytmp_[0-9]+_[0-9]+$').test(lower);
+    const isBak: boolean = new RegExp('\\.copybak_[0-9]+_[0-9]+$').test(lower);
+    if (!isTmp && !isBak) {
+      return;
+    }
+    if (Date.now() - mtimeMs < 30 * 60 * 1000) {
+      return;
+    }
+    try {
+      if (isBak) {
+        const dest: string = path.replace(
+          new RegExp('\\.copybak_[0-9]+_[0-9]+$', 'i'), '');
+        let destExists: boolean = false;
+        try {
+          destExists = (await fs.stat(dest)).isFile();
+        } catch (e) {
+          destExists = false;
+        }
+        if (!destExists && dest.length > 0) {
+          await fs.rename(path, dest);
+          logInfo(`FileLister: 恢复拷贝备份残留 ${name} -> ${dest}`);
+          return;
+        }
+      }
+      await fs.unlink(path);
+      logInfo(`FileLister: 清理过期拷贝临时文件 ${name}`);
+    } catch (e) {
+      logWarn(`FileLister: 清理拷贝残留失败 ${name}: ${(e as Error).message || ''}`);
+    }
   }
 
   /**
@@ -156,7 +206,7 @@ export class FileLister {
       const out: ListedFile[] = [];
       for (const row of parsed.files) {
         if (typeof row.name !== 'string' || typeof row.path !== 'string' ||
-          row.path.length === 0) {
+          row.path.length === 0 || FileLister.isInternalTempName(row.name)) {
           continue;
         }
         const listed: ListedFile = new ListedFile(row.name, row.path,
@@ -357,8 +407,7 @@ export class FileLister {
       const name: string = t.fileName.length > 0
         ? t.fileName
         : t.filePath.substring(t.filePath.lastIndexOf('/') + 1);
-      const lower: string = name.toLowerCase();
-      if (lower.startsWith('onedm-log-') && lower.endsWith('.txt')) {
+      if (FileLister.isInternalTempName(name)) {
         continue;
       }
       paths.add(t.filePath);
@@ -448,12 +497,10 @@ export class FileLister {
       if (!st.isFile()) {
         continue;
       }
-      // 排除应用自己的日志导出与引擎临时文件（诊断/中间文件，不是下载）
-      const lower: string = name.toLowerCase();
-      if ((lower.startsWith('onedm-log-') && lower.endsWith('.txt')) ||
-        lower.includes('.onedm-part-') ||
-        new RegExp('^openssl-[0-9]+-[0-9]+\\.cnf$').test(lower) ||
-        new RegExp('^aria2-[0-9]+-[0-9]+\\.log$').test(lower)) {
+      // 排除应用自己的日志导出与引擎临时文件（诊断/中间文件，不是下载）；
+      // 过期 .copytmp/.copybak 残留顺手清理（进程被杀时拷贝没收尾）
+      if (FileLister.isInternalTempName(name)) {
+        await FileLister.cleanStaleCopyTemp(path, name, st.mtime * 1000);
         continue;
       }
       const rel: string = path.substring(root.length).replace(/^\/+/, '');
@@ -476,7 +523,7 @@ export class FileLister {
 
   /** 按筛选统计数量 */
   static countByKind(files: ListedFile[]): FileKindCounts {
-    const c: FileKindCounts = { all: files.length, video: 0, photo: 0, audio: 0 };
+    const c: FileKindCounts = { all: files.length, video: 0, photo: 0, audio: 0, other: 0 };
     for (const f of files) {
       if (f.kind === FileKind.VIDEO) {
         c.video++;
@@ -484,6 +531,8 @@ export class FileLister {
         c.photo++;
       } else if (f.kind === FileKind.AUDIO) {
         c.audio++;
+      } else {
+        c.other++;
       }
     }
     return c;
@@ -500,6 +549,9 @@ export class FileLister {
         return false;
       }
       if (kind === 'audio' && f.kind !== FileKind.AUDIO) {
+        return false;
+      }
+      if (kind === 'other' && f.kind !== FileKind.OTHER) {
         return false;
       }
       if (kw.length > 0 && !f.name.toLowerCase().includes(kw)) {

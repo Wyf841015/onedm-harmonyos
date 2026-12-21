@@ -1,6 +1,6 @@
 /**
  * 浏览页签（r254 布局改版新增）。
- * 首页：Search 大 logo（蓝圆 + 紫月牙 + "Search"，S 紫色其余按主题色）+“搜索全网资源”
+ * 首页：Explore 大 logo（紫色轨道星球 + 媒体小图标 + "Explore"，用户选定图）+“搜索全网资源”
  * 搜索框 + 历史记录 / 我的收藏两个按钮（r582：右上角 ⋯ 菜单按用户指令删除，
  * 原菜单“无痕模式/设置”分别由浏览器菜单隐私开关与底栏设置页签承接）。
  * 点搜索框提交后按现有设置解析输入（网址直开、关键词走默认搜索引擎），进现有 BrowserLite。
@@ -156,15 +156,14 @@ export struct BrowseTab {
       Blank().height(Math.max(this.topInsetVp, 36) + 12 + 40 + 4).width('100%')
 
       Column({ space: 20 }) {
-        // Search 大 logo：蓝圆 + 紫月牙 + "Search"（S 紫色，其余按主题色）
-        Row({ space: 6 }) {
-          Circle({ width: 34, height: 34 }).fill('#007AFF')
-          SymbolGlyph($r('sys.symbol.moon_fill')).fontSize(30).fontColor(['#9334E6'])
-          Row() {
-            Text('S').fontSize(30).fontWeight(FontWeight.Bold).fontColor('#9334E6')
-            Text('earch').fontSize(30).fontWeight(FontWeight.Bold).fontColor(this.themeText())
-          }
-        }.alignItems(VerticalAlign.Center)
+        // Explore 大 logo（用户选定紫色轨道图，透明底）。固定占位恢复原
+        // Search logo 的 34vp 高，图片 160×97；上移量由 -22 收至 -6，
+        // logo 底与搜索框间隔对齐原截图（约 20vp），搜索框位置不变。
+        Stack({ alignContent: Alignment.Center }) {
+          Image($r('app.media.browse_logo_explore'))
+            .width(160).height(97).objectFit(ImageFit.Contain)
+            .offset({ y: -6 })
+        }.width('100%').height(34)
 
         // “搜索全网资源”搜索框
         // r479：外壳本体改 Toggle(ToggleType.Button) 挂材质——官方 demo
@@ -248,6 +247,9 @@ export struct BrowseTab {
             })
         }.padding({ left: 24, right: 24 }).width('100%')
       }.layoutWeight(1).justifyContent(FlexAlign.Center).width('100%')
+      // 用户要求整体上移：搜索框移到原 Explore 图标位置（上移 logo 占位
+      // 34 + 间隔 20 = 54vp），按钮跟随，组内间隔不变
+      .offset({ y: -54 })
     }.width('100%').height('100%').backgroundColor(this.themeBackground())
   }
 }

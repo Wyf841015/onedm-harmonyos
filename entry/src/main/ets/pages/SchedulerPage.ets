@@ -16,7 +16,8 @@ import { hostnameOf } from '../utils/UrlUtils';
 export struct SchedulerPage {
   @State url: string = '';
   @State fileName: string = '';
-  @State timeText: string = '';
+  /** 已选执行时间（毫秒时间戳，0=未选）；点按钮弹系统日期时间选择器 */
+  @State selectedAt: number = 0;
   @State repeatDaily: boolean = false;
   /** r751：提交中标记，防连点并发添加同一任务 */
   @State submitting: boolean = false;
@@ -25,6 +26,25 @@ export struct SchedulerPage {
 
   aboutToAppear(): void {
     this.refresh();
+  }
+
+  /** 执行时间展示：今天/明天打头，避免只看时刻误以为今天执行 */
+  static describeRunAt(runAt: number): string {
+    const target: Date = new Date(runAt);
+    const now: Date = new Date();
+    const startOfDay = (d: Date): number =>
+      new Date(d.getFullYear(), d.getMonth(), d.getDate()).getTime();
+    const dayDiff: number = Math.round((startOfDay(target) - startOfDay(now)) / 86400000);
+    const hh: number = target.getHours();
+    const mm: number = target.getMinutes();
+    const timeLabel: string = `${hh}:${mm < 10 ? '0' : ''}${mm}`;
+    if (dayDiff === 0) {
+      return `今天 ${timeLabel} 执行`;
+    }
+    if (dayDiff === 1) {
+      return `明天 ${timeLabel} 执行`;
+    }
+    return `${target.getMonth() + 1}月${target.getDate()}日 ${timeLabel} 执行`;
   }
 
   private refresh(): void {
@@ -51,13 +71,17 @@ export struct SchedulerPage {
       // 原三件挤一行：两个按钮各占约 110vp，时间框只剩约 90vp，
       // 占位文字被截成「时…」。改为时间+重复一行、添加按钮独占一行
       Row({ space: 12 }) {
-        TextInput({ placeholder: '时间，如 22:30', text: this.timeText })
+        Button(this.selectedAt > 0 ? SchedulerPage.describeRunAt(this.selectedAt) : '选择时间')
           .enabled(!this.submitting)
           .layoutWeight(1)
           .height(40)
-          .onChange((value: string) => {
-            this.timeText = value;
+          .border({ width: 1, color: Theme.controlBorder() })
+          .onClick(() => {
+            this.openTimePicker();
           })
+          .systemMaterial(Theme.material()).backgroundColor(Theme.glass())
+          .fontColor(this.selectedAt > 0 ? Theme.text() : Theme.muted())
+          .backgroundBlurStyle(BlurStyle.Thin)
         Button(this.repeatDaily ? '每天重复' : '仅一次').enabled(!this.submitting).border({ width: 1, color: Theme.controlBorder() }).padding({ left: 18, right: 18 }).height(40).flexShrink(0).onClick(() => {
           this.repeatDaily = !this.repeatDaily;
         }).systemMaterial(Theme.material()).backgroundColor(Theme.glass()).fontColor(Theme.text()).backgroundBlurStyle(BlurStyle.Thin)
@@ -65,7 +89,7 @@ export struct SchedulerPage {
       Button('添加定时任务').enabled(!this.submitting).border({ width: 1, color: Theme.controlBorder() }).padding({ left: 18, right: 18 }).width('100%').height(40).onClick(() => {
         this.addTask();
       }).systemMaterial(Theme.material())
-      Text('到点自动开始下载。应用在前台时每分钟检查一次；被杀掉后不会自动执行，打开应用后补执行。')
+      Text('到点自动开始下载；选的时间已过会自动顺延到明天并提示。应用在前台时每分钟检查一次；被杀掉后不会自动执行，打开应用后补执行。')
         .width('100%')
         .fontSize(12)
         .fontColor(Theme.muted())
@@ -102,7 +126,7 @@ export struct SchedulerPage {
             ForEach(this.tasks, (task: ScheduledTask) => {
               ListItem() {
                 Column() {
-                  Text(new Date(task.runAt).toLocaleString())
+                  Text(SchedulerPage.describeRunAt(task.runAt))
                     .fontSize(14)
                     .fontWeight(FontWeight.Bold)
                     .fontColor(Theme.text())
@@ -134,10 +158,37 @@ export struct SchedulerPage {
           }.layoutWeight(1).padding({ left: 16, right: 16 })
         }
       }
-    }.padding({ bottom: Immersive.navBarHeightVp }).backgroundColor(Theme.background())
+    }.padding({ bottom: Immersive.navBarHeightVp + 24 }).backgroundColor(Theme.background())
   }
 
-  /** 新建定时任务：今天指定时间（已过就明天），到点自动开始下载。
+  /** 点「选择时间」弹系统日期时间选择器（与任务定时开始同口径）；
+   * 选了已过的时间顺延次日并明确提示，按钮文案同步显示今天/明天 */
+  private openTimePicker(): void {
+    const now: Date = new Date();
+    const initial: Date = this.selectedAt > now.getTime()
+      ? new Date(this.selectedAt)
+      : new Date(now.getTime() + 5 * 60 * 1000);
+    DatePickerDialog.show({
+      start: now,
+      selected: initial,
+      showTime: true,
+      useMilitaryTime: true,
+      onDateAccept: (value: Date) => {
+        let at: number = value.getTime();
+        if (at <= Date.now()) {
+          at += 24 * 60 * 60 * 1000;
+          this.selectedAt = at;
+          promptAction.showToast({
+            message: `所选时间已过，将于${SchedulerPage.describeRunAt(at)}`
+          });
+          return;
+        }
+        this.selectedAt = at;
+      }
+    });
+  }
+
+  /** 新建定时任务：按选择器选定的日期时间到点自动开始下载。
    * r751：submitting 防重 + 输入快照（成功只清未被改动的输入框）；
    * 链接除协议前缀外还要 hostnameOf 解析出有效主机；
    * Scheduler.addTask 未加载会抛错，这里 catch 提示（第 3 批顺延项） */
@@ -147,42 +198,41 @@ export struct SchedulerPage {
     }
     const urlInput: string = this.url;
     const fileNameInput: string = this.fileName;
-    const timeInput: string = this.timeText;
+    const selectedInput: number = this.selectedAt;
     const url: string = urlInput.trim();
     if ((!url.startsWith('http://') && !url.startsWith('https://')) ||
       hostnameOf(url).length === 0) {
       promptAction.showToast({ message: '请输入有效的 http(s) 下载链接' });
       return;
     }
-    const m: RegExpExecArray | null = /^(\d{1,2}):(\d{2})$/.exec(timeInput.trim());
-    if (!m) {
-      promptAction.showToast({ message: '时间格式不对，如 22:30' });
+    if (selectedInput <= 0) {
+      promptAction.showToast({ message: '请先点「选择时间」选执行时间' });
       return;
     }
-    const hour: number = parseInt(m[1], 10);
-    const minute: number = parseInt(m[2], 10);
-    if (hour > 23 || minute > 59) {
-      promptAction.showToast({ message: '时间不对' });
-      return;
-    }
-    const now: Date = new Date();
-    const target: Date = new Date(now.getFullYear(), now.getMonth(), now.getDate(), hour, minute, 0);
-    if (target.getTime() <= now.getTime()) {
-      target.setDate(target.getDate() + 1);
+    // 选完到提交之间时间可能已过：顺延次日并明说
+    // （真机实证：设已过时刻被顺延次日，用户等不到以为没反应）
+    let targetAt: number = selectedInput;
+    const rolledToTomorrow: boolean = targetAt <= Date.now();
+    if (rolledToTomorrow) {
+      targetAt += 24 * 60 * 60 * 1000;
     }
     this.submitting = true;
     try {
-      await Scheduler.getInstance().addTask(url, fileNameInput.trim(), target.getTime(),
+      await Scheduler.getInstance().addTask(url, fileNameInput.trim(), targetAt,
         this.repeatDaily ? 'daily' : 'once');
-      promptAction.showToast({ message: `已安排 ${target.toLocaleString()} 开始下载` });
+      promptAction.showToast({
+        message: rolledToTomorrow
+          ? `所选时间已过，将于${SchedulerPage.describeRunAt(targetAt)}下载`
+          : `已安排${SchedulerPage.describeRunAt(targetAt)}下载`
+      });
       if (this.url === urlInput) {
         this.url = '';
       }
       if (this.fileName === fileNameInput) {
         this.fileName = '';
       }
-      if (this.timeText === timeInput) {
-        this.timeText = '';
+      if (this.selectedAt === selectedInput) {
+        this.selectedAt = 0;
       }
       this.refresh();
     } catch (e) {

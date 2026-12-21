@@ -138,6 +138,11 @@ export class HttpClient {
    * Pixel UA、浏览器发鸿蒙默认 UA，两边对不上就 403。有值时它优先于自定义 UA。
    */
   static webUserAgent: string = '';
+  /** 全局写盘队列缓冲总预算：所有 streamToFile 在途队列字节合计。
+   * 单流封顶 32MB，但多任务多分段并发时全局无上限理论可堆积数百 MB；
+   * 全局超 96MB 且本流队列超 4MB 时断流续传背压（不误杀小队列流）。 */
+  private static globalQueuedBytes: number = 0;
+  private static activeStreams: number = 0;
 
   /** r580：抓取候选探测熔断（host → 连续失败数/熔断到期/已汇总日志数） */
   private static probeFailStreak: Map<string, number> = new Map<string, number>();
@@ -326,7 +331,7 @@ export class HttpClient {
 
   static buildDownloadHeaders(referer: string, cookies: string, additionalHeadersJson: string,
     targetUrl: string = '', sourcePageUrl: string = ''): Record<string, string> {
-    const headers: Record<string, string> = {};
+    let headers: Record<string, string> = {};
     // r183 M-25：本站移除识别头开着时，不发 Referer/Origin（也不发 Cookie，避免身份识别）
     let stripIdentifying: boolean = false;
     let siteDnt: boolean = false;
@@ -391,6 +396,60 @@ export class HttpClient {
         // 请求头 JSON 解析失败就忽略，只用 Referer/Cookie
       }
     }
+    // r753：googlevideo 直链身份对齐。直链 query 的 c= 是签发客户端
+    // （MWEB/WEB/ANDROID_VR…），下载 UA/Referer/Origin 必须与签发客户端
+    // 一致，整段 GET + 浏览器 UA + www Referer 混搭会被 403（11:07 真机
+    // MWEB itag18 实证）。候选已带对齐头时不覆盖；旧任务（候选没带头）
+    // 按 c= 现场补齐，重试即可恢复。原生客户端不发 Referer/Origin/Sec-Fetch。
+    if (targetHost === 'googlevideo.com' || targetHost.endsWith('.googlevideo.com')) {
+      const clientMatch: RegExpExecArray | null = /[?&]c=([A-Za-z0-9_]+)/.exec(targetUrl);
+      const client: string = clientMatch && clientMatch[1] ? clientMatch[1] : '';
+      const isWebClient: boolean = client === 'WEB' || client === 'MWEB' ||
+        client === 'WEB_EMBEDDED' || client === 'TVHTML5' || client === '';
+      let hasUa: boolean = false;
+      for (const key of Object.keys(headers)) {
+        if (key.toLowerCase() === 'user-agent') {
+          hasUa = true;
+        }
+      }
+      if (!hasUa) {
+        if (client === 'MWEB') {
+          headers['User-Agent'] =
+            'Mozilla/5.0 (Linux; Android 13) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Mobile Safari/537.36';
+        } else if (client === 'ANDROID_VR') {
+          headers['User-Agent'] =
+            'com.google.android.apps.youtube.vr.oculus/1.60.19 (Linux; U; Android 12; en_US; Quest 3) gzip';
+        } else if (client === 'IOS') {
+          headers['User-Agent'] =
+            'com.google.ios.youtube/20.10.4 (iPhone16,2; U; CPU iOS 18_3_1 like Mac OS X)';
+        } else if (client === 'ANDROID') {
+          headers['User-Agent'] =
+            'com.google.android.youtube/21.26.364 (Linux; U; Android 11) gzip';
+        } else if (client === 'WEB_EMBEDDED') {
+          headers['User-Agent'] =
+            'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/15.5 Safari/605.1.15,gzip(gfe)';
+        } else if (client === 'WEB' || client === 'TVHTML5') {
+          headers['User-Agent'] =
+            'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36';
+        }
+      }
+      if (isWebClient && !stripIdentifying) {
+        const ytOrigin: string = client === 'MWEB'
+          ? 'https://m.youtube.com' : 'https://www.youtube.com';
+        headers['Referer'] = `${ytOrigin}/`;
+        headers['Origin'] = ytOrigin;
+      } else if (!isWebClient) {
+        const stripKeys: string[] = ['referer', 'origin', 'sec-fetch-dest',
+          'sec-fetch-mode', 'sec-fetch-site'];
+        const kept: Record<string, string> = {};
+        for (const key of Object.keys(headers)) {
+          if (!stripKeys.includes(key.toLowerCase())) {
+            kept[key] = headers[key];
+          }
+        }
+        headers = kept;
+      }
+    }
     return headers;
   }
 
@@ -412,6 +471,20 @@ export class HttpClient {
       }
     } catch (e) {
       // 忽略
+    }
+    // r753：调用方显式带的 UA（如 YouTube 候选按签发客户端对齐的 UA）
+    // 优先于浏览器 UA——签名直链认签发客户端身份，覆盖成浏览器 UA 会 403。
+    let explicitUa: string = '';
+    if (extra) {
+      for (const key of Object.keys(extra)) {
+        if (key.toLowerCase() === 'user-agent' && extra[key].length > 0) {
+          explicitUa = extra[key];
+        }
+      }
+    }
+    if (explicitUa.length > 0) {
+      out['User-Agent'] = explicitUa;
+      return out;
     }
     if (HttpClient.webUserAgent.length > 0) {
       out['User-Agent'] = HttpClient.webUserAgent;
@@ -723,6 +796,7 @@ export class HttpClient {
     shouldStop: () => StreamStopDecision,
     override?: Timeouts,
     options?: StreamToFileOptions): Promise<StreamResult> {
+    HttpClient.activeStreams++;
     const request: http.HttpRequest = http.createHttp();
     const t: Timeouts = override ?? HttpClient.timeouts();
     const resumeFrom: number = options?.resumeFrom ?? 0;
@@ -766,6 +840,7 @@ export class HttpClient {
     let draining: boolean = false;
     let drainPromise: Promise<void> | null = null;
     let writeError: string = '';
+    let queueAbandoned: boolean = false;
 
     const drainWrites = async (): Promise<void> => {
       if (draining) {
@@ -776,6 +851,7 @@ export class HttpClient {
         while (writeQueue.length > 0 && writeError.length === 0) {
           if (stopReason === 'cancel') {
             writeQueue = [];
+            HttpClient.globalQueuedBytes -= queuedBytes;
             queuedBytes = 0;
             break;
           }
@@ -791,6 +867,7 @@ export class HttpClient {
           }
           writeQueue.shift();
           queuedBytes -= buf.byteLength;
+          HttpClient.globalQueuedBytes -= buf.byteLength;
           received += buf.byteLength;
           onChunk(buf.byteLength, received, total);
           // 每片后让出事件循环，UI/看门狗有机会跑，杜绝长任务饿死主线程
@@ -805,6 +882,14 @@ export class HttpClient {
         try { request.destroy(); } catch (e2) { /* 忽略 */ }
       } finally {
         draining = false;
+        if (queueAbandoned && queuedBytes > 0) {
+          HttpClient.globalQueuedBytes -= queuedBytes;
+          queuedBytes = 0;
+          writeQueue = [];
+        }
+        if (HttpClient.globalQueuedBytes < 0) {
+          HttpClient.globalQueuedBytes = 0;
+        }
       }
     };
 
@@ -815,11 +900,19 @@ export class HttpClient {
         writeQueue.push(offset === 0 && end === chunk.byteLength ?
           chunk : chunk.slice(offset, end));
         queuedBytes += end - offset;
+        HttpClient.globalQueuedBytes += end - offset;
         offset = end;
       }
-      if (queuedBytes > WRITE_QUEUE_CAP && writeError.length === 0) {
+      const fairShare: number = Math.max(1024 * 1024, Math.min(
+        WRITE_QUEUE_CAP,
+        Math.floor(96 * 1024 * 1024 / Math.max(1, HttpClient.activeStreams))));
+      const globalOver: boolean =
+        HttpClient.globalQueuedBytes > 96 * 1024 * 1024 &&
+        queuedBytes > fairShare;
+      if ((queuedBytes > WRITE_QUEUE_CAP || globalOver) && writeError.length === 0) {
         writeError = `${ERR_SHORT_READ}: 写盘背压超限（队列 ${queuedBytes} 字节），断流续传`;
-        logWarn(`流式下载背压超限，断流保留半成品续传: 队列 ${queuedBytes} 字节`);
+        logWarn(`流式下载背压超限，断流保留半成品续传: 队列 ${queuedBytes} 字节 ` +
+          `全局 ${HttpClient.globalQueuedBytes} 字节`);
         try { request.destroy(); } catch (e) { /* 忽略 */ }
         return;
       }
@@ -1332,6 +1425,15 @@ export class HttpClient {
           openForWrite(false);
         }
       }
+      // 晚开分支（processLivePrefix/verifyResume200/openForWrite）入队的
+      // pending 先排空：小分片（如 DASH init 706B）headers 未判定、pending
+      // 不超预决策 cap，流结束才开文件入队，received 在写完后才累加；
+      // 不先排空就做大小核对会误报 SHORT_READ（已写 0，总大小 706）
+      try {
+        await flushWrites();
+      } catch (flushErr) {
+        // 写错误已记 streamErrorMessage，由下方检查抛出
+      }
       if (streamErrorMessage.length > 0) {
         throw new Error(streamErrorMessage);
       }
@@ -1398,6 +1500,16 @@ export class HttpClient {
       }
       throw HttpClient.normalizeError(e as Object);
     } finally {
+      queueAbandoned = true;
+      HttpClient.activeStreams = Math.max(0, HttpClient.activeStreams - 1);
+      if (!draining && queuedBytes > 0) {
+        HttpClient.globalQueuedBytes -= queuedBytes;
+        queuedBytes = 0;
+        writeQueue = [];
+        if (HttpClient.globalQueuedBytes < 0) {
+          HttpClient.globalQueuedBytes = 0;
+        }
+      }
       try { request.off('headersReceive', headersHandler); } catch (e) { /* 忽略 */ }
       try { request.off('dataReceive', dataHandler); } catch (e) { /* 忽略 */ }
       try { request.off('dataReceiveProgress', progressHandler); } catch (e) { /* 忽略 */ }
@@ -1436,6 +1548,9 @@ export class HttpClient {
     let redirectPending: boolean = false;
     let contentRange: string = '';
     let rangeValidated: boolean = false;
+    // r813：服务端可回缩短的 206 子区间（PikPak CDN 实证只给约460KB），
+    // 起点对齐、终点在请求区间内即接受实际字节，上层从 end+1 继续。
+    let actualExpected: number = expected;
 
     const failTerminal = (message: string): void => {
       if (terminalError.length === 0) {
@@ -1461,7 +1576,7 @@ export class HttpClient {
       const start: number = m ? parseInt(m[1], 10) : -1;
       const end: number = m ? parseInt(m[2], 10) : -1;
       const rangeTotal: number = m && m[3] !== '*' ? parseInt(m[3], 10) : -1;
-      if (start !== from || end !== to || (rangeTotal >= 0 && end >= rangeTotal)) {
+      if (start !== from || end < from || end > to || (rangeTotal >= 0 && end >= rangeTotal)) {
         return `${ERR_SHORT_READ}: 返回区间不符（期望 ${from}-${to}，` +
           `实际 ${start}-${end}/${rangeTotal}）`;
       }
@@ -1469,6 +1584,7 @@ export class HttpClient {
       if (rangeTotal >= 0 && expectedTotal >= 0 && rangeTotal !== expectedTotal) {
         return `${ERR_REMOTE_CHANGED}: 远端文件大小已变化（${expectedTotal} → ${rangeTotal}）`;
       }
+      actualExpected = end - from + 1;
       return '';
     };
 
@@ -1560,8 +1676,8 @@ export class HttpClient {
         return;
       }
       received += chunk.byteLength;
-      if (received > expected) {
-        failTerminal(`${ERR_SHORT_READ}: 分段长度超区间（期望 ${expected}，已收 ${received}）`);
+      if (received > actualExpected) {
+        failTerminal(`${ERR_SHORT_READ}: 分段长度超区间（期望 ${actualExpected}，已收 ${received}）`);
         return;
       }
       chunks.push(chunk);
@@ -1609,10 +1725,10 @@ export class HttpClient {
           throw new Error(problem);
         }
       }
-      if (received !== expected) {
-        throw new Error(`${ERR_SHORT_READ}: 分段长度不符（期望 ${expected}，实际 ${received}）`);
+      if (received !== actualExpected || received <= 0) {
+        throw new Error(`${ERR_SHORT_READ}: 分段长度不符（期望 ${actualExpected}，实际 ${received}）`);
       }
-      const body: Uint8Array = new Uint8Array(expected);
+      const body: Uint8Array = new Uint8Array(received);
       let offset: number = 0;
       for (const chunk of chunks) {
         body.set(new Uint8Array(chunk), offset);
@@ -1728,7 +1844,8 @@ export class HttpClient {
         const respHeaders: Record<string, string> =
           response.header as Record<string, string>;
         const headResult: ProbeResult = HttpClient.probeResultFromHeaders(
-          respHeaders, response.responseCode === 206, false);
+          respHeaders, response.responseCode === 206, false,
+          response.responseCode);
         if (headResult.totalSize >= 0) {
           return headResult;
         }
@@ -1915,7 +2032,7 @@ export class HttpClient {
         }
         return emptyProbe();
       }
-      return HttpClient.probeResultFromHeaders(respHeaders, code === 206, true);
+      return HttpClient.probeResultFromHeaders(respHeaders, code === 206, true, code);
     } catch (e) {
       if (forGrab) {
         HttpClient.noteProbeFailure(hostOf(url));
@@ -1942,8 +2059,10 @@ export class HttpClient {
    * Accept-Ranges: bytes 或真实 206 的 bytes 0-0 区间。
    */
   private static probeResultFromHeaders(headers: Record<string, string>,
-    rangeOk: boolean, fromRangeProbe: boolean = false): ProbeResult {
+    rangeOk: boolean, fromRangeProbe: boolean, statusCode: number): ProbeResult {
     const result: ProbeResult = emptyProbe();
+    // r786：此前从不赋值，statusCode 恒 -1，DASH 续传 probeOk 恒 false
+    result.statusCode = statusCode;
     let contentLength: number = -1;
     let rangeTotal: number = -1;
     let rangeStart: number = -1;

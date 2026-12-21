@@ -17,6 +17,7 @@ import {
 } from './FilterSourceCodec';
 import { parseFilterSourcesTask } from './FilterSourceWorker';
 import { logInfo, logWarn } from '../utils/Logger';
+import { UiActivity } from '../utils/UiActivity';
 
 const PREFS_NAME = 'onedm_lite_filter_sources';
 
@@ -64,6 +65,8 @@ export class FilterSourceStore {
   // 解析拖慢冷启动
   private context: Context | null = null;
   private idleTimer: number = -1;
+  /** 空闲加载到点时在后台：挂起标记，回前台由 resumeIdleLoad 重新排程 */
+  private idlePendingBackground: boolean = false;
   private sources: FilterSource[] = [];
   /** r751：domains 可由 rules 派生的源 url 集，落盘时省存 domains */
   private slimUrls: Set<string> = new Set<string>();
@@ -85,19 +88,51 @@ export class FilterSourceStore {
     await this.ensureLoaded('init');
   }
 
-  /** r751：只登记 context 并排空闲 30 秒后台加载，启动期不读盘 */
+  /** r751：只登记 context 并排空闲 30 秒后台加载，启动期不读盘。
+   * Batch 优化第一轮：到点时用户正在滑动就延后 5 秒重试（最多
+   * 12 次约 60 秒，之后照常加载防无限推迟）——Batch 0 实测空闲
+   * 加载与滑文件列表重合出 566ms severe 掉帧。首次拦截/进规则
+   * 页走 ensureLoaded 立即加载，不受避让影响，过滤语义不变。 */
   registerContext(context: Context): void {
     this.context = context;
     if (this.loaded || this.initPromise || this.idleTimer >= 0) {
       return;
     }
+    this.armIdleLoad(30000, 0);
+    logInfo('[启动耗时] FilterSource 懒加载已排空闲30秒（启动期只用内置91条）');
+  }
+
+  private armIdleLoad(delayMs: number, deferCount: number): void {
     this.idleTimer = setTimeout(() => {
       this.idleTimer = -1;
+      if (this.loaded || this.initPromise) {
+        return;
+      }
+      if (!UiActivity.isForeground()) {
+        this.idlePendingBackground = true;
+        logInfo('[启动耗时] FilterSource 空闲加载在后台挂起，回前台再加载');
+        return;
+      }
+      if (deferCount < 12 && UiActivity.isInteracting()) {
+        logInfo(`[启动耗时] FilterSource 空闲加载避让滑动，延后5秒（第${deferCount + 1}次）`);
+        this.armIdleLoad(5000, deferCount + 1);
+        return;
+      }
       this.ensureLoaded('idle').catch(() => {
         // 加载失败已在 load 内记日志，空闲触发不向上抛
       });
-    }, 30000);
-    logInfo('[启动耗时] FilterSource 懒加载已排空闲30秒（启动期只用内置91条）');
+    }, delayMs);
+  }
+
+  /** 回前台恢复后台挂起的空闲加载（与 AdBlocker 缓存错峰：本源延后 4 秒） */
+  resumeIdleLoad(): void {
+    if (!this.idlePendingBackground || this.loaded || this.initPromise ||
+      this.idleTimer >= 0) {
+      return;
+    }
+    this.idlePendingBackground = false;
+    logInfo('[启动耗时] FilterSource 回前台，空闲加载重新排程4秒');
+    this.armIdleLoad(4000, 0);
   }
 
   /** r751：确保已加载（并发共用同一任务；无 context 时直接返回） */
@@ -105,6 +140,7 @@ export class FilterSourceStore {
     if (this.loaded) {
       return Promise.resolve();
     }
+    this.idlePendingBackground = false;
     if (this.idleTimer >= 0) {
       clearTimeout(this.idleTimer);
       this.idleTimer = -1;
@@ -181,6 +217,12 @@ export class FilterSourceStore {
         if (!parsed.ok) {
           throw new Error(parsed.err);
         }
+        // Batch 优化第一轮：worker 结果回传（20 万条规则字符串跨线程
+        // 反序列化）刚占完主线程，先让出一帧再做映射/提交/引擎重建，
+        // 避免几段同步活连成一帧长卡。
+        await new Promise<void>((resolve: () => void) => {
+          setTimeout(resolve, 0);
+        });
         this.slimUrls = new Set<string>(
           parsed.sources.filter((x) => x.domainsDerivable).map((x) => x.url));
         sources = parsed.sources.map((x: ParsedFilterSource): FilterSource => {

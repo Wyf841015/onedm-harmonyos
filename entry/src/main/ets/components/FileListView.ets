@@ -5,6 +5,7 @@
  * 只读下载目录、不改下载引擎；删除文件时若对应下载任务，一并删任务记录。
  */
 import promptAction from '@ohos.promptAction';
+import fs from '@ohos.file.fs';
 import pasteboard from '@ohos.pasteboard';
 import display from '@ohos.display';
 import common from '@ohos.app.ability.common';
@@ -23,10 +24,12 @@ import { TabScrollers, TabBarScrollHideTracker } from '../services/TabScrollers'
 import { GlassDialog } from '../components/GlassDialog';
 import { FileLister, ListedFile, FileKind, FileKindCounts } from '../utils/FileLister';
 import { DownloadEngine } from '../services/DownloadEngine';
-import { MediaHelper } from '../services/MediaHelper';
+import { MediaHelper, SavePickerItem } from '../services/MediaHelper';
 import { SettingsStore } from '../services/SettingsStore';
 import { formatSize, maskUrlPassword } from '../utils/UrlUtils';
 import { logInfo, logWarn } from '../utils/Logger';
+import { UiActivity } from '../utils/UiActivity';
+import { calcMenuWidth } from '../utils/MenuWidth';
 import { FileThumbnail } from './FileThumbnail';
 import { ThumbKind } from '../services/ThumbnailService';
 
@@ -120,7 +123,7 @@ export struct FileListView {
    * 同令牌 ULTRA_THIN（内容区渲染属真机待验，不预断）；选中配色按用户
    * 定版黑底白字（#000000 / #FFFFFF），未选保持组件默认 */
   @State filterSegmentOptions: SegmentButtonOptions = SegmentButtonOptions.capsule({
-    buttons: [{ text: '全部(0)' }, { text: '视频(0)' }, { text: '照片(0)' }, { text: '音频(0)' }],
+    buttons: [{ text: '全部(0)' }, { text: '视频(0)' }, { text: '照片(0)' }, { text: '音频(0)' }, { text: '其他(0)' }],
     fontSize: 14,
     selectedFontSize: 14,
     selectedBackgroundColor: '#000000',
@@ -204,6 +207,11 @@ export struct FileListView {
   @State configUrl: string = '';
   /** r751：下拉刷新态（Refresh 组件绑定，刷新落定后复位） */
   @State pulling: boolean = false;
+  /** r791 官方 Swiper 真分页：5 档独立页/独立 Scroller */
+  @State segPageW: number = 0;
+  private segSwiper: SwiperController = new SwiperController();
+  private segScrollers: Scroller[] = [new Scroller(), new Scroller(), new Scroller(),
+    new Scroller(), new Scroller()];
 
   aboutToAppear(): void {
     this.filter = this.initialFilter;
@@ -275,6 +283,9 @@ export struct FileListView {
     if (key === 'audio') {
       return 3;
     }
+    if (key === 'other') {
+      return 4;
+    }
     return 0;
   }
 
@@ -288,6 +299,9 @@ export struct FileListView {
     if (index === 3) {
       return 'audio';
     }
+    if (index === 4) {
+      return 'other';
+    }
     return 'all';
   }
 
@@ -295,7 +309,7 @@ export struct FileListView {
    * 与 MainTabs onHomeBarCountsChanged 同法；文案未变不写） */
   private syncFilterSegmentTexts(): void {
     const counts: FileKindCounts = this.kindCounts();
-    const texts: string[] = [`全部(${counts.all})`, `视频(${counts.video})`, `照片(${counts.photo})`, `音频(${counts.audio})`];
+    const texts: string[] = [`全部(${counts.all})`, `视频(${counts.video})`, `照片(${counts.photo})`, `音频(${counts.audio})`, `其他(${counts.other})`];
     for (let i = 0; i < texts.length && i < this.filterSegmentOptions.buttons.length; i++) {
       if (this.filterSegmentOptions.buttons[i].text !== texts[i]) {
         this.filterSegmentOptions.buttons[i].text = texts[i];
@@ -306,8 +320,32 @@ export struct FileListView {
   /** r406：点按分段 → 落 filter（筛选行为与原 chip 逐字一致：只改 this.filter；
    * 可见集变化后把弹窗计数桥的总量刷新一遍） */
   private onFilterSegmentClicked(index: number): void {
+    if (!this.multiSelect && index !== FileListView.filterIndexOf(this.filter)) {
+      this.segSwiper.changeIndex(index);
+      return;
+    }
+    this.applyFilterIndex(index);
+  }
+
+  private applyFilterIndex(index: number): void {
     this.filter = FileListView.filterKeyAt(index);
+    this.filterSegmentIndexes = [index];
     this.onVisibleSetChanged();
+    if (this.barTopInset > 0) {
+      AppStorage.setOrCreate<string>('filesFilterKind', this.filter);
+    }
+  }
+
+  private onSegGestureSwipe(event: SwiperAnimationEvent): void {
+    const w: number = this.segPageW > 0 ? this.segPageW : 360;
+    AppStorage.setOrCreate<boolean>('filesSegmentDragActive', true);
+    AppStorage.setOrCreate<number>('filesSegmentDragDx',
+      Math.max(-1, Math.min(1, -event.currentOffset / w)));
+  }
+
+  private onSegSwiperSettled(): void {
+    AppStorage.setOrCreate<boolean>('filesSegmentDragActive', false);
+    AppStorage.setOrCreate<number>('filesSegmentDragDx', 0);
   }
 
   /** r751：可见集变化（筛选/搜索）后收尾——选中集裁剪到可见集（被筛掉的
@@ -361,8 +399,19 @@ export struct FileListView {
       return;
     }
     if (this.barFilterKind !== this.filter) {
-      this.filter = this.barFilterKind;
-      this.onVisibleSetChanged();
+      const idx: number = FileListView.filterIndexOf(this.barFilterKind);
+      if (!this.multiSelect) {
+        // r798 先落 filter 再 changeIndex：Swiper 受控 index 与目标
+        // 一致，动画不被旧 index 拉回、onChange 不达也不丢切页
+        // （文件页分段拖动松手不切页真机实证）
+        this.filter = this.barFilterKind;
+        this.filterSegmentIndexes = [idx];
+        this.onVisibleSetChanged();
+        this.segSwiper.changeIndex(idx);
+      } else {
+        this.filter = this.barFilterKind;
+        this.onVisibleSetChanged();
+      }
     }
   }
 
@@ -387,6 +436,9 @@ export struct FileListView {
     if (AppStorage.get<number>('filesCountAudio') !== counts.audio) {
       AppStorage.setOrCreate<number>('filesCountAudio', counts.audio);
     }
+    if (AppStorage.get<number>('filesCountOther') !== counts.other) {
+      AppStorage.setOrCreate<number>('filesCountOther', counts.other);
+    }
   }
 
   /** r406：多选态变化 → 操作条弹窗开/关（进多选先刷新计数再开，
@@ -402,7 +454,7 @@ export struct FileListView {
    * suppressed 传入 */
   private onBarScrollFeed(): void {
     if (this.barTopInset > 0) {
-      this.barScrollHide.feed(TabScrollers.files.currentOffset().yOffset, this.multiSelect);
+      this.barScrollHide.feed(TabScrollers.files.currentOffset().yOffset, this.multiSelect, TabScrollers.files.isAtEnd());
     }
   }
 
@@ -653,7 +705,7 @@ export struct FileListView {
       if (area === undefined || area.h <= 0) {
         continue;
       }
-      if (area.y < hi && area.y + area.h > lo) {
+      if (area.y + area.h / 2 >= lo && area.y + area.h / 2 <= hi) { // r802 行中心扫过才选
         this.dragSelVisited.add(f.path);
         this.setFileSelected(f.path, this.dragSelSelect);
       }
@@ -1118,6 +1170,7 @@ export struct FileListView {
     this.detailsController?.close();
     this.detailsController = new CustomDialogController({
       builder: GlassDialog({
+        showCancel: false, // r778：纯菜单/单选/信息窗无取消钮，点空白/返回/侧滑关闭
         contentBuilder: () => {
           this.detailsDialogContent();
         },
@@ -1130,7 +1183,7 @@ export struct FileListView {
       keyboardAvoidMode: KeyboardAvoidMode.NONE,
       openAnimation: { duration: 0 },
       closeAnimation: { duration: 0 },
-      autoCancel: true,
+      autoCancel: true, // r778：点空白关闭
       customStyle: false,
       backgroundColor: Color.Transparent,
       cornerRadius: 24,
@@ -1145,7 +1198,7 @@ export struct FileListView {
   private detailsDialogContent() {
     if (this.detailsFile) {
     Column({ space: 12 }) {
-      Text('详细信息').fontSize(18).fontWeight(FontWeight.Bold).fontColor(Theme.text())
+      Text('详细信息').fontSize(18).fontWeight(FontWeight.Bold).fontColor(Theme.text()).width('100%').textAlign(TextAlign.Start)
       Column({ space: 8 }) {
         Text(`文件名：${this.detailsFile!.name}`).fontSize(15).fontColor(Theme.text())
         Text(`文件大小：${formatSize(this.detailsFile!.size)}`).fontSize(15).fontColor(Theme.text())
@@ -1159,7 +1212,7 @@ export struct FileListView {
       Row() {
         // r751：「复制路径」换「复制链接」，且仅有原始链接时出现
         if (this.sourceUrlOf(this.detailsFile!).length > 0) {
-          Button('复制链接').border({ width: 1, color: Theme.controlBorder() }).padding({ left: 18, right: 18 }).height(40).borderRadius(20).fontSize(15)
+          Button('复制链接').border({ width: 1, color: Theme.controlBorder() }).padding({ left: 18, right: 18 }).height(48).borderRadius(24).fontSize(15)
             .systemMaterial(Theme.material()).backgroundColor(Theme.glass()).fontColor('#007AFF').backgroundBlurStyle(BlurStyle.Thin)
             .onClick(() => {
               this.copyLink(this.detailsFile!);
@@ -1189,8 +1242,7 @@ export struct FileListView {
   }
 
   /** r270：菜单弹出位置——左对齐卡片左缘、贴卡片下方；下方放不下改贴卡片上方；钳住不超屏 */
-  private menuOffsetFor(area: ItemArea, menuH: number): MenuOffset {
-    const MENU_W: number = 240;
+  private menuOffsetFor(area: ItemArea, menuH: number, MENU_W: number): MenuOffset { // r781：宽按文字自适应
     const GAP: number = 8;
     let sw: number = 366;
     let sh: number = 1000;
@@ -1228,13 +1280,19 @@ export struct FileListView {
   private openMenu(file: ListedFile): void {
     this.menuFile = file;
     this.menuController?.close();
-    // r270：弹窗位置——左对齐卡片左缘、贴卡片下方（照奇妙下载）；拿不到卡片位置时退回居中
-    // 全部窗口居中：文件菜单不再锚点定位
-    const alignment: DialogAlignment = DialogAlignment.Center;
-    const offset: Offset = { dx: 0, dy: 0 };
+    const area: ItemArea | undefined = this.fileItemAreas.get(file.path);
+    const alignment: DialogAlignment = area ? DialogAlignment.TopStart : DialogAlignment.Center;
+    const labels: string[] = ['多选', '详细信息', '下载', '删除'];
+    if (this.sourceUrlOf(file).length > 0) {
+      labels.push('复制链接');
+    }
+    const menuW: number = calcMenuWidth(labels, false); // r781
+    const off: MenuOffset = area ? this.menuOffsetFor(area, this.fileMenuHeight(), menuW) : { dx: 0, dy: 0 };
+    const offset: Offset = { dx: off.dx, dy: off.dy };
     this.menuController = new CustomDialogController({
       builder: GlassDialog({
-        alignStart: false,
+        showCancel: false, // r778：纯菜单/单选/信息窗无取消钮，点空白/返回/侧滑关闭
+        alignStart: true,
         contentBuilder: () => {
           this.menuContent();
         },
@@ -1248,10 +1306,10 @@ export struct FileListView {
       openAnimation: { duration: 0 },
       closeAnimation: { duration: 0 },
       offset: offset,
-      autoCancel: true,
+      autoCancel: true, // r778：点空白关闭
       // r278：显式给窗口宽 240（= 内容卡宽）。SDK 文档：customStyle:false 且未设
       // 宽高时窗口宽按栅格自适应（约 334），卡片右边会挂一块空玻璃；设了宽按宽渲染。
-      width: 240,
+      width: menuW, // r781：按文字自适应宽
       // r277：customStyle 必须为 false，系统背板（沉浸光感）才会渲染；r275 改
       // true 后菜单全透明。位置靠 alignStart + menuOffsetFor 的 topInsetVp 补偿。
       customStyle: false,
@@ -1266,53 +1324,49 @@ export struct FileListView {
   @Builder
   private menuContent() {
     if (this.menuFile) {
-    Column() {
-      Button('多选').width('100%').height(48).fontSize(16).fontColor(Theme.text())
-        .backgroundColor(Color.Transparent).onClick(() => {
+    Column({ space: 0 }) {
+      Button('多选').width('100%').height(42).fontSize(16).fontColor(Theme.text())
+        .backgroundColor(Color.Transparent).borderRadius(0).border({ width: { bottom: 0.5 }, color: 'rgba(128,128,128,0.18)' }).onClick(() => {
           this.menuController?.close();
           this.multiSelect = true;
           this.toggleSelect(this.menuFile!.path);
         })
-      Divider().strokeWidth(0.5).color('rgba(128,128,128,0.18)').margin({ left: 24, right: 24 })
-      Button('详细信息').width('100%').height(48).fontSize(16).fontColor(Theme.text())
-        .backgroundColor(Color.Transparent).onClick(() => {
+            Button('详细信息').width('100%').height(42).fontSize(16).fontColor(Theme.text())
+        .backgroundColor(Color.Transparent).borderRadius(0).border({ width: { bottom: 0.5 }, color: 'rgba(128,128,128,0.18)' }).onClick(() => {
           this.menuController?.close();
           // r343：与首页长按菜单同逻辑——一击直达文件详情弹窗。此前文件页签下先
           // push 'FileDetails' 中转列表页、要再长按一次点第二次「详细信息」才到
           // 真详情（用户报障），故去掉 tapMode 分支，两处入口统一走 openDetailsDialog。
           this.openDetailsDialog(this.menuFile!);
         })
-      Divider().strokeWidth(0.5).color('rgba(128,128,128,0.18)').margin({ left: 24, right: 24 })
-      // r751：「复制路径」换「复制链接」，仅有原始链接时出现（菜单高仍按
+            // r751：「复制路径」换「复制链接」，仅有原始链接时出现（菜单高仍按
       // 5 项估算，少一项时贴卡位置略保守）
       if (this.sourceUrlOf(this.menuFile!).length > 0) {
-        Button('复制链接').width('100%').height(48).fontSize(16).fontColor(Theme.text())
-          .backgroundColor(Color.Transparent).onClick(() => {
+        Button('复制链接').width('100%').height(42).fontSize(16).fontColor(Theme.text())
+          .backgroundColor(Color.Transparent).borderRadius(0).border({ width: { bottom: 0.5 }, color: 'rgba(128,128,128,0.18)' }).onClick(() => {
             this.menuController?.close();
             this.copyLink(this.menuFile!);
           })
-        Divider().strokeWidth(0.5).color('rgba(128,128,128,0.18)').margin({ left: 24, right: 24 })
-      }
-      Button('下载').width('100%').height(48).fontSize(16).fontColor(Theme.text())
-        .backgroundColor(Color.Transparent).onClick(() => {
+              }
+      Button('下载').width('100%').height(42).fontSize(16).fontColor(Theme.text())
+        .backgroundColor(Color.Transparent).borderRadius(0).border({ width: { bottom: 0.5 }, color: 'rgba(128,128,128,0.18)' }).onClick(() => {
           this.menuController?.close();
           this.openDownloadConfig(this.menuFile!);
         })
-      Divider().strokeWidth(0.5).color('rgba(128,128,128,0.18)').margin({ left: 24, right: 24 })
-      // r335：第五项「删除」（用户指定，加在「下载」下面）：样式照首页长按菜单
+            // r335：第五项「删除」（用户指定，加在「下载」下面）：样式照首页长按菜单
       // 「删除任务」一项——宽 100%、高 48、字号 16、透明底。r337：字色改红
       // Color.Red（用户 22:33 定，与删除确认弹窗的删除钮同款红；r335 的黑字口径
       // 作废）。点击关菜单后把选中集合设为仅该
       // 文件、走现有多选删除确认入口 openDeleteSelectedConfirm → deleteSelected
       // 全流程（任务文件引擎删 + 相册同步、散文件回收站/删除 + 相册同步，确认弹窗
       // 即 r333 的取消/删除双按钮款）；长按菜单只在非多选时弹出，不会冲掉进行中的多选。
-      Button('删除').width('100%').height(48).fontSize(16).fontColor(Color.Red)
-        .backgroundColor(Color.Transparent).onClick(() => {
+      Button('删除').width('100%').height(42).fontSize(16).fontColor(Color.Red)
+        .backgroundColor(Color.Transparent).borderRadius(0).border({ width: { bottom: 0.5 }, color: 'rgba(128,128,128,0.18)' }).onClick(() => {
           this.menuController?.close();
           // r751：单文件删除走独立待删快照，不覆盖多选集
           this.openDeleteSelectedConfirm([this.menuFile!.path]);
         })
-    }.padding({ top: 8, bottom: 8 }).width(240)
+    }.padding({ top: 6, bottom: 6 }).width('100%')
     }
   }
 
@@ -1331,6 +1385,7 @@ export struct FileListView {
     this.configController?.close();
     this.configController = new CustomDialogController({
       builder: GlassDialog({
+        showCancel: false, // r779：无取消钮，点空白/侧滑取消
         contentBuilder: () => {
           this.downloadConfigContent();
         },
@@ -1343,6 +1398,7 @@ export struct FileListView {
       openAnimation: { duration: 0 },
       closeAnimation: { duration: 0 },
       autoCancel: true,
+      onWillDismiss: (action: DismissDialogAction) => { if (action.reason === DismissReason.PRESS_BACK) { action.dismiss(); } }, // r778：侧滑/返回关闭，点空白不关
       customStyle: false,
       backgroundColor: Color.Transparent,
       cornerRadius: 24,
@@ -1383,14 +1439,14 @@ export struct FileListView {
           Text(FileLister.contentTypeOf(this.configFile!.ext)).fontSize(14).fontColor(Theme.text())
         }
       }.alignItems(HorizontalAlign.Start).width('100%')
-        .padding(12).backgroundColor(Theme.surface()).borderRadius(12)
+        .padding(12).backgroundColor(Theme.rowBg()).borderRadius(16)
       Column({ space: 8 }) {
         Text('下载配置').fontSize(16).fontWeight(FontWeight.Bold).fontColor(Theme.text())
         Row() {
           Text(`分片大小：${SettingsStore.getInstance().aria2MinSplitSizeMB}MB`).fontSize(14).fontColor(Theme.text())
         }
       }.alignItems(HorizontalAlign.Start).width('100%')
-        .padding(12).backgroundColor(Theme.surface()).borderRadius(12)
+        .padding(12).backgroundColor(Theme.rowBg()).borderRadius(16)
       Button('立即下载').width('100%').height(48).borderRadius(24).fontSize(16)
         .backgroundColor('#007AFF').fontColor(Color.White)
         .onClick(() => {
@@ -1459,6 +1515,7 @@ export struct FileListView {
     for (const f of files) {
       records.push({
         utd: MediaHelper.shareUtdOfFileName(f.name),
+        label: MediaHelper.shareLabelOfFileName(f.name),
         uri: MediaHelper.toShareUri(f.path),
         title: f.name
       });
@@ -1480,38 +1537,39 @@ export struct FileListView {
     }
   }
 
-  /** 另存为：逐个用保存选择器另存（每个文件弹一次选择器） */
+  /** 另存为：一次保存选择器选目录批量另存 */
   private async saveAsSelected(): Promise<void> {
     if (this.selectedPaths.length === 0) {
       return;
     }
     const ctx = getContext(this) as common.UIAbilityContext;
-    let done: number = 0;
+    const items: SavePickerItem[] = [];
     for (const p of this.selectedPaths) {
       const f: ListedFile | undefined = this.files.find((x: ListedFile) => x.path === p);
-      if (!f) {
-        continue;
-      }
-      const savedUri: string = await MediaHelper.exportViaSavePicker(ctx, f.path, f.name);
-      if (savedUri.length > 0) {
-        done++;
+      if (f) {
+        items.push({ filePath: f.path, fileName: f.name });
       }
     }
-    promptAction.showToast({ message: done > 0 ? `已另存 ${done} 个文件` : '另存未完成' });
+    const results: boolean[] = await MediaHelper.exportManyViaSavePicker(ctx, items);
+    const done: number = results.filter((r: boolean) => r).length;
+    promptAction.showToast({
+      message: done > 0 ? `已另存 ${done} 个文件` : '另存未完成'
+    });
   }
 
   @Builder
   private deleteSelectedConfirmContent(n: number) {
     Column({ space: 12 }) {
-      Text('删除文件').fontSize(18).fontWeight(FontWeight.Bold).fontColor(Theme.text())
+      Text('删除文件').fontSize(18).fontWeight(FontWeight.Bold).fontColor(Theme.text()).width('100%').textAlign(TextAlign.Start)
       Text(`确定要删除选中的 ${n} 个文件吗？`).fontSize(15).fontColor(Theme.text())
-      Row() {
-        Button('取消').border({ width: 1, color: Theme.controlBorder() }).padding({ left: 18, right: 18 }).height(40).borderRadius(20).fontSize(15)
+      Row({ space: 12 }) {
+        // r783：删除/清空确认类恢复取消钮，与删除等宽；点空白不关、侧滑关
+        Button('取消').border({ width: 1, color: Theme.controlBorder() }).padding({ left: 18, right: 18 }).layoutWeight(1).height(48).borderRadius(24).fontSize(15)
           .systemMaterial(Theme.material()).backgroundColor(Theme.glass()).fontColor(Theme.text()).backgroundBlurStyle(BlurStyle.Thin)
           .onClick(() => {
             this.confirmController?.close();
           })
-        Button('删除').border({ width: 1, color: Theme.controlBorder() }).padding({ left: 18, right: 18 }).height(40).borderRadius(20).fontSize(15)
+        Button('删除').border({ width: 1, color: Theme.controlBorder() }).padding({ left: 18, right: 18 }).layoutWeight(1).height(48).borderRadius(24).fontSize(15)
           .systemMaterial(Theme.material()).backgroundColor(Theme.glass()).fontColor(Color.Red).backgroundBlurStyle(BlurStyle.Thin)
           .onClick(() => {
             const paths: string[] = this.pendingDeletePaths.slice();
@@ -1519,8 +1577,8 @@ export struct FileListView {
             this.confirmController?.close();
             this.deleteSelected(paths, batch);
           })
-      }.width('100%').justifyContent(FlexAlign.SpaceAround)
-    }.padding(16).width('100%')
+      }.width('100%')
+    }.padding(16).width('100%').backgroundColor(Theme.surface()).borderRadius(24) // r802 不透明底防列表透影
   }
 
   /**
@@ -1538,6 +1596,7 @@ export struct FileListView {
     this.confirmController?.close();
     this.confirmController = new CustomDialogController({
       builder: GlassDialog({
+        showCancel: false, // 内容自带取消+删除行
         contentBuilder: () => {
           this.deleteSelectedConfirmContent(n);
         },
@@ -1552,6 +1611,7 @@ export struct FileListView {
       openAnimation: { duration: 0 },
       closeAnimation: { duration: 0 },
       autoCancel: true,
+      onWillDismiss: (action: DismissDialogAction) => { if (action.reason === DismissReason.PRESS_BACK) { action.dismiss(); } }, // r778：侧滑/返回关闭，点空白不关
       customStyle: false,
       backgroundColor: Color.Transparent,
       cornerRadius: 24,
@@ -1606,13 +1666,32 @@ export struct FileListView {
           logWarn(`文件页删除任务失败 path=${p}: ${(e as Error).message || ''}`);
         }
       } else {
-        // 散文件移系统回收站（可恢复）；失败计失败保留，不降级永久删除
+        // 散文件移系统回收站（可恢复）；失败计失败保留，不降级永久删除。
+        // 目标已不存在（临时文件已被清理/外部删除，列表是旧快照）按
+        // 已删除处理并靠下方 refresh 刷新列表，不报错不计失败。
+        let exists: boolean = true;
         try {
-          await fileManagerService.deleteToTrash(MediaHelper.toDocumentUri(p));
-          deleted++;
+          exists = fs.accessSync(p);
         } catch (e) {
-          failed++;
-          logWarn(`文件页移回收站失败 path=${p}: ${(e as Error).message || ''}`);
+          exists = false;
+        }
+        if (!exists) {
+          deleted++;
+          logInfo(`文件页删除目标已不存在，按已删除处理 path=${p}`);
+        } else {
+          try {
+            await fileManagerService.deleteToTrash(MediaHelper.toDocumentUri(p));
+            deleted++;
+          } catch (e) {
+            const msg: string = (e as Error).message || '';
+            if (msg.toLowerCase().includes('no such file')) {
+              deleted++;
+              logInfo(`文件页移回收站时目标已不存在，按已删除处理 path=${p}`);
+            } else {
+              failed++;
+              logWarn(`文件页移回收站失败 path=${p}: ${msg}`);
+            }
+          }
         }
       }
     }
@@ -1650,6 +1729,10 @@ export struct FileListView {
     for (const f of list) {
       // r751：照片/视频走缩略图、音频走类型砖，都不再取系统图标
       if (f.kind === FileKind.PHOTO || f.kind === FileKind.VIDEO || f.kind === FileKind.AUDIO) {
+        continue;
+      }
+      // r782：安装包不取系统图标（.hap 系统返问号文档图标），走 fileTileSymbol 的 install
+      if (MediaHelper.isInstallFile(f.name)) {
         continue;
       }
       utds.add(utdOfFileName(f.name));
@@ -1729,15 +1812,14 @@ export struct FileListView {
     } else if (file.kind === FileKind.AUDIO) {
       // r751：音频改官方音乐符号砖（原 '♫' 文字字形退役）
       this.kindTile($r('sys.symbol.music_note_list'))
-    } else if (this.fileIcons[utdOfFileName(file.name)] !== undefined) {
-      // r282：系统文件图标（按类型取的官方图标）
-      this.sysIconBox(this.fileIcons[utdOfFileName(file.name)])
     } else {
+      // r787：全格式统一 fileTileSymbol——系统 getFileIcon 对 zip 等返问号
+      // 文档图标盖过压缩包符号（截图27571），不再优先系统图标
       Stack() {
         Row().width(56).height(56).borderRadius(12)
           .backgroundColor(Theme.isDark() ? '#262629' : '#E9E9EB')
         // 其他文件用文档图标（r267：'▤' 与 '▣' 同属几何形字符，系统字体缺字形会显示为空框，改用官方 Symbol doc_plaintext_fill；doc_fill 在 API 26 SDK 里不存在）
-        SymbolGlyph($r('sys.symbol.doc_plaintext_fill')).fontSize(22).fontColor([Theme.muted()])
+        SymbolGlyph(MediaHelper.fileTileSymbol(file.name)).fontSize(28).fontColor(['#007AFF'])
       }.width(56).height(56)
     }
   }
@@ -1889,10 +1971,10 @@ export struct FileListView {
   @Builder
   private dragSelStrip() {
     Column()
-      .width(64)
+      .width('100%') // r804 多选整行区域滑动选择（原右缘64太窄）
       .height('100%')
       .backgroundColor(Color.Transparent)
-      .gesture(
+      .priorityGesture(
         GestureGroup(GestureMode.Exclusive,
           TapGesture({ count: 1 })
             .onAction((event: GestureEvent) => {
@@ -1921,6 +2003,160 @@ export struct FileListView {
       )
   }
 
+  /** r789 单档内容页（当前/相邻共用） */
+  @Builder
+  private filePane(kind: string, paneScroller: Scroller, isCurrent: boolean) {
+    Column() {
+  // 文件列表
+  if (this.loading && isCurrent) {
+    // r427：页签形态以栏总高（barTopInset，已含栏内两行）占位，
+    // 文案起始位与 r426（栏高 + 玻璃带实高）逐项等值
+    if (this.barTopInset > 0) {
+      Column().width('100%').height(this.barTopInset)
+    }
+    Text('加载中…').textAlign(TextAlign.Center).layoutWeight(1).fontColor(Theme.text())
+  } else if (FileLister.filter(this.files, kind, this.keyword).length === 0) {
+    if (this.barTopInset > 0) {
+      Column().width('100%').height(this.barTopInset)
+    }
+    Text(this.files.length === 0 ? '还没有文件，去下载点东西吧' : '没有匹配的文件')
+      .textAlign(TextAlign.Center).layoutWeight(1).padding(24).fontColor(Theme.text())
+  } else {
+    // r751：下拉刷新（Refresh 包列表，刷新落定复位 pulling）
+    Refresh({ refreshing: $$this.pulling }) {
+    // r448：列表与拖选条带同 Stack 叠放（条带见 dragSelStrip，
+    // 仅多选态挂载、右对齐覆盖选择圈列）
+    Stack({ alignContent: Alignment.End }) {
+    List({ space: 8, scroller: paneScroller }) {
+      if (this.barTopInset > 0) {
+        // r427：List 顶到组件顶（y=0）钻宿主标题栏之下滚动；首占位
+        // 高 = barTopInset − 8：占位 + List space 8 后首卡顶缘正落
+        // 栏底（barTopInset 已含栏内搜索/分段两行高），与 r426 静止
+        // 几何（旧栏高 + 玻璃带实高）逐项等值
+        ListItem() {
+          Column().width('100%').height(this.barTopInset - 8)
+        }
+      }
+      // r304：key 必须带上选中态与搜索命中态——ForEach 按 key 缓存条目视图，key 只用 path 时
+      // selectedPaths / keyword 变化不会重跑条目构建，全选后卡片的选择圈停在空心（真机录屏证实，
+      // 计数条靠 r287 的分支重建才对得上）；key 随状态变，条目即按新状态重建
+      ForEach(FileLister.filter(this.files, kind, this.keyword), (file: ListedFile) => {
+        ListItem() {
+          Row({ space: 12 }) {
+            this.fileIcon(file)
+            Column({ space: 4 }) {
+              Text(file.name).maxLines(1).textOverflow({ overflow: TextOverflow.Ellipsis })
+                .fontSize(15)
+                .fontColor(this.isMatched(file) ? '#007AFF' : Theme.text())
+              Text(file.folderLabel.length > 0
+                ? `${formatSize(file.size)} · ${file.folderLabel}`
+                : formatSize(file.size)).fontSize(13).fontColor(Theme.muted())
+            }.layoutWeight(1).alignItems(HorizontalAlign.Start)
+            if (this.multiSelect) {
+              this.selectCircle(this.isSelected(file.path))
+            } else {
+              // 文件夹/打开图标（r267：'▣' 在系统字体里缺字形显示为空框，改用官方 Symbol folder_fill）
+              Button() {
+                SymbolGlyph($r('sys.symbol.folder_fill')).fontSize(18).fontColor([Theme.text()])
+              }.border({ width: 1, color: Theme.controlBorder() }).width(40).height(40).borderRadius(20)
+                .systemMaterial(Theme.material()).backgroundColor(Theme.glass()).backgroundBlurStyle(BlurStyle.Thin)
+                .onClick(() => {
+                  // r751：文件夹钮定位所在目录（原误打开文件本身）
+                  this.openFolderOf(file);
+                })
+            }
+          }
+          .padding(12)
+          .backgroundColor(Theme.surface())
+          .borderRadius(12)
+          .onClick(() => {
+            this.onCardTap(file);
+          })
+          .gesture(LongPressGesture({ repeat: false }).onAction(() => {
+            if (!this.multiSelect) {
+              this.openMenu(file);
+            }
+          }))
+          // r270：记卡片屏幕位置，长按菜单贴卡片下方弹出
+          .onAreaChange((oldArea: Area, newArea: Area) => {
+            if (!isCurrent) { return; } // r802 Swiper离屏页不覆盖当前页行坐标，防滑动误选整段
+            this.fileItemAreas.set(file.path, {
+              x: this.areaNum(newArea.globalPosition.x),
+              y: this.areaNum(newArea.globalPosition.y),
+              w: this.areaNum(newArea.width),
+              h: this.areaNum(newArea.height)
+            });
+          })
+        }
+        // r346 建、r348 改圆钮：文件行左滑三钮（分享/详细信息/删除，见
+        // fileSwipeEndActions）——ListItem 原生 .swipeAction（首页 r268
+        // 同款写法），多选时传 {} 不启用
+        .swipeAction(this.multiSelect ? {} : { end: { builder: () => { this.fileSwipeEndActions(file); } } })
+      }, (file: ListedFile) => file.path + '|' + file.size + '|' + file.mtime + '|' + file.folderLabel + '|' +
+        (this.isSelected(file.path) ? '1' : '0') + '|' + (this.isMatched(file) ? '1' : '0'))
+    }.width('100%').height('100%').padding({ left: 16, right: 16, bottom: 0 }) // r807 撤 r802 多选留白：留白上渐变罩读成灰层，与首页恒 0 一致
+    // r404：多选时列表底部留白 = 壳高 58 + 距底 bottomOffset + 间隙 8——
+    // 本页操作条是 Stack 悬浮覆盖（非在流布局），不留白则最后一行滚不到
+    // 壳上方；非多选留白 0、原行为不变
+    // r445：撤掉多选留白（两模式恒 0，与 HomeTab 同步）——审计定案
+    // 同 HomeTab r445 注：留白高过整条栏带、内容到不了栏后方；
+    // 撤后内容可滑到胶囊下羽化，与主底栏压列表行为一致
+    // r347：同 HomeTab，文件列表也开弹性越界（Spring + alwaysEnabled，
+    // 内容不足一屏时也能跟手滑出、松手弹回，照奇妙下载录屏手感）
+    .edgeEffect(EdgeEffect.Spring, { alwaysEnabled: true })
+    // r410：默认焦点钉在列表上——r405 删掉文件页自有标题行后，搜索
+    // TextInput 成了本页第一个可聚焦组件，切到文件页时焦点转移落到
+    // 它头上、输入法自动升起（录屏实证）；列表拿默认焦点后不再自动
+    // 弹，搜索框点按聚焦行为不变
+    .defaultFocus(true)
+    // r448：滑动多选改条带分区模型（推翻 r447 的整表手势仲裁，
+    // 与 HomeTab 同构）——列表滚动交互两态都恢复原生（不再关
+    // enableScrollInteraction、List 本体不再挂 PanGesture），
+    // 拖选改由右缘条带独占（见 dragSelStrip）；条带外拖动一律
+    // 原生滚动，多选与滚动共存。条带内拖选进行中手指停到列表
+    // 上下边缘区时另有边缘自动滚动（见 dragSelAuto* 系列），
+    // 其区界基准是 List 本体区段
+    .onAreaChange((oldArea: Area, newArea: Area) => {
+      if (!isCurrent) { return; }
+      this.dragSelListTop = this.areaNum(newArea.globalPosition.y);
+      this.dragSelListBottom = this.dragSelListTop + this.areaNum(newArea.height);
+    })
+    .onTouch((event: TouchEvent) => {
+      // r447：新触摸 Down 即清 click 守卫（守卫只拦拖选那一次
+      // 触摸收尾的 click，见 dragSelClickGuard 字段注）
+      if (event.type === TouchType.Down) {
+        this.dragSelClickGuard = '';
+      }
+    })
+    // r451：页签栏滚动隐藏——滚动中把当前 offset 喂跟踪器
+    // （判定见 onBarScrollFeed 与 TabBarScrollHideTracker 注）
+    .onScrollStart(() => {
+      UiActivity.noteScrollStart();
+    })
+    .onScrollStop(() => {
+      UiActivity.noteScrollStop();
+    })
+    .onDidScroll(() => {
+      this.onBarScrollFeed();
+    })
+      // r448：拖选条带（仅多选态挂载）——右对齐覆盖选择圈列，
+      // 条带内点按/拖动归条带，条带外仍是列表原生滚动
+      if (this.multiSelect && isCurrent) {
+        this.dragSelStrip()
+      }
+    }.width('100%').height('100%')
+    }.width('100%').layoutWeight(1)
+    .onRefreshing(() => {
+      this.refresh().then(() => {
+        this.pulling = false;
+      }).catch(() => {
+        this.pulling = false;
+      });
+    })
+  }
+    }.width('100%').height('100%')
+  }
+
   build() {
     Stack({ alignContent: Alignment.Bottom }) {
       Column() {
@@ -1936,145 +2172,45 @@ export struct FileListView {
           this.filterPillsRow(false)
         }
 
-        // 文件列表
-        if (this.loading) {
-          // r427：页签形态以栏总高（barTopInset，已含栏内两行）占位，
-          // 文案起始位与 r426（栏高 + 玻璃带实高）逐项等值
-          if (this.barTopInset > 0) {
-            Column().width('100%').height(this.barTopInset)
-          }
-          Text('加载中…').textAlign(TextAlign.Center).layoutWeight(1).fontColor(Theme.text())
-        } else if (this.visibleFiles().length === 0) {
-          if (this.barTopInset > 0) {
-            Column().width('100%').height(this.barTopInset)
-          }
-          Text(this.files.length === 0 ? '还没有文件，去下载点东西吧' : '没有匹配的文件')
-            .textAlign(TextAlign.Center).layoutWeight(1).padding(24).fontColor(Theme.text())
-        } else {
-          // r751：下拉刷新（Refresh 包列表，刷新落定复位 pulling）
-          Refresh({ refreshing: $$this.pulling }) {
-          // r448：列表与拖选条带同 Stack 叠放（条带见 dragSelStrip，
-          // 仅多选态挂载、右对齐覆盖选择圈列）
-          Stack({ alignContent: Alignment.End }) {
-          List({ space: 8, scroller: this.currentScroller() }) {
-            if (this.barTopInset > 0) {
-              // r427：List 顶到组件顶（y=0）钻宿主标题栏之下滚动；首占位
-              // 高 = barTopInset − 8：占位 + List space 8 后首卡顶缘正落
-              // 栏底（barTopInset 已含栏内搜索/分段两行高），与 r426 静止
-              // 几何（旧栏高 + 玻璃带实高）逐项等值
-              ListItem() {
-                Column().width('100%').height(this.barTopInset - 8)
-              }
-            }
-            // r304：key 必须带上选中态与搜索命中态——ForEach 按 key 缓存条目视图，key 只用 path 时
-            // selectedPaths / keyword 变化不会重跑条目构建，全选后卡片的选择圈停在空心（真机录屏证实，
-            // 计数条靠 r287 的分支重建才对得上）；key 随状态变，条目即按新状态重建
-            ForEach(this.visibleFiles(), (file: ListedFile) => {
-              ListItem() {
-                Row({ space: 12 }) {
-                  this.fileIcon(file)
-                  Column({ space: 4 }) {
-                    Text(file.name).maxLines(1).textOverflow({ overflow: TextOverflow.Ellipsis })
-                      .fontSize(15)
-                      .fontColor(this.isMatched(file) ? '#007AFF' : Theme.text())
-                    Text(file.folderLabel.length > 0
-                      ? `${formatSize(file.size)} · ${file.folderLabel}`
-                      : formatSize(file.size)).fontSize(13).fontColor(Theme.muted())
-                  }.layoutWeight(1).alignItems(HorizontalAlign.Start)
-                  if (this.multiSelect) {
-                    this.selectCircle(this.isSelected(file.path))
-                  } else {
-                    // 文件夹/打开图标（r267：'▣' 在系统字体里缺字形显示为空框，改用官方 Symbol folder_fill）
-                    Button() {
-                      SymbolGlyph($r('sys.symbol.folder_fill')).fontSize(18).fontColor([Theme.text()])
-                    }.border({ width: 1, color: Theme.controlBorder() }).width(40).height(40).borderRadius(20)
-                      .systemMaterial(Theme.material()).backgroundColor(Theme.glass()).backgroundBlurStyle(BlurStyle.Thin)
-                      .onClick(() => {
-                        // r751：文件夹钮定位所在目录（原误打开文件本身）
-                        this.openFolderOf(file);
-                      })
-                  }
-                }
-                .padding(12)
-                .backgroundColor(Theme.surface())
-                .borderRadius(12)
-                .onClick(() => {
-                  this.onCardTap(file);
-                })
-                .gesture(LongPressGesture({ repeat: false }).onAction(() => {
-                  if (!this.multiSelect) {
-                    this.openMenu(file);
-                  }
-                }))
-                // r270：记卡片屏幕位置，长按菜单贴卡片下方弹出
-                .onAreaChange((oldArea: Area, newArea: Area) => {
-                  this.fileItemAreas.set(file.path, {
-                    x: this.areaNum(newArea.globalPosition.x),
-                    y: this.areaNum(newArea.globalPosition.y),
-                    w: this.areaNum(newArea.width),
-                    h: this.areaNum(newArea.height)
-                  });
-                })
-              }
-              // r346 建、r348 改圆钮：文件行左滑三钮（分享/详细信息/删除，见
-              // fileSwipeEndActions）——ListItem 原生 .swipeAction（首页 r268
-              // 同款写法），多选时传 {} 不启用
-              .swipeAction(this.multiSelect ? {} : { end: { builder: () => { this.fileSwipeEndActions(file); } } })
-            }, (file: ListedFile) => file.path + '|' + file.size + '|' + file.mtime + '|' + file.folderLabel + '|' +
-              (this.isSelected(file.path) ? '1' : '0') + '|' + (this.isMatched(file) ? '1' : '0'))
-          }.width('100%').height('100%').padding({ left: 16, right: 16, bottom: 0 })
-          // r404：多选时列表底部留白 = 壳高 58 + 距底 bottomOffset + 间隙 8——
-          // 本页操作条是 Stack 悬浮覆盖（非在流布局），不留白则最后一行滚不到
-          // 壳上方；非多选留白 0、原行为不变
-          // r445：撤掉多选留白（两模式恒 0，与 HomeTab 同步）——审计定案
-          // 同 HomeTab r445 注：留白高过整条栏带、内容到不了栏后方；
-          // 撤后内容可滑到胶囊下羽化，与主底栏压列表行为一致
-          // r347：同 HomeTab，文件列表也开弹性越界（Spring + alwaysEnabled，
-          // 内容不足一屏时也能跟手滑出、松手弹回，照奇妙下载录屏手感）
-          .edgeEffect(EdgeEffect.Spring, { alwaysEnabled: true })
-          // r410：默认焦点钉在列表上——r405 删掉文件页自有标题行后，搜索
-          // TextInput 成了本页第一个可聚焦组件，切到文件页时焦点转移落到
-          // 它头上、输入法自动升起（录屏实证）；列表拿默认焦点后不再自动
-          // 弹，搜索框点按聚焦行为不变
-          .defaultFocus(true)
-          // r448：滑动多选改条带分区模型（推翻 r447 的整表手势仲裁，
-          // 与 HomeTab 同构）——列表滚动交互两态都恢复原生（不再关
-          // enableScrollInteraction、List 本体不再挂 PanGesture），
-          // 拖选改由右缘条带独占（见 dragSelStrip）；条带外拖动一律
-          // 原生滚动，多选与滚动共存。条带内拖选进行中手指停到列表
-          // 上下边缘区时另有边缘自动滚动（见 dragSelAuto* 系列），
-          // 其区界基准是 List 本体区段
-          .onAreaChange((oldArea: Area, newArea: Area) => {
-            this.dragSelListTop = this.areaNum(newArea.globalPosition.y);
-            this.dragSelListBottom = this.dragSelListTop + this.areaNum(newArea.height);
-          })
-          .onTouch((event: TouchEvent) => {
-            // r447：新触摸 Down 即清 click 守卫（守卫只拦拖选那一次
-            // 触摸收尾的 click，见 dragSelClickGuard 字段注）
-            if (event.type === TouchType.Down) {
-              this.dragSelClickGuard = '';
-            }
-          })
-          // r451：页签栏滚动隐藏——滚动中把当前 offset 喂跟踪器
-          // （判定见 onBarScrollFeed 与 TabBarScrollHideTracker 注）
-          .onDidScroll(() => {
-            this.onBarScrollFeed();
-          })
-            // r448：拖选条带（仅多选态挂载）——右对齐覆盖选择圈列，
-            // 条带内点按/拖动归条带，条带外仍是列表原生滚动
-            if (this.multiSelect) {
-              this.dragSelStrip()
-            }
-          }.width('100%').height('100%')
-          }.width('100%').layoutWeight(1)
-          .onRefreshing(() => {
-            this.refresh().then(() => {
-              this.pulling = false;
-            }).catch(() => {
-              this.pulling = false;
-            });
-          })
+        // r791 官方 Swiper 真分页（5 档独立内容、系统裁剪吸附）
+        Swiper(this.segSwiper) {
+          Column() {
+            this.filePane(FileListView.filterKeyAt(0), this.currentScroller(),
+              FileListView.filterIndexOf(this.filter) === 0);
+          }.width('100%').height('100%').backgroundColor(Theme.background())
+          Column() {
+            this.filePane(FileListView.filterKeyAt(1), this.segScrollers[1],
+              FileListView.filterIndexOf(this.filter) === 1);
+          }.width('100%').height('100%').backgroundColor(Theme.background())
+          Column() {
+            this.filePane(FileListView.filterKeyAt(2), this.segScrollers[2],
+              FileListView.filterIndexOf(this.filter) === 2);
+          }.width('100%').height('100%').backgroundColor(Theme.background())
+          Column() {
+            this.filePane(FileListView.filterKeyAt(3), this.segScrollers[3],
+              FileListView.filterIndexOf(this.filter) === 3);
+          }.width('100%').height('100%').backgroundColor(Theme.background())
+          Column() {
+            this.filePane(FileListView.filterKeyAt(4), this.segScrollers[4],
+              FileListView.filterIndexOf(this.filter) === 4);
+          }.width('100%').height('100%').backgroundColor(Theme.background())
         }
+        .index(FileListView.filterIndexOf(this.filter))
+        .loop(false).indicator(false).duration(0)
+        .disableSwipe(true) // r801 e6之前：内容不滑动切页，点按分段切换
+        .width('100%').layoutWeight(1)
+        .onChange((index: number) => { this.applyFilterIndex(index); })
+        .onGestureSwipe((index: number, event: SwiperAnimationEvent) => {
+          this.onSegGestureSwipe(event);
+        })
+        .onAnimationEnd(() => { this.onSegSwiperSettled(); })
+        .onAreaChange((oldArea: Area, newArea: Area) => {
+          const w: number = typeof newArea.width === 'number' ? newArea.width : 0;
+          if (w > 0 && Math.abs(w - this.segPageW) > 0.5) {
+            this.segPageW = w;
+          }
+        })
+
       }.width('100%').height('100%')
 
       // r406：页内操作条（r285–r404 的 HdsActionBar + 玻璃壳）整段删除——
@@ -2107,7 +2243,7 @@ export struct FileListView {
         .hitTestBehavior(HitTestMode.Transparent)
         .transition(TransitionEffect.asymmetric(
           TransitionEffect.OPACITY.combine(TransitionEffect.translate({ y: 16 }))
-            .animation({ duration: 200, curve: Curve.EaseOut }),
+            .animation({ duration: 250, curve: Curve.EaseOut }),
           TransitionEffect.OPACITY.animation({ duration: 0 })
         ))
       }

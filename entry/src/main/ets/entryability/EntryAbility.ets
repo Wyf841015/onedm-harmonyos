@@ -40,6 +40,7 @@ import { PublicDownloadDir } from '../services/PublicDownloadDir';
 import { MediaHelper } from '../services/MediaHelper';
 import { DownloadNotifier } from '../services/DownloadNotifier';
 import { logError, logInfo, logWarn, initLogger, redactUrlForLog } from '../utils/Logger';
+import { UiActivity } from '../utils/UiActivity';
 import { CrashRecorder } from '../utils/CrashRecorder';
 import { MountTrace } from '../utils/MountTrace';
 import { MediaConverter } from '../services/MediaConverter';
@@ -410,6 +411,10 @@ export default class EntryAbility extends UIAbility {
   }
 
   onForeground(): void {
+    UiActivity.setForeground(true);
+    // 空闲规则加载在后台挂起的，回前台错峰恢复（缓存 1 秒、规则源 4 秒）
+    AdBlocker.getInstance().resumeIdleCacheLoad();
+    FilterSourceStore.getInstance().resumeIdleLoad();
     // r515：先记前台状态，浏览器上下文通道的“等 WebView 重新挂载”靠它区分前台竞态与真后台
     WebViewFetcher.setAppForeground(true);
     // 回到前台时重新应用沉浸式（主题可能在后台被光感改过）
@@ -433,6 +438,7 @@ export default class EntryAbility extends UIAbility {
   }
 
   onBackground(): void {
+    UiActivity.setForeground(false);
     // r515：记后台状态（同 onForeground 的 r515 注）
     WebViewFetcher.setAppForeground(false);
     // r556：切后台瞬间把宿主 Web 主动再激活一次——系统随后会把它置

@@ -112,7 +112,7 @@ import { Theme } from '../services/Theme';
  * 收起的页签栏互相透叠）。两页（HomeTab / FileListView）的挂载闸门
  * 共用此值；退多选不走延时——宿主即刻撤挂、页签栏恢复动画在空域
  * 里播。延时回调内复查多选态，快速反复进出不留错位状态。 */
-export const MS_BAR_SWAP_DELAY_MS: number = 250;
+export const MS_BAR_SWAP_DELAY_MS: number = 420 // r802 等导航栏收净再挂多选栏防重叠;
 
 /** ComponentContent 的参数（字段名与内容组件的属性一一对应） */
 export interface MsBarParams {

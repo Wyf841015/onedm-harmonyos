@@ -41,7 +41,10 @@ export class Scheduler {
   private initPromise: Promise<void> | null = null;
   private loaded: boolean = false;
   private tasks: ScheduledTask[] = [];
-  private timerId: number = -1;
+  /** Batch 优化第一轮：不再自起 60 秒表，注册进 DownloadEngine 的
+   * 30 秒常驻调度表每隔一拍执行（粒度仍 60 秒）；字段存同一函数
+   * 引用供注销。null = 未注册。 */
+  private poller: (() => void) | null = null;
   /** 正在检查中的标志：setInterval 不等待上一轮，没这个锁会重复建任务重复下载 */
   private checking: boolean = false;
 
@@ -165,22 +168,26 @@ export class Scheduler {
     return this.tasks.slice().sort((a, b) => a.runAt - b.runAt);
   }
 
-  /** 启动轮询：每 60 秒检查一次到期的定时任务（应用在前台时） */
+  /** 启动轮询：每 60 秒检查一次到期的定时任务。Batch 优化第一轮
+   * 改挂 DownloadEngine 常驻调度表（每隔一拍），不再自起定时器；
+   * 首次检查在注册后 30–60 秒内（旧口径恰 60 秒），只会更准时。 */
   startPolling(): void {
-    if (this.timerId >= 0) {
+    if (this.poller) {
       return;
     }
-    this.timerId = setInterval(() => {
+    const poller = (): void => {
       this.checkDue().catch((e: Error) => {
         logWarn(`定时检查失败: ${e.message}`);
       });
-    }, 60000);
+    };
+    this.poller = poller;
+    DownloadEngine.getInstance().registerSchedulePoller(poller);
   }
 
   stopPolling(): void {
-    if (this.timerId >= 0) {
-      clearInterval(this.timerId);
-      this.timerId = -1;
+    if (this.poller) {
+      DownloadEngine.getInstance().unregisterSchedulePoller(this.poller);
+      this.poller = null;
     }
   }
 

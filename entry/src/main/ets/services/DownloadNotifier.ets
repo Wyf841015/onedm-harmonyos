@@ -45,6 +45,8 @@ export class DownloadNotifier {
   /** r592：首次 Invalid parameter 后本会话停发实况窗进度更新（防刷屏）；
    * 长时任务保活/释放走 BackgroundRunner，不受影响。 */
   private liveViewDisabledThisSession: boolean = false;
+  /** r769：实况窗已成功发布过的任务（更新失败时旧实况窗仍在，不退回自有防双条） */
+  private liveViewActiveTasks: Set<string> = new Set<string>();
 
   static getInstance(): DownloadNotifier {
     if (!DownloadNotifier.instance) {
@@ -79,7 +81,7 @@ export class DownloadNotifier {
   /** 下载进度通知（每秒最多更新一次） */
   async notifyProgress(taskId: string, fileName: string, downloaded: number, total: number,
     speed: number = 0, percentOverride: number = -1, segmentText: string = '',
-    stageText: string = '下载中'): Promise<void> {
+    stageText: string = '下载中', forceUpdate: boolean = false): Promise<void> {
     const settings: SettingsStore = SettingsStore.getInstance();
     if (!settings.notificationsEnabled || !settings.showPersistentNotification) {
       return;
@@ -98,7 +100,7 @@ export class DownloadNotifier {
       percent = lastPct;
     }
     // 节流：2 秒一次，或百分比变化 ≥1% 且距上次 ≥500ms（防高频 publish 唤醒面板）
-    if (now - last < 2000 && !(percent - lastPct >= 1 && now - last >= 500)) {
+    if (!forceUpdate && now - last < 2000 && !(percent - lastPct >= 1 && now - last >= 500)) {
       return;
     }
     this.lastUpdate.set(taskId, now);
@@ -112,14 +114,23 @@ export class DownloadNotifier {
       : `${stageText} · ${formatSize(downloaded)}${segText}${speedText}`;
     const sysId: number = BackgroundRunner.notificationId();
     if (sysId > 0) {
-      // 已有应用自有进度通知（保活后开等时序）先撤，避免双条
-      if (this.notificationIds.has(taskId)) {
-        await this.cancel(taskId);
-        this.lastUpdate.set(taskId, now);
-        this.lastPercent.set(taskId, percent);
+      const liveOk: boolean = await this.publishSystemLiveView(
+        sysId, fileName, text, percent, downloaded, total);
+      if (liveOk) {
+        // 实况窗成功才撤自有进度通知，避免双条；cancel 清节流，撤后回填
+        if (this.notificationIds.has(taskId)) {
+          await this.cancel(taskId);
+          this.lastUpdate.set(taskId, now);
+          this.lastPercent.set(taskId, percent);
+        }
+        this.liveViewActiveTasks.add(taskId);
+        return;
       }
-      await this.publishSystemLiveView(sysId, fileName, text, percent, downloaded, total);
-      return;
+      if (this.liveViewActiveTasks.has(taskId)) {
+        return;
+      }
+      // r769：实况窗从未发成功（百分比未知/退避/被系统拒）退回自有进度通知，
+      // 不再通知中心只有长时任务一条；实况窗恢复后上行撤自有防双条
     }
     await this.publish(taskId, fileName, text, true, false, 'openHome', percent);
   }
@@ -216,6 +227,7 @@ export class DownloadNotifier {
     const id: number | undefined = this.notificationIds.get(taskId);
     // 先删发布代次：在途 publish 异步返回后校验不过，不会把已取消的通知再发出来
     this.publishGenerations.delete(taskId);
+    this.liveViewActiveTasks.delete(taskId);
     this.notificationIds.delete(taskId);
     this.lastUpdate.delete(taskId);
     this.lastPercent.delete(taskId);
@@ -283,7 +295,7 @@ export class DownloadNotifier {
   }
 
   private async publishSystemLiveView(sysId: number, title: string, text: string,
-    percent: number, currentBytes: number = -1, totalBytes: number = -1): Promise<void> {
+    percent: number, currentBytes: number = -1, totalBytes: number = -1): Promise<boolean> {
     // r580：真机 Aria2 单文件任务（总量未知 percent=-1、长中文文件名）每轮
     // Invalid parameter 刷屏。参数合法化：标题/文本截断、百分比钳制、
     // 总量未知也给 progress 0（不再传 undefined 字段）；失败按模式降级
@@ -294,10 +306,10 @@ export class DownloadNotifier {
     // 首次失败打字段快照；异常全吞不外抛，与下载链路完全解耦。
     const now: number = Date.now();
     if (this.liveViewDisabledThisSession || now < this.liveViewNextRetryAt) {
-      return;
+      return false;
     }
     if (!Number.isFinite(sysId) || sysId <= 0 || Math.floor(sysId) !== sysId) {
-      return;
+      return false;
     }
     const titleOrFallback: string = title.trim().length > 0 ? title : 'OneDM';
     const textOrFallback: string = text.trim().length > 0 ? text : '下载中';
@@ -319,7 +331,7 @@ export class DownloadNotifier {
     // 实际要求有效进度，百分比未知无合法 payload。此时不发布实况窗
     // 更新（系统长时任务通知本身仍在），总量一已知下轮自动恢复。
     if (!hasPercent) {
-      return;
+      return false;
     }
     for (let mode: number = this.liveViewMode; mode <= 2; mode++) {
       // r591：真机快照 total=-1/pct=0/mode=2 仍 Invalid parameter，而总量
@@ -362,7 +374,7 @@ export class DownloadNotifier {
         }
         this.liveViewFailStreak = 0;
         this.liveViewNextRetryAt = 0;
-        return;
+        return true;
       } catch (e) {
         if (mode === 2) {
           // r590：每轮退避周期首次全模式失败打字段快照，便于定位
@@ -393,6 +405,7 @@ export class DownloadNotifier {
         }
       }
     }
+    return false;
   }
 
   private async publish(taskId: string, title: string, text: string, ongoing: boolean,

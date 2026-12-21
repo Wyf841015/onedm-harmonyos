@@ -9,6 +9,7 @@ import { Theme } from '../services/Theme';
 import { Immersive } from '../services/Immersive';
 import { PageScrollers } from '../services/PageScrollers';
 import { logWarn } from '../utils/Logger';
+import { calcMenuWidth } from '../utils/MenuWidth';
 
 /** 文本/数字编辑弹窗（点行右侧的值打开，输完点保存） */
 @CustomDialog
@@ -31,21 +32,20 @@ struct Aria2EditDialog {
 
   build() {
     Column({ space: 8 }) {
-      Text(this.title).fontSize(18).fontWeight(FontWeight.Bold).fontColor(Theme.text())
+      Text(this.title).fontSize(18).fontWeight(FontWeight.Bold).fontColor(Theme.text()).width('100%').textAlign(TextAlign.Start)
       TextInput({ text: this.local, placeholder: this.value }).height(44).borderRadius(22)
         .padding({ left: 16, right: 16 })
         .type(this.isNumber ? InputType.Number : InputType.Normal)
         .onChange((v: string) => {
           this.local = v;
         })
-      Row({ space: 8 }) {
-        Button('保存').border({ width: 1, color: Theme.controlBorder() }).padding({ left: 18, right: 18 }).height(40).borderRadius(20).fontSize(15)
-          .systemMaterial(Theme.material()).backgroundColor(Theme.glass()).fontColor(Theme.text()).backgroundBlurStyle(BlurStyle.Thin)
+      Row({ space: 12 }) {
+        Button('保存').border({ width: 1, color: Theme.controlBorder() }).layoutWeight(1).height(48).borderRadius(24).fontSize(15)
+          .systemMaterial(Theme.material()).backgroundColor(Theme.glass()).fontColor(Theme.text()).backgroundBlurStyle(BlurStyle.Thin).focusable(false)
           .onClick(() => {
             this.onSave(this.local);
           })
-        // r290：「取消」按钮已按用户要求删除（本页唯一获准改动），取消走点弹窗外/侧滑
-      }
+      }.width('100%')
     }.padding(16).width('100%')
   }
 }
@@ -65,17 +65,19 @@ struct Aria2OptionDialog {
   }
 
   build() {
-    Column({ space: 8 }) {
-      Text(this.title).fontSize(18).fontWeight(FontWeight.Bold).fontColor(Theme.text())
+    Column({ space: 0 }) {
       ForEach(this.items, (item: string) => {
-        Button(item).width('100%').height(44).fontSize(15)
-          .fontColor(item === this.current ? '#007AFF' : Theme.text())
-          .backgroundColor(Color.Transparent)
-          .onClick(() => {
-            this.onPick(item);
-          })
+        Row() {
+          Text(item).fontSize(16).layoutWeight(1).maxLines(1)
+            .fontColor(item === this.current ? '#007AFF' : Theme.text())
+          if (item === this.current) {
+            SymbolGlyph($r('sys.symbol.checkmark')).fontSize(16).fontColor(['#007AFF'])
+          }
+        }.width('100%').height(44).padding({ left: 14, right: 14 }).borderRadius(12)
+        .backgroundColor(item === this.current ? (Theme.isDark() ? 'rgba(10,132,255,0.24)' : 'rgba(0,122,255,0.12)') : Color.Transparent)
+        .onClick(() => { this.onPick(item); })
       })
-    }.padding(16).width('100%')
+    }.padding(6).width('100%')
   }
 }
 
@@ -100,6 +102,7 @@ export struct Aria2Settings {
 
   private editController: CustomDialogController | null = null;
   private optionController: CustomDialogController | null = null;
+  private allocAnchor: number[] = []; // r780
 
   aboutToAppear(): void {
     const s: SettingsStore = SettingsStore.getInstance();
@@ -166,6 +169,7 @@ export struct Aria2Settings {
       openAnimation: { duration: 0 },
       closeAnimation: { duration: 0 },
       autoCancel: true,
+      onWillDismiss: (action: DismissDialogAction) => { if (action.reason === DismissReason.PRESS_BACK) { action.dismiss(); } }, // r778：侧滑/返回关闭，点空白不关
       customStyle: false,
       backgroundColor: Color.Transparent,
       cornerRadius: 24,
@@ -197,6 +201,7 @@ export struct Aria2Settings {
       openAnimation: { duration: 0 },
       closeAnimation: { duration: 0 },
       autoCancel: true,
+      onWillDismiss: (action: DismissDialogAction) => { if (action.reason === DismissReason.PRESS_BACK) { action.dismiss(); } }, // r778：侧滑/返回关闭，点空白不关
       customStyle: false,
       backgroundColor: Color.Transparent,
       cornerRadius: 24,
@@ -209,6 +214,9 @@ export struct Aria2Settings {
 
   /** 文件预分配方式：点开单选（none / prealloc / falloc） */
   private editFileAllocation(): void {
+    const a: number[] = this.allocAnchor;
+    const anchored: boolean = a.length === 4;
+    const menuW: number = calcMenuWidth(['none', 'prealloc', 'falloc'], true); // r781：按文字自适应宽
     this.optionController = new CustomDialogController({
       builder: Aria2OptionDialog({
         title: '文件预分配方式',
@@ -221,16 +229,16 @@ export struct Aria2Settings {
         },
         onDismiss: () => {}
       }),
-      alignment: DialogAlignment.Center,
-      // 弹窗位置固定：不随键盘起落避让位移（开始嗅探收键盘后不跳变）
+      alignment: anchored ? DialogAlignment.TopStart : DialogAlignment.Center,
+      offset: anchored ? { dx: Math.max(8, a[0] + a[2] - menuW), dy: a[1] + a[3] + 8 - this.topInsetVp } : { dx: 0, dy: 0 },
       keyboardAvoidMode: KeyboardAvoidMode.NONE,
       openAnimation: { duration: 0 },
       closeAnimation: { duration: 0 },
-      autoCancel: true,
+      autoCancel: true, // r778：纯菜单/单选无取消钮，点空白关闭
       customStyle: false,
       backgroundColor: Color.Transparent,
-      cornerRadius: 24,
-      width: '92%',
+      cornerRadius: 16,
+      width: menuW, // r781：按文字自适应宽
       maskColor: 'rgba(0, 0, 0, 0.22)',
       systemMaterial: Theme.materialOrFallback()
     });
@@ -320,7 +328,7 @@ export struct Aria2Settings {
             });
           })
         }.padding(12).backgroundColor(Theme.surface()).borderRadius(8).alignItems(HorizontalAlign.Start)
-      }.padding({ left: 16, right: 16, bottom: Immersive.navBarHeightVp }).backgroundColor(Theme.background())
+      }.padding({ left: 16, right: 16, bottom: Immersive.navBarHeightVp + 24 }).backgroundColor(Theme.background())
     }.width('100%').height('100%').backgroundColor(Theme.background())
   }
 
@@ -335,6 +343,11 @@ export struct Aria2Settings {
         Text('›').fontSize(20).fontColor(Theme.muted())
       }.padding({ top: 6, bottom: 6 }).onClick(() => {
         onTap();
+      }).onAreaChange((oldArea: Area, newArea: Area) => {
+        if (label === '文件预分配方式') {
+          const pos: Position | undefined = newArea.globalPosition;
+          if (pos) { this.allocAnchor = [Number(pos.x) || 0, Number(pos.y) || 0, Number(newArea.width) || 0, Number(newArea.height) || 0]; }
+        }
       })
       Divider().strokeWidth(0.5).color('rgba(128,128,128,0.18)')
     }

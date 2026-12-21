@@ -17,6 +17,7 @@ import {
   FilterMatch, ResourceType
 } from './FilterEngine';
 import { logInfo, logWarn } from '../utils/Logger';
+import { UiActivity } from '../utils/UiActivity';
 
 /** 内置拦截域名（广告/追踪服务常见域名，子域名也命中） */
 const BUILTIN_BLOCKED_DOMAINS: string[] = [
@@ -110,6 +111,8 @@ export class AdBlocker {
   private pendingFingerprint: string = '';
   /** 编译缓存加载任务（只跑一次；大规则集重编前先等它，避免缓存未到先重编+落盘、缓存到了再解析一遍的双份重活） */
   private cacheLoadPromise: Promise<void> | null = null;
+  /** 编译缓存空闲加载到点时在后台：挂起标记，回前台重新排程 */
+  private cacheIdlePendingBackground: boolean = false;
   /** save 串行尾：并发 save 依次落盘，不互相覆盖 */
   private saveTail: Promise<void> = Promise.resolve();
   /** 编译缓存格式版本（FilterEngineSnapshot 行格式变更时递增） */
@@ -138,12 +141,33 @@ export class AdBlocker {
     this.rebuildEngine();
     // 编译缓存空闲加载：启动期不解析 24MB 缓存；大规则集 rebuild
     // 提前发生时由 ensureCacheLoad 立即启动并等待（见 rebuildEngine）。
+    // Batch 优化第一轮：与 FilterSource 空闲加载（30 秒）错峰到
+    // 20 秒——Batch 0 实测两者同刻触发叠加抢主线程出 severe 掉帧；
+    // 到点用户正在滑动同样延后 5 秒重试（最多 12 次）。
+    this.armIdleCacheLoad(20000, 0);
+    logInfo(`AdBlocker 初始化完成，内置规则 ${BUILTIN_BLOCKED_DOMAINS.length} 条，自定义 ${this.customBlockedDomains.length} 条`);
+  }
+
+  /** 空闲加载编译缓存的定时臂：滑动中延后重试，语义同 FilterSourceStore.armIdleLoad */
+  private armIdleCacheLoad(delayMs: number, deferCount: number): void {
     setTimeout(() => {
+      if (this.cacheLoadPromise) {
+        return;
+      }
+      if (!UiActivity.isForeground()) {
+        this.cacheIdlePendingBackground = true;
+        logInfo('[启动耗时] AdBlocker 编译缓存空闲加载在后台挂起，回前台再加载');
+        return;
+      }
+      if (deferCount < 12 && UiActivity.isInteracting()) {
+        logInfo(`[启动耗时] AdBlocker 编译缓存空闲加载避让滑动，延后5秒（第${deferCount + 1}次）`);
+        this.armIdleCacheLoad(5000, deferCount + 1);
+        return;
+      }
       this.ensureCacheLoad().catch((e: Error) => {
         logWarn(`AdBlocker 编译缓存加载异常，走正常编译: ${e.message}`);
       });
-    }, 30000);
-    logInfo(`AdBlocker 初始化完成，内置规则 ${BUILTIN_BLOCKED_DOMAINS.length} 条，自定义 ${this.customBlockedDomains.length} 条`);
+    }, delayMs);
   }
 
   /**
@@ -350,8 +374,19 @@ export class AdBlocker {
       `bytes=${writtenBytes} fp=${fp} elapsedMs=${Date.now() - startedAt}`);
   }
 
+  /** 回前台恢复后台挂起的编译缓存空闲加载（与 FilterSource 错峰：本缓存延后 1 秒） */
+  resumeIdleCacheLoad(): void {
+    if (!this.cacheIdlePendingBackground || this.cacheLoadPromise) {
+      return;
+    }
+    this.cacheIdlePendingBackground = false;
+    logInfo('[启动耗时] AdBlocker 回前台，编译缓存空闲加载重新排程1秒');
+    this.armIdleCacheLoad(1000, 0);
+  }
+
   /** 启动（或复用）编译缓存加载；filesDir 未就绪时不缓存任务、直接返回。 */
   private ensureCacheLoad(): Promise<void> {
+    this.cacheIdlePendingBackground = false;
     if (this.cacheLoadPromise) {
       return this.cacheLoadPromise;
     }
@@ -370,7 +405,12 @@ export class AdBlocker {
       return;
     }
     const startedAt: number = Date.now();
-    let text: string = '';
+    // Batch 优化第一轮：分片流式解码+增量拆行。旧口径整文件读完后
+    // decodeToString(24MB)+split('\n') 是两段连在一起的同步长活，
+    // 与滑动重合即掉帧（Batch 0 实测）；现每 512KB 解码拆行后让出
+    // 主线程，单段同步活压到帧预算内。stream:true 保证多字节字符
+    // 跨片不截断（华为 @ohos.util TextDecoder 官方流式解码口径）。
+    const lines: string[] = [];
     try {
       const st: fs.Stat = await fs.stat(path);
       if (!st.isFile() || st.size <= 0 || st.size > 64 * 1024 * 1024) {
@@ -379,20 +419,33 @@ export class AdBlocker {
       }
       const file: fs.File = await fs.open(path, fs.OpenMode.READ_ONLY);
       try {
-        const buffer: ArrayBuffer = new ArrayBuffer(st.size);
-        const view: Uint8Array = new Uint8Array(buffer);
+        const decoder: util.TextDecoder = new util.TextDecoder();
+        let pending: string = '';
         let read: number = 0;
         while (read < st.size) {
-          const chunkSize: number = Math.min(1024 * 1024, st.size - read);
+          const chunkSize: number = Math.min(512 * 1024, st.size - read);
           const chunk: ArrayBuffer = new ArrayBuffer(chunkSize);
           const n: number = await fs.read(file.fd, chunk, { offset: read });
           if (n <= 0) {
             throw new Error(`缓存短读 已读 ${read}/${st.size}`);
           }
-          view.set(new Uint8Array(chunk, 0, n), read);
           read += n;
+          pending += decoder.decodeToString(new Uint8Array(chunk, 0, n),
+            { stream: read < st.size });
+          const parts: string[] = pending.split('\n');
+          pending = parts.pop() ?? '';
+          for (const part of parts) {
+            lines.push(part);
+          }
+          if (read < st.size) {
+            await new Promise<void>((resolve: () => void) => {
+              setTimeout(resolve, 0);
+            });
+          }
         }
-        text = new util.TextDecoder().decodeToString(view);
+        if (pending.length > 0) {
+          lines.push(pending);
+        }
       } finally {
         await fs.close(file);
       }
@@ -402,14 +455,13 @@ export class AdBlocker {
         `(${(e as Error).message})，走正常编译后落盘`);
       return;
     }
-    const headerEnd: number = text.indexOf('\n');
-    if (headerEnd <= 0) {
+    if (lines.length === 0 || lines[0].length === 0) {
       logWarn('AdBlocker 编译缓存未命中：文件头缺失，弃用重编');
       return;
     }
     let header: Record<string, Object>;
     try {
-      header = JSON.parse(text.substring(0, headerEnd)) as Record<string, Object>;
+      header = JSON.parse(lines[0]) as Record<string, Object>;
     } catch (e) {
       logWarn('AdBlocker 编译缓存未命中：文件头缺失，弃用重编');
       return;
@@ -426,8 +478,8 @@ export class AdBlocker {
     }
     const versionAtStart: number = this.buildVersion;
     const engine: FilterEngine = new FilterEngine();
-    const lines: string[] = text.substring(headerEnd + 1).split('\n');
-    let i: number = 0;
+    // lines[0] 是头行 JSON，规则行从 1 起（增量拆行时已含头行）
+    let i: number = 1;
     while (i < lines.length) {
       const sliceStart: number = Date.now();
       const batch: NetworkFilter[] = [];

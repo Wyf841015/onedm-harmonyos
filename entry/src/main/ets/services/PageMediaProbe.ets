@@ -15,6 +15,7 @@ import {
 import { QualityFetchResult, QualityOption, QualityProbe } from './QualityProbe';
 import { DEFAULT_USER_AGENT, SettingsStore } from './SettingsStore';
 import { ShareParser } from './ShareParser';
+import { SiteSettings, SiteSettingsStore } from './SiteSettingsStore';
 import { SniffRuleManager } from './SniffRuleManager';
 import { TempDirs } from './TempDirs';
 
@@ -37,6 +38,11 @@ const PAGE_EXTENSIONS: string[] = [
 ];
 const MEDIA_EXTENSIONS: string[] = ['mp4', 'webm', 'mov', 'm4v', 'flv', 'm3u8', 'mpd'];
 const AUDIO_EXTENSIONS: string[] = ['mp3', 'm4a', 'aac', 'ogg', 'oga', 'opus', 'wav', 'flac', 'weba'];
+const IMAGE_EXTENSIONS: string[] = ['jpg', 'jpeg', 'png', 'gif', 'webp', 'avif', 'bmp'];
+const ARCHIVE_EXTENSIONS: string[] = ['zip', 'rar', '7z', 'tar', 'gz', 'bz2', 'xz', 'tgz', 'iso'];
+const INSTALLER_EXTENSIONS: string[] = ['apk', 'hap', 'app', 'exe', 'dmg', 'msi', 'pkg', 'deb', 'rpm'];
+const IMAGE_LIMIT: number = 12;
+const FILE_LIMIT: number = 12;
 const VIDEO_META: string[] = [
   'og:video', 'og:video:url', 'og:video:secure_url', 'twitter:player:stream',
   'og:audio', 'og:audio:url', 'og:audio:secure_url'
@@ -120,6 +126,8 @@ export class PageMediaCandidate {
   isHls: boolean = false;
   isDash: boolean = false;
   isAudio: boolean = false;
+  /** video/audio/image/archive/installer，空串按扩展名推断 */
+  kind: string = '';
   durationSec: number = 0;
   title: string = '';
   referer: string = '';
@@ -129,6 +137,8 @@ export class PageMediaCandidate {
   qualityKey: string = '';
   mainVideo: boolean = false;
   probeInvalid: boolean = false;
+  /** 大小为接口精确值（PikPak detail），弹窗不再后台复探 */
+  sizeExact: boolean = false;
   defaultQualityKind: string = '';
 }
 
@@ -157,6 +167,17 @@ class ScanContext {
   scanningMainDefinitions: boolean = false;
   xhamsterDeciphered: number = 0;
   xhamsterMp4: number = 0;
+  ogImageWidth: number = 0;
+  ogImageHeight: number = 0;
+  assetImages: number = 0;
+  assetFiles: number = 0;
+}
+
+class PageAssetImgHit {
+  url: string = '';
+  w: number = 0;
+  h: number = 0;
+  alt: string = '';
 }
 
 class IndexedCandidate {
@@ -713,6 +734,12 @@ export class PageMediaProbe {
       existing.mainVideo = existing.mainVideo || candidate.mainVideo;
       existing.isHls = existing.isHls || candidate.isHls;
       existing.isDash = existing.isDash || candidate.isDash;
+      if (existing.kind.length === 0 && candidate.kind.length > 0) {
+        existing.kind = candidate.kind;
+      }
+      if (existing.title.length === 0 && candidate.title.length > 0) {
+        existing.title = candidate.title;
+      }
       if (candidate.format.length > 0 &&
         (existing.format.length === 0 || candidate.isHls || candidate.isDash)) {
         existing.format = candidate.format;
@@ -768,10 +795,20 @@ export class PageMediaProbe {
       candidate.url = masterUrl;
       candidate.qualityKey = option.key;
     }
-    candidate.bandwidth = option.bandwidth;
-    candidate.width = option.width;
-    candidate.height = option.height;
-    candidate.estimatedBytes = option.estimatedBytes;
+    // 档位无 RESOLUTION 时 option 宽高为 0，不得覆盖已探到的尺寸
+    // （通用嗅探视频元素高度/分片探测），否则标签退回「未知画质」
+    if (option.bandwidth > 0) {
+      candidate.bandwidth = option.bandwidth;
+    }
+    if (option.width > 0) {
+      candidate.width = option.width;
+    }
+    if (option.height > 0) {
+      candidate.height = option.height;
+    }
+    if (option.estimatedBytes > 0) {
+      candidate.estimatedBytes = option.estimatedBytes;
+    }
   }
 
   static attachMediaTitles(html: string, ctx: ScanContext): void {
@@ -935,7 +972,7 @@ export class PageMediaProbe {
     let maxHeight: number = 0;
     let maxHeightIndex: number = -1;
     for (let i: number = 0; i < candidates.length; i++) {
-      if (candidates[i].height > maxHeight) {
+      if (!PageMediaProbe.isNonMedia(candidates[i]) && candidates[i].height > maxHeight) {
         maxHeight = candidates[i].height;
         maxHeightIndex = i;
       }
@@ -950,7 +987,10 @@ export class PageMediaProbe {
       const candidate: PageMediaCandidate = candidates[i];
       const option: QualityOption = new QualityOption();
       option.key = `${i}`;
-      if (candidate.isAudio) {
+      const kind: string = PageMediaProbe.kindOf(candidate);
+      if (kind === 'image' || kind === 'archive' || kind === 'installer') {
+        option.groupKey = `${kind}-${i}`;
+      } else if (candidate.isAudio) {
         option.groupKey = `audio-${i}`;
       } else if ((urlCounts.get(candidate.url) ?? 0) > 1) {
         option.groupKey = `same-url-${candidate.url}`;
@@ -964,8 +1004,16 @@ export class PageMediaProbe {
       option.height = candidate.height;
       option.estimatedBytes = candidate.estimatedBytes;
       const formatLabel: string = candidate.isHls ? 'HLS' : candidate.isDash ? 'DASH' :
-        candidate.format.length > 0 ? candidate.format.toUpperCase() : 'MP4';
-      if (candidate.width > 0 && candidate.height > 0) {
+        candidate.format.length > 0 ? candidate.format.toUpperCase() :
+        kind === 'image' ? 'JPG' : 'MP4';
+      if (kind === 'image' || kind === 'archive' || kind === 'installer') {
+        const kindLabel: string = kind === 'image' ? '图片' :
+          kind === 'archive' ? '压缩包' : '安装包';
+        const nameLabel: string = candidate.fileName.length > 0 ? candidate.fileName :
+          candidate.title;
+        option.label = nameLabel.length > 0 ? `${kindLabel} · ${nameLabel}` :
+          `${kindLabel} · ${formatLabel}`;
+      } else if (candidate.width > 0 && candidate.height > 0) {
         option.label = `${candidate.width}×${candidate.height} · ${formatLabel}`;
       } else if (candidate.height > 0) {
         option.label = `${candidate.height}p · ${formatLabel}`;
@@ -977,7 +1025,14 @@ export class PageMediaProbe {
         option.label = `未知画质 · ${formatLabel}`;
       }
       const parts: string[] = [];
-      if (candidate.isAudio) {
+      if (kind === 'image' || kind === 'archive' || kind === 'installer') {
+        parts.push(formatLabel);
+        if (candidate.width > 0 && candidate.height > 0) {
+          parts.push(`${candidate.width}×${candidate.height}`);
+        }
+        parts.push(candidate.estimatedBytes > 0 ?
+          `约 ${formatSize(candidate.estimatedBytes)}` : '大小待下载时确认');
+      } else if (candidate.isAudio) {
         parts.push(`音频 · ${formatLabel}`);
         const audioBitrate: number = 128000;
         if (candidate.durationSec > 0) {
@@ -1005,14 +1060,15 @@ export class PageMediaProbe {
       } else if (candidate.estimatedBytes > 0) {
         parts.push(`约 ${formatSize(candidate.estimatedBytes)}`);
       }
-      if (candidate.bandwidth > 0) {
+      if (!PageMediaProbe.isNonMedia(candidate) && candidate.bandwidth > 0) {
         if (candidate.bandwidth >= 1000000) {
           parts.push(`${(candidate.bandwidth / 1000000).toFixed(1)} Mbps`);
         } else {
           parts.push(`${Math.round(candidate.bandwidth / 1000)} kbps`);
         }
       }
-      if (!candidate.isAudio && candidate.estimatedBytes <= 0 && candidate.bandwidth <= 0) {
+      if (!candidate.isAudio && !PageMediaProbe.isNonMedia(candidate) &&
+        candidate.estimatedBytes <= 0 && candidate.bandwidth <= 0) {
         let estimatedMbps: number = 0;
         if (candidate.height >= 2160) {
           estimatedMbps = 16;
@@ -1037,14 +1093,102 @@ export class PageMediaProbe {
           parts.push('大小待下载时确认');
         }
       }
-      // 单档不误标「最高画质」于未知/唯一档位（HomeTab 归一化同口径）
-      if (i === maxHeightIndex && candidates.length > 1) {
+      // 单档/未知画质不误标「最高画质」；图片等非媒体不计入档位数
+      const mediaCount: number = candidates.filter(
+        (c: PageMediaCandidate): boolean => !PageMediaProbe.isNonMedia(c) && !c.isAudio).length;
+      if (i === maxHeightIndex && mediaCount > 1 && maxHeight > 0) {
         parts.push('最高画质');
       }
       option.subLabel = parts.join(' · ');
       options.push(option);
     }
     return options;
+  }
+
+  /** 分组组装：媒体在前、图片、压缩包/安装包在后，各组限量防挤占 */
+  static assembleCandidates(candidates: PageMediaCandidate[]): PageMediaCandidate[] {
+    const media: PageMediaCandidate[] = [];
+    const images: PageMediaCandidate[] = [];
+    const files: PageMediaCandidate[] = [];
+    for (let i: number = 0; i < candidates.length; i++) {
+      const kind: string = PageMediaProbe.kindOf(candidates[i]);
+      if (kind === 'image') {
+        images.push(candidates[i]);
+      } else if (kind === 'archive' || kind === 'installer') {
+        files.push(candidates[i]);
+      } else {
+        media.push(candidates[i]);
+      }
+    }
+    return PageMediaProbe.sorted(media).slice(0, CANDIDATE_LIMIT)
+      .concat(images.slice(0, IMAGE_LIMIT))
+      .concat(files.slice(0, FILE_LIMIT));
+  }
+
+  private static mergeKey(candidate: PageMediaCandidate): string {
+    const url: string = candidate.url.split('#')[0];
+    if (candidate.isHls || candidate.isDash) {
+      return `stream|${url}|${candidate.qualityKey}|${candidate.isAudio ? 'a' : 'v'}`;
+    }
+    return `${PageMediaProbe.kindOf(candidate)}|${url}`;
+  }
+
+  /** 两阶段候选合并去重（直链按类型+URL，自适应流按清单+档位+音轨组） */
+  static mergeResults(first: PageMediaResult | null,
+    second: PageMediaResult): PageMediaResult {
+    if (first === null || first.candidates.length === 0) {
+      return second;
+    }
+    const merged: PageMediaResult = new PageMediaResult();
+    merged.title = second.title.length > 0 ? second.title : first.title;
+    merged.noteText = second.noteText.length > 0 ? second.noteText : first.noteText;
+    merged.pageUrl = second.pageUrl.length > 0 ? second.pageUrl : first.pageUrl;
+    merged.directMedia = second.directMedia || first.directMedia;
+    const byKey: Map<string, PageMediaCandidate> = new Map<string, PageMediaCandidate>();
+    const all: PageMediaCandidate[] = first.candidates.concat(second.candidates);
+    for (let i: number = 0; i < all.length; i++) {
+      const item: PageMediaCandidate = all[i];
+      const key: string = PageMediaProbe.mergeKey(item);
+      const existing: PageMediaCandidate | undefined = byKey.get(key);
+      if (existing === undefined) {
+        byKey.set(key, item);
+        continue;
+      }
+      if (existing.height === 0 && item.height > 0) {
+        existing.height = item.height;
+      }
+      if (existing.width === 0 && item.width > 0) {
+        existing.width = item.width;
+      }
+      if (existing.bandwidth === 0 && item.bandwidth > 0) {
+        existing.bandwidth = item.bandwidth;
+      }
+      if (existing.estimatedBytes === 0 && item.estimatedBytes > 0) {
+        existing.estimatedBytes = item.estimatedBytes;
+      }
+      if (existing.title.length === 0 && item.title.length > 0) {
+        existing.title = item.title;
+      }
+      if (existing.fileName.length === 0 && item.fileName.length > 0) {
+        existing.fileName = item.fileName;
+      }
+      if (existing.cookies.length === 0 && item.cookies.length > 0) {
+        existing.cookies = item.cookies;
+      }
+      if (existing.referer.length === 0 && item.referer.length > 0) {
+        existing.referer = item.referer;
+      }
+      existing.mainVideo = existing.mainVideo || item.mainVideo;
+    }
+    const list: PageMediaCandidate[] = [];
+    byKey.forEach((value: PageMediaCandidate) => {
+      list.push(value);
+    });
+    merged.candidates = PageMediaProbe.assembleCandidates(list);
+    merged.options = PageMediaProbe.buildOptions(merged.candidates);
+    logInfo(`[${TAG}] 两阶段候选合并 first=${first.candidates.length} ` +
+      `second=${second.candidates.length} merged=${merged.candidates.length}`);
+    return merged;
   }
 
   static decodeTitle(text: string): string {
@@ -1079,8 +1223,30 @@ export class PageMediaProbe {
     if (cipherLength === 0) {
       throw new Error('Insufficient HLS cipher data');
     }
-    const keyBuffer: ArrayBuffer = await HttpClient.fetchArrayBuffer(keyUri, headers);
     const expectedKeyLength: number = method === 'AES-128' ? 16 : 32;
+    let keyBuffer: ArrayBuffer;
+    try {
+      keyBuffer = await HttpClient.fetchArrayBuffer(keyUri, headers);
+    } catch (e) {
+      // 分片走回退拿到、密钥仍走系统栈会被同一 CDN Internal error 挡下
+      // （18mh 实证链）：密钥先走下载同引擎 aria2，再 uTLS 落文件回退。
+      logWarn(`[${TAG}] HLS 密钥系统栈拉取失败，改 aria2 回退 host=${hostnameOf(keyUri)} ` +
+        `err=${e instanceof Error ? e.message : 'unknown'}`);
+      let keyBytes: Uint8Array;
+      try {
+        keyBytes = await PageMediaProbe.fetchProbeBytesViaAria2(keyUri, headers,
+          expectedKeyLength);
+        logInfo(`[${TAG}] HLS 密钥 aria2 回退成功 host=${hostnameOf(keyUri)} bytes=${keyBytes.length}`);
+      } catch (eAria2) {
+        logWarn(`[${TAG}] HLS 密钥 aria2 回退失败 host=${hostnameOf(keyUri)} ` +
+          `err=${eAria2 instanceof Error ? eAria2.message : 'unknown'}，落 uTLS 回退`);
+        keyBytes = await PageMediaProbe.fetchProbeBytesViaUtls(keyUri, headers,
+          expectedKeyLength);
+        logInfo(`[${TAG}] HLS 密钥 uTLS 回退成功 host=${hostnameOf(keyUri)} bytes=${keyBytes.length}`);
+      }
+      keyBuffer = keyBytes.buffer.slice(keyBytes.byteOffset,
+        keyBytes.byteOffset + keyBytes.byteLength) as ArrayBuffer;
+    }
     if (keyBuffer.byteLength !== expectedKeyLength) {
       throw new Error('Invalid HLS key length');
     }
@@ -1309,7 +1475,7 @@ export class PageMediaProbe {
 
   private static async expandHlsCandidates(candidates: PageMediaCandidate[], ctx: ScanContext,
     cookies: string, stats: PageMediaHlsStats): Promise<PageMediaCandidate[]> {
-    const concurrency: number = 2;
+    const concurrency: number = 4;
     const limit: number = 8;
     const masterIndexes: number[] = [];
     const groups: PageMediaCandidate[][] = [];
@@ -1517,11 +1683,18 @@ export class PageMediaProbe {
               `${candidate.width}x${candidate.height}` : 'unknown';
             logInfo(`[PageMediaProbe] HLS 尺寸探测 host=${hostnameOf(candidate.url)} result=${result} source=${source}`);
           }
-          if (!(candidate.estimatedBytes > 0)) {
-            const estimated: number = QualityProbe.estimateHlsBytesFromText(playlist,
-              candidate.bandwidth, candidate.height);
-            if (estimated > 0) {
-              candidate.estimatedBytes = estimated;
+          {
+            // r785：分片实测采样校准优先于码率估算（峰值码率可高估数倍）
+            const sampled: number = await QualityProbe.sampleHlsBytes(playlist,
+              candidate.url, headers);
+            if (sampled > 0) {
+              candidate.estimatedBytes = sampled;
+            } else if (!(candidate.estimatedBytes > 0)) {
+              const estimated: number = QualityProbe.estimateHlsBytesFromText(playlist,
+                candidate.bandwidth, candidate.height);
+              if (estimated > 0) {
+                candidate.estimatedBytes = estimated;
+              }
             }
           }
           return [candidate];
@@ -1535,6 +1708,10 @@ export class PageMediaProbe {
         candidate.referer = pageUrl;
         candidate.cookies = effectiveCookies;
         stats.addReason('single_option');
+        if (candidate.height === 0) {
+          await PageMediaProbe.probeHlsVariantDimensions(candidate, options[0], playlist,
+            headers);
+        }
         return [candidate];
       }
       const expanded: PageMediaCandidate[] = [];
@@ -1555,6 +1732,10 @@ export class PageMediaProbe {
         item.cookies = effectiveCookies;
         item.headersJson = candidate.headersJson;
         item.contentType = candidate.contentType;
+        if (item.height === 0 && candidate.height > 0) {
+          item.width = candidate.width;
+          item.height = candidate.height;
+        }
         expanded.push(item);
       }
       if (expanded.length < 2) {
@@ -1570,6 +1751,36 @@ export class PageMediaProbe {
         stats.addFailure('unknown_error');
       }
       return [candidate];
+    }
+  }
+
+  /** 单档 HLS 无 RESOLUTION：拉变体清单后探首分片尺寸回填宽高 */
+  private static async probeHlsVariantDimensions(candidate: PageMediaCandidate,
+    option: QualityOption, masterPlaylist: string,
+    headers: Record<string, string>): Promise<void> {
+    try {
+      let text: string = masterPlaylist;
+      const variantUrl: string = candidate.qualityKey.length > 0 &&
+        /^https?:\/\//i.test(candidate.qualityKey) ? candidate.qualityKey :
+        candidate.url;
+      if (!/#EXTINF\s*:/im.test(text) && variantUrl.length > 0) {
+        const fetched: QualityFetchResult =
+          await QualityProbe.fetchOptions(variantUrl, false, headers);
+        text = fetched.playlistText.trim();
+      }
+      if (/#EXTINF\s*:/im.test(text)) {
+        const source: string =
+          await PageMediaProbe.probeMediaPlaylistDimensions(candidate, text, headers);
+        const result: string = candidate.width > 0 && candidate.height > 0 ?
+          `${candidate.width}x${candidate.height}` : 'unknown';
+        logInfo(`[PageMediaProbe] HLS 尺寸探测 host=${hostnameOf(candidate.url)} ` +
+          `result=${result} source=${source} single_option=true`);
+      }
+      if (candidate.height === 0) {
+        PageMediaProbe.inferHeightFromUrl(candidate);
+      }
+    } catch (e) {
+      // 探不到保持未知，不挡候选
     }
   }
 
@@ -1745,8 +1956,9 @@ export class PageMediaProbe {
     const stats: PageMediaHlsStats = new PageMediaHlsStats();
     logInfo(`[${TAG}] 读取页面 ${redactUrlForLog(url)}`);
     const cookies: string = PageMediaProbe.readCookies(url);
-    const ua: string = SettingsStore.getInstance().getEffectiveUserAgent(false) ||
-      DEFAULT_USER_AGENT;
+    // 会话一致性：静态探针与浏览器/嗅探宿主同口径 UA（站点 UA/桌面模式优先），
+    // Cookie 走 WebCookieManager.fetchCookieSync（同 profile 共享，不搬运）。
+    const ua: string = PageMediaProbe.sessionUserAgent(url);
     const headers: Record<string, string> = {};
     headers['Referer'] = url;
     headers['Accept'] = 'text/html,application/xhtml+xml';
@@ -1780,6 +1992,7 @@ export class PageMediaProbe {
     PageMediaProbe.scanDefinitions(capped, ctx);
     PageMediaProbe.scanMeta(capped, ctx);
     PageMediaProbe.scanText(capped, ctx);
+    PageMediaProbe.scanPageAssets(capped, ctx);
     PageMediaProbe.scanXhamsterSources(capped, ctx);
     const durationMatch: RegExpExecArray | null =
       /"(?:durationSec|duration_seconds|duration)"\s*:\s*(\d+(?:\.\d+)?)/.exec(capped);
@@ -1799,9 +2012,14 @@ export class PageMediaProbe {
     await PageMediaProbe.scanEpornerXhr(capped, ctx, ua, cookies);
     result.title = PageMediaProbe.extractTitle(capped, ctx.ogTitle, url);
     const filtered: PageMediaCandidate[] = PageMediaProbe.filterCandidates(ctx);
-    if (filtered.length === 1 && filtered[0].height === 0 && ctx.pageHeight > 0) {
-      filtered[0].width = ctx.pageWidth > 0 ? ctx.pageWidth : filtered[0].width;
-      filtered[0].height = ctx.pageHeight;
+    // og:video 宽高回填：只有一个视频候选时（图片/文件混排不计）任意高度生效，
+    // 此前要求候选总数=1，混排图片时 meta 尺寸被丢弃退回「未知画质」
+    const metaVideos: PageMediaCandidate[] = filtered.filter(
+      (c: PageMediaCandidate): boolean => !PageMediaProbe.isNonMedia(c) && !c.isAudio);
+    if (metaVideos.length === 1 && metaVideos[0].height === 0 && ctx.pageHeight > 0) {
+      metaVideos[0].width = ctx.pageWidth > 0 ? ctx.pageWidth : metaVideos[0].width;
+      metaVideos[0].height = ctx.pageHeight;
+      logInfo(`[${TAG}] meta 尺寸回填 ${metaVideos[0].width}x${metaVideos[0].height}`);
     }
     const youPornExpanded: PageMediaCandidate[] =
       await PageMediaProbe.expandYouPornCandidates(filtered, ctx, ua, cookies);
@@ -1820,7 +2038,7 @@ export class PageMediaProbe {
     await PageMediaProbe.probeCandidates(result.candidates);
     result.candidates = PageMediaProbe.filterSmallCandidates(result.candidates, ctx);
     result.candidates = PageMediaProbe.filterUnknownHeightCandidates(result.candidates, ctx);
-    result.candidates = PageMediaProbe.sorted(result.candidates).slice(0, CANDIDATE_LIMIT);
+    result.candidates = PageMediaProbe.assembleCandidates(result.candidates);
     for (let i: number = 0; i < result.candidates.length; i++) {
       const item: PageMediaCandidate = result.candidates[i];
       if (item.isAudio && item.durationSec <= 0 && ctx.pageDurationSec > 0) {
@@ -1893,17 +2111,19 @@ export class PageMediaProbe {
     for (let i: number = 0; i < result.candidates.length; i++) {
       topHeight = Math.max(topHeight, result.candidates[i].height);
     }
-    if (result.candidates.length === 1 && result.candidates[0].isHls &&
-      result.candidates[0].height === 0 && maxVideoHeight >= 1080) {
-      result.candidates[0].width = maxVideoWidth;
-      result.candidates[0].height = maxVideoHeight;
+    const videoCandidates: PageMediaCandidate[] = result.candidates.filter(
+      (c: PageMediaCandidate): boolean => !PageMediaProbe.isNonMedia(c) && !c.isAudio);
+    if (videoCandidates.length === 1 && videoCandidates[0].height === 0 &&
+      maxVideoHeight > 0) {
+      videoCandidates[0].width = maxVideoWidth;
+      videoCandidates[0].height = maxVideoHeight;
       logInfo(`[${TAG}] r688 hint applied width=${maxVideoWidth} height=${maxVideoHeight}`);
     } else if (maxVideoHeight > 0) {
       logInfo(`[${TAG}] r688 hint not applied topHeight=${topHeight} maxVideoHeight=${maxVideoHeight}`);
     }
     result.candidates = PageMediaProbe.filterSmallCandidates(result.candidates, ctx);
     result.candidates = PageMediaProbe.filterUnknownHeightCandidates(result.candidates, ctx);
-    result.candidates = PageMediaProbe.sorted(result.candidates).slice(0, CANDIDATE_LIMIT);
+    result.candidates = PageMediaProbe.assembleCandidates(result.candidates);
     for (let i: number = 0; i < result.candidates.length; i++) {
       const item: PageMediaCandidate = result.candidates[i];
       if (item.isAudio && item.durationSec <= 0 && ctx.pageDurationSec > 0) {
@@ -1941,12 +2161,175 @@ export class PageMediaProbe {
         await HttpClient.fetchRange(url, 0, probeLimit - 1, headers);
       return new Uint8Array(buffer, 0, Math.min(buffer.byteLength, probeLimit));
     } catch (e) {
-      const info = await HttpClient.probe(url, headers);
-      if (!(info.totalSize > 0 && info.totalSize <= fallbackLimit)) {
-        throw new Error('HLS probe fallback size unknown or too large');
+      // 带 auth_key 的分片 CDN 对系统 http 栈偶发 Internal error（HEAD/Range
+      // 全灭，真机 18mh 实证；curl 各种请求头/HTTP 版本对照全 206，拒绝的是
+      // 客户端 TLS 指纹而非请求头）：先走下载同引擎 aria2 拉首分片（OpenSSL
+      // 指纹与正式下载一致，18jav 分片下载实证能过），失败再 Accept 变体/
+      // uTLS/整段拉取。
+      try {
+        const viaAria2: Uint8Array =
+          await PageMediaProbe.fetchProbeBytesViaAria2(url, headers, probeLimit);
+        logInfo(`[${TAG}] HLS 分片探测 aria2 回退成功 host=${hostnameOf(url)} bytes=${viaAria2.length}`);
+        return viaAria2;
+      } catch (eAria2) {
+        logWarn(`[${TAG}] HLS 分片探测 aria2 回退失败 host=${hostnameOf(url)} ` +
+          `err=${eAria2 instanceof Error ? eAria2.message : 'unknown'}，落 Accept 变体`);
       }
-      const buffer: ArrayBuffer = await HttpClient.fetchArrayBuffer(url, headers);
-      return new Uint8Array(buffer, 0, Math.min(buffer.byteLength, fallbackLimit));
+      const altHeaders: Record<string, string> = {};
+      for (const key of Object.keys(headers)) {
+        altHeaders[key] = headers[key];
+      }
+      altHeaders['Accept'] = '*/*';
+      try {
+        const buffer: ArrayBuffer =
+          await HttpClient.fetchRange(url, 0, probeLimit - 1, altHeaders);
+        logInfo(`[${TAG}] HLS 分片探测 Accept 变体成功 host=${hostnameOf(url)}`);
+        return new Uint8Array(buffer, 0, Math.min(buffer.byteLength, probeLimit));
+      } catch (e2) {
+        logWarn(`[${TAG}] HLS 分片探测 Accept 变体失败 host=${hostnameOf(url)} ` +
+          `err=${e2 instanceof Error ? e2.message : 'unknown'}，落 uTLS 回退`);
+      }
+      try {
+        const viaUtls: Uint8Array =
+          await PageMediaProbe.fetchProbeBytesViaUtls(url, headers, probeLimit);
+        logInfo(`[${TAG}] HLS 分片探测 uTLS 回退成功 host=${hostnameOf(url)} bytes=${viaUtls.length}`);
+        return viaUtls;
+      } catch (e3) {
+        logWarn(`[${TAG}] HLS 分片探测 uTLS 回退失败 host=${hostnameOf(url)} ` +
+          `err=${e3 instanceof Error ? e3.message : 'unknown'}，落整段拉取`);
+      }
+      // 整段拉取不再先 HEAD 探大小（同一 CDN HEAD 必 Internal error，
+      // 探大小先行会短路整段回退）：直接拉取、截断到 fallbackLimit。
+      try {
+        const buffer: ArrayBuffer = await HttpClient.fetchArrayBuffer(url, altHeaders);
+        logInfo(`[${TAG}] HLS 分片探测整段拉取成功 host=${hostnameOf(url)} bytes=${buffer.byteLength}`);
+        return new Uint8Array(buffer, 0, Math.min(buffer.byteLength, fallbackLimit));
+      } catch (e4) {
+        logWarn(`[${TAG}] HLS 分片探测整段拉取失败 host=${hostnameOf(url)} ` +
+          `err=${e4 instanceof Error ? e4.message : 'unknown'}`);
+        throw new Error(e4 instanceof Error ? e4.message : 'HLS probe whole fetch failed');
+      }
+    }
+  }
+
+  /**
+   * 下载同引擎 aria2 拉首 limit 字节（分片/密钥探测回退）：系统 http 栈与
+   * uTLS 指纹被 CDN 断开（18mh：Internal error/EOF）时，aria2 的 OpenSSL
+   * 指纹与正式 HLS 分片下载一致、能过。单连接保前缀连续，进度到 limit
+   * 即取消、读临时文件头部；8 秒封顶不拖嗅探，临时文件与控制文件必删。
+   */
+  private static async fetchProbeBytesViaAria2(url: string,
+    headers: Record<string, string>, limit: number): Promise<Uint8Array> {
+    const tmpPath: string = TempDirs.probeTempPath('hls-probe-aria2');
+    if (tmpPath.length === 0) {
+      throw new Error('aria2 probe temp path unavailable');
+    }
+    const cancelKey: string =
+      `hls-probe-${Date.now()}-${Math.floor(Math.random() * 1000000)}`;
+    try {
+      const bridge: typeof import('./Aria2Bridge') = await import('./Aria2Bridge');
+      let reached: boolean = false;
+      const timerId: number = setTimeout((): void => {
+        bridge.cancelDownload(cancelKey);
+      }, 8000);
+      try {
+        await bridge.download(url, tmpPath, headers, '',
+          (completed: number, total: number): void => {
+            void total;
+            if (!reached && completed >= limit) {
+              reached = true;
+              bridge.cancelDownload(cancelKey);
+            }
+          }, cancelKey, undefined, undefined, undefined, true, undefined, true);
+      } catch (e) {
+        // 达到 limit 主动取消/超时取消后文件已有前缀可读；真失败且无数据才抛
+        if (!bridge.isAria2Cancelled(e)) {
+          throw e instanceof Error ? e : new Error(`${e}`);
+        }
+      } finally {
+        clearTimeout(timerId);
+      }
+      const size: number = fs.statSync(tmpPath).size;
+      const capped: number = Math.min(size, limit);
+      if (capped <= 0) {
+        throw new Error('aria2 probe empty file');
+      }
+      const buffer: ArrayBuffer = new ArrayBuffer(capped);
+      const file: fs.File = fs.openSync(tmpPath, fs.OpenMode.READ_ONLY);
+      let read: number = 0;
+      try {
+        read = fs.readSync(file.fd, buffer, { offset: 0, length: capped });
+      } finally {
+        fs.closeSync(file);
+      }
+      if (read <= 0) {
+        throw new Error('aria2 probe empty read');
+      }
+      return new Uint8Array(buffer, 0, read);
+    } finally {
+      try {
+        fs.unlinkSync(tmpPath);
+      } catch (e) {
+        // 临时文件清理失败不挡探测结果
+      }
+      try {
+        fs.unlinkSync(`${tmpPath}.aria2`);
+      } catch (e) {
+        // 控制文件可能不存在
+      }
+    }
+  }
+
+  /** uTLS 指纹落文件读首 limit 字节（分片探测回退，身份头与下载同口径） */
+  private static async fetchProbeBytesViaUtls(url: string,
+    headers: Record<string, string>, limit: number): Promise<Uint8Array> {
+    const tmpPath: string = TempDirs.probeTempPath('hls-probe');
+    if (tmpPath.length === 0) {
+      throw new Error('uTLS probe temp path unavailable');
+    }
+    try {
+      const bridge: typeof import('./UtlsProbeBridge') =
+        await import('./UtlsProbeBridge');
+      const result: string = await bridge.utlsFetchToFileText(url,
+        headers['Referer'] ?? '', headers['Cookie'] ?? '',
+        headers['User-Agent'] ?? DEFAULT_USER_AGENT, tmpPath);
+      let status: number = 0;
+      let error: string = '';
+      const lines: string[] = result.split(/\r?\n/);
+      for (let i: number = 0; i < lines.length; i++) {
+        const line: string = lines[i].trim();
+        if (line.startsWith('STATUS:')) {
+          status = parseInt(line.substring('STATUS:'.length).trim(), 10);
+        } else if (line.startsWith('ERROR:')) {
+          error = line.substring('ERROR:'.length).trim();
+        }
+      }
+      if (error.length > 0 || !(status >= 200 && status < 300)) {
+        throw new Error(`uTLS probe HTTP ${status} ${error}`);
+      }
+      const size: number = fs.statSync(tmpPath).size;
+      const capped: number = Math.min(size, limit);
+      if (capped <= 0) {
+        throw new Error('uTLS probe empty file');
+      }
+      const buffer: ArrayBuffer = new ArrayBuffer(capped);
+      const file: fs.File = fs.openSync(tmpPath, fs.OpenMode.READ_ONLY);
+      let read: number = 0;
+      try {
+        read = fs.readSync(file.fd, buffer, { offset: 0, length: capped });
+      } finally {
+        fs.closeSync(file);
+      }
+      if (read <= 0) {
+        throw new Error('uTLS probe empty read');
+      }
+      return new Uint8Array(buffer, 0, read);
+    } finally {
+      try {
+        fs.unlinkSync(tmpPath);
+      } catch (e) {
+        // 临时文件清理失败不挡探测结果
+      }
     }
   }
 
@@ -1983,7 +2366,7 @@ export class PageMediaProbe {
     }
     if (hasMainNonAd) {
       for (let i: number = ctx.items.length - 1; i >= 0; i--) {
-        if (!ctx.items[i].mainVideo) {
+        if (!ctx.items[i].mainVideo && !PageMediaProbe.isNonMedia(ctx.items[i])) {
           ctx.byUrl.delete(ctx.items[i].url);
           ctx.items.splice(i, 1);
           ctx.filtered++;
@@ -2001,9 +2384,10 @@ export class PageMediaProbe {
       }
       PageMediaProbe.inferMedia(item);
       const host: string = hostnameOf(item.url).toLowerCase();
-      const isPreview: boolean = PageMediaProbe.isPreviewPath(path) || host.startsWith('thumb-') ||
+      const isPreview: boolean = !PageMediaProbe.isNonMedia(item) &&
+        (PageMediaProbe.isPreviewPath(path) || host.startsWith('thumb-') ||
         host.includes('.thumb-') || path.includes('.t.mp4') ||
-        path.includes('.t.av1.mp4');
+        path.includes('.t.av1.mp4'));
       if (isPreview) {
         previews.push(item);
       } else {
@@ -2018,7 +2402,7 @@ export class PageMediaProbe {
     const indexByKey: Map<string, number> = new Map<string, number>();
     for (let i: number = 0; i < pool.length; i++) {
       const item: PageMediaCandidate = pool[i];
-      if (item.height > 0) {
+      if (item.height > 0 && !PageMediaProbe.isNonMedia(item)) {
         const key: string = `${item.height}:${item.format}`;
         const existingIndex: number | undefined = indexByKey.get(key);
         if (existingIndex !== undefined) {
@@ -2062,6 +2446,7 @@ export class PageMediaProbe {
     for (let i: number = 0; i < candidates.length; i++) {
       const item: PageMediaCandidate = candidates[i];
       const dropSmall: boolean = !item.isAudio && !item.isHls && !item.isDash &&
+        !PageMediaProbe.isNonMedia(item) &&
         item.estimatedBytes > 0 && item.estimatedBytes < minBytes &&
         !PageMediaProbe.isGetMediaUrl(item.url);
       if (!dropSmall) {
@@ -2080,7 +2465,7 @@ export class PageMediaProbe {
     let maxHeight: number = 0;
     for (let i: number = 0; i < candidates.length; i++) {
       const item: PageMediaCandidate = candidates[i];
-      if (!item.probeInvalid && item.height > maxHeight) {
+      if (!item.probeInvalid && !PageMediaProbe.isNonMedia(item) && item.height > maxHeight) {
         maxHeight = item.height;
       }
     }
@@ -2089,7 +2474,7 @@ export class PageMediaProbe {
     const result: PageMediaCandidate[] = [];
     for (let i: number = 0; i < candidates.length; i++) {
       const item: PageMediaCandidate = candidates[i];
-      if (item.height > 0) {
+      if (item.height > 0 || PageMediaProbe.isNonMedia(item)) {
         result.push(item);
         continue;
       }
@@ -2290,6 +2675,61 @@ export class PageMediaProbe {
     if (!/^[a-z0-9]{1,16}$/.test(candidate.format)) {
       candidate.format = '';
     }
+    if (candidate.kind.length === 0) {
+      candidate.kind = PageMediaProbe.kindOf(candidate);
+    }
+    if (candidate.kind === 'audio') {
+      candidate.isAudio = true;
+    }
+    if ((candidate.kind === 'image' || candidate.kind === 'archive' ||
+      candidate.kind === 'installer') && candidate.format.length === 0) {
+      candidate.format = ext;
+    }
+  }
+
+  static kindOf(candidate: PageMediaCandidate): string {
+    // 扩展名/Content-Type 权威于预设 kind：og:image 指向 mp4 时是视频，
+    // 不能因预设 image 混进图片组；无扩展名才用预设兜底
+    const ext: string = PageMediaProbe.extension(candidate.url);
+    const type: string = candidate.contentType.toLowerCase();
+    const fmt: string = candidate.format.toLowerCase();
+    if (MEDIA_EXTENSIONS.includes(ext) || MEDIA_EXTENSIONS.includes(fmt) ||
+      candidate.isHls || candidate.isDash || type.startsWith('video/')) {
+      return 'video';
+    }
+    if (IMAGE_EXTENSIONS.includes(ext) || type.startsWith('image/')) {
+      return 'image';
+    }
+    if (ARCHIVE_EXTENSIONS.includes(ext)) {
+      return 'archive';
+    }
+    if (INSTALLER_EXTENSIONS.includes(ext)) {
+      return 'installer';
+    }
+    if (candidate.isAudio || AUDIO_EXTENSIONS.includes(ext) || type.startsWith('audio/')) {
+      return 'audio';
+    }
+    if (candidate.kind.length > 0) {
+      return candidate.kind;
+    }
+    return 'video';
+  }
+
+  /** 站点图标/App 下载图/装饰图判定（文件名启发式，防误杀正文图只认强特征） */
+  static isJunkImageUrl(url: string): boolean {
+    const lower: string = url.toLowerCase();
+    return /(?:logo|icon|avatar|profile_images|sprite|favicon|placeholder|blank|tracking|pixel)/.test(lower) ||
+      /(?:app[_-]?download|download[_-]?(?:tab|btn|button|icon|app|banner)|[_/-]tab@|[_/-]qr[_./-]|qrcode|app[_-]?icon|badge)/.test(lower) ||
+      // 统计追踪像素：无扩展名 img（如 mc.yandex.ru/watch/<id>）曾混进图片组
+      // 并被标成「图片 · <id>.mp4」
+      /(?:mc\.yandex\.|google-analytics\.|googletagmanager\.|doubleclick\.|hm\.baidu\.|facebook\.com\/tr|analytics|\/watch\/\d+|\/collect(?:\?|$)|\/beacon(?:\?|$))/.test(lower) ||
+      // 网盘分享页缩略图（PikPak og:image 曾被当正文图误下）
+      /(?:screenshot-thumbnails|thumbnail-drive|\/thumbnails?\/)/.test(lower);
+  }
+
+  static isNonMedia(candidate: PageMediaCandidate): boolean {
+    const kind: string = PageMediaProbe.kindOf(candidate);
+    return kind === 'image' || kind === 'archive' || kind === 'installer';
   }
 
   private static isAdCandidate(url: string, lowerPath: string, rules: SniffRuleManager): boolean {
@@ -2604,16 +3044,40 @@ export class PageMediaProbe {
     for (let i: number = 0; i < result.candidates.length; i++) {
       const candidate: PageMediaCandidate = result.candidates[i];
       let base: string = candidate.title.length > 0 ? sanitizeFileName(candidate.title) : '';
+      if (PageMediaProbe.isNonMedia(candidate)) {
+        const pathOnly: string = candidate.url.split('#')[0].split('?')[0];
+        const seg: string = pathOnly.substring(pathOnly.lastIndexOf('/') + 1);
+        let decoded: string = seg;
+        try {
+          decoded = decodeURIComponent(seg);
+        } catch (e) {
+        }
+        const dot: number = decoded.lastIndexOf('.');
+        const stem: string = dot > 0 ? decoded.substring(0, dot) : decoded;
+        if (stem.length > 0) {
+          base = sanitizeFileName(stem);
+        }
+      }
       if (base.length === 0) {
-        base = prefix + (candidate.height > 0 ? `_${candidate.height}p` : '');
+        base = prefix + (candidate.height > 0 && !PageMediaProbe.isNonMedia(candidate) ?
+          `_${candidate.height}p` : '');
       }
       let ext: string = '';
       if (candidate.isHls) {
         ext = '.ts';
       } else if (candidate.isDash) {
         ext = '.mp4';
+      } else if (PageMediaProbe.isNonMedia(candidate) &&
+        /\.tar\.(?:gz|bz2|xz)$/i.test(candidate.url.split('#')[0].split('?')[0])) {
+        const lower: string = candidate.url.split('#')[0].split('?')[0].toLowerCase();
+        ext = lower.endsWith('.tar.gz') ? '.tar.gz' :
+          lower.endsWith('.tar.bz2') ? '.tar.bz2' : '.tar.xz';
+        if (base.toLowerCase().endsWith('.tar')) {
+          base = base.substring(0, base.length - 4);
+        }
       } else {
-        ext = '.' + (candidate.format || 'mp4');
+        ext = '.' + (candidate.format ||
+          (PageMediaProbe.isNonMedia(candidate) ? 'jpg' : 'mp4'));
       }
       let fileName: string = base + ext;
       let suffix: number = 2;
@@ -2671,6 +3135,9 @@ export class PageMediaProbe {
           break;
         }
         const item: PageMediaCandidate = candidates[i];
+        if (PageMediaProbe.kindOf(item) === 'image') {
+          continue;
+        }
         const manifest: boolean = item.isHls || item.isDash;
         if (pass === 0 && manifest) {
           continue;
@@ -2714,8 +3181,11 @@ export class PageMediaProbe {
         return true;
       }
     } catch (e) {
+      logWarn(`[${TAG}] HLS 尺寸探测分片失败 host=${hostnameOf(url)} ` +
+        `err=${e instanceof Error ? e.message : 'unknown'}`);
       return false;
     }
+    logWarn(`[${TAG}] HLS 尺寸探测分片无尺寸 host=${hostnameOf(url)}`);
     return false;
   }
 
@@ -2873,9 +3343,20 @@ export class PageMediaProbe {
       if (info.contentType.length > 0) {
         candidate.contentType = info.contentType;
       }
-      const isHtml: boolean = info.contentType.split(';')[0].trim().toLowerCase() === 'text/html';
+      const contentType: string =
+        info.contentType.split(';')[0].trim().toLowerCase();
+      const isHtml: boolean = contentType === 'text/html';
       const manifest: boolean = candidate.isHls || candidate.isDash;
-      if ((!manifest || !isHtml) && info.totalSize > 0) {
+      // r787：清单候选探测拿到的是清单文件本身大小（几 KB），不得
+      // 当媒体大小标「约几 KB」；仅当响应确为直链媒体类型（清单
+      // 地址实际返回音视频/图片文件）才接受其 Content-Length。
+      const manifestType: boolean = contentType.indexOf('mpegurl') >= 0 ||
+        contentType === 'application/dash+xml';
+      const directMediaType: boolean = !manifestType &&
+        (contentType.startsWith('video/') ||
+        contentType.startsWith('audio/') || contentType.startsWith('image/'));
+      if (!isHtml && !manifestType && (!manifest || directMediaType) &&
+        info.totalSize > 0) {
         candidate.estimatedBytes = info.totalSize;
       }
     } catch (e) {
@@ -2883,22 +3364,38 @@ export class PageMediaProbe {
   }
 
   private static async probeSelectedCandidates(items: PageMediaCandidate[], single: boolean = false): Promise<void> {
-    const task: Promise<void> = PageMediaProbe.probeChain.then((): Promise<void> => {
-      return PageMediaProbe.probeBatch(items, single);
-    });
-    PageMediaProbe.probeChain = task.then((): void => {
-    }, (): void => {
-    });
+    // 速度治理：不再串全局 probeChain（上一批慢探测堵住下一批）；
+    // r785 P2：多候选软等 0.9 秒先出弹窗、慢条大小弹窗后台回填；
+    // 单档保留 2.5 秒（大小/高度未知会触发可疑兜底嗅探，不能太早放行）。
+    const task: Promise<void> = PageMediaProbe.probeBatch(items, single);
     let timerId: number = -1;
     const timeout: Promise<void> = new Promise<void>((resolve: () => void): void => {
       timerId = setTimeout((): void => {
         resolve();
-      }, PROBE_TIMEOUT);
+      }, single ? 2500 : 900);
     });
     try {
       await Promise.race([task, timeout]);
     } finally {
       clearTimeout(timerId);
+    }
+  }
+
+  private static sessionUserAgent(url: string): string {
+    try {
+      const settings: SettingsStore = SettingsStore.getInstance();
+      const site: SiteSettings | null = SiteSettingsStore.getInstance().getForUrl(url);
+      if (site !== null && site.userAgent.length > 0) {
+        return site.userAgent;
+      }
+      let desktop: boolean = settings.desktopModeDefault;
+      if (site !== null && site.desktopMode !== null) {
+        desktop = site.desktopMode;
+      }
+      const ua: string = settings.getBrowserUserAgentFor(desktop, url);
+      return ua.length > 0 ? ua : DEFAULT_USER_AGENT;
+    } catch (e) {
+      return DEFAULT_USER_AGENT;
     }
   }
 
@@ -3197,6 +3694,32 @@ export class PageMediaProbe {
           }
         }
       }
+      if (key === 'og:image:width' || key === 'twitter:image:width') {
+        const v: number = PageMediaProbe.positiveInt(content.trim());
+        if (v > 0 && ctx.ogImageWidth === 0) {
+          ctx.ogImageWidth = v;
+        }
+      } else if (key === 'og:image:height' || key === 'twitter:image:height') {
+        const v: number = PageMediaProbe.positiveInt(content.trim());
+        if (v > 0 && ctx.ogImageHeight === 0) {
+          ctx.ogImageHeight = v;
+        }
+      }
+      if (key === 'og:image' || key === 'og:image:url' ||
+        key === 'og:image:secure_url' || key === 'twitter:image' ||
+        key === 'twitter:image:src') {
+        const imgUrl: string = PageMediaProbe.absoluteUrl(ctx.pageUrl, content);
+        if (imgUrl.length > 0 && !PageMediaProbe.isPageSelf(ctx.pageUrl, imgUrl) &&
+          !PageMediaProbe.isJunkImageUrl(imgUrl)) {
+          const img: PageMediaCandidate = new PageMediaCandidate();
+          img.url = imgUrl;
+          img.kind = 'image';
+          img.format = PageMediaProbe.extension(imgUrl);
+          img.referer = ctx.pageUrl;
+          ctx.metadata++;
+          PageMediaProbe.addCandidate(ctx, img);
+        }
+      }
       if (VIDEO_META.includes(property) || VIDEO_META.includes(name)) {
         const url: string = PageMediaProbe.absoluteUrl(ctx.pageUrl, content);
         if (url.length > 0 && !PageMediaProbe.isPageSelf(ctx.pageUrl, url)) {
@@ -3207,6 +3730,145 @@ export class PageMediaProbe {
             PageMediaProbe.addUrl(ctx, url);
           }
         }
+      }
+    }
+  }
+
+  /** 正文大图 + 压缩包/安装包链接（限量去重；图片不逐图 HEAD） */
+  private static scanPageAssets(html: string, ctx: ScanContext): void {
+    const imgRe: RegExp = /<img\b(?:[^>"']|"[^"]*"|'[^']*')*>/gi;
+    const hits: PageAssetImgHit[] = [];
+    for (let count: number = 0; count < SCAN_LIMIT; count++) {
+      const m: RegExpExecArray | null = imgRe.exec(html);
+      if (m === null) {
+        break;
+      }
+      const tag: string = m[0];
+      let raw: string = PageMediaProbe.attribute(tag, 'src');
+      const srcset: string = PageMediaProbe.attribute(tag, 'srcset');
+      if (srcset.length > 0) {
+        let bestW: number = -1;
+        const parts: string[] = srcset.split(',');
+        for (let i: number = 0; i < parts.length; i++) {
+          const seg: string[] = parts[i].trim().split(/\s+/);
+          if (seg.length === 0 || seg[0].length === 0) {
+            continue;
+          }
+          let w: number = 0;
+          if (seg.length > 1) {
+            const wm: RegExpExecArray | null = /^(\d+)w$/.exec(seg[1]);
+            if (wm !== null) {
+              w = Number(wm[1]);
+            }
+          }
+          if (w >= bestW) {
+            bestW = w;
+            raw = seg[0];
+          }
+        }
+      }
+      if (raw.length === 0) {
+        raw = PageMediaProbe.attribute(tag, 'data-src') ||
+          PageMediaProbe.attribute(tag, 'data-original');
+      }
+      if (raw.length === 0 || /^(?:data:|blob:|javascript:)/i.test(raw)) {
+        continue;
+      }
+      const url: string = PageMediaProbe.absoluteUrl(ctx.pageUrl, raw);
+      if (url.length === 0) {
+        continue;
+      }
+      const ext: string = PageMediaProbe.extension(url);
+      if (ext.length > 0 && !IMAGE_EXTENSIONS.includes(ext)) {
+        continue;
+      }
+      if (PageMediaProbe.isJunkImageUrl(url)) {
+        continue;
+      }
+      const w: number = PageMediaProbe.positiveInt(PageMediaProbe.attribute(tag, 'width'));
+      const h: number = PageMediaProbe.positiveInt(PageMediaProbe.attribute(tag, 'height'));
+      if (w > 0 && h > 0 && Math.max(w, h) < 200) {
+        continue;
+      }
+      // 无扩展名 img 多为追踪像素/接口图：无大尺寸属性不进图片候选
+      // （og:image 走 scanMeta 不受影响）
+      if (ext.length === 0 && !(w >= 200 && h >= 100)) {
+        continue;
+      }
+      const hit: PageAssetImgHit = new PageAssetImgHit();
+      hit.url = url;
+      hit.w = w;
+      hit.h = h;
+      hit.alt = PageMediaProbe.decodeTitle(PageMediaProbe.attribute(tag, 'alt'));
+      hits.push(hit);
+    }
+    hits.sort((a: PageAssetImgHit, b: PageAssetImgHit): number => (b.w * b.h) - (a.w * a.h));
+    for (let i: number = 0; i < hits.length && ctx.assetImages < IMAGE_LIMIT; i++) {
+      const img: PageMediaCandidate = new PageMediaCandidate();
+      img.url = hits[i].url;
+      img.kind = 'image';
+      img.format = PageMediaProbe.extension(hits[i].url);
+      img.width = hits[i].w;
+      img.height = hits[i].h;
+      img.title = hits[i].alt;
+      img.referer = ctx.pageUrl;
+      const before: number = ctx.items.length;
+      PageMediaProbe.addCandidate(ctx, img);
+      if (ctx.items.length > before) {
+        ctx.assetImages++;
+      }
+    }
+    const aRe: RegExp = /<a\b(?:[^>"']|"[^"]*"|'[^']*')*>([\s\S]{0,200}?)<\/a>/gi;
+    for (let count: number = 0; count < SCAN_LIMIT && ctx.assetFiles < FILE_LIMIT; count++) {
+      const m: RegExpExecArray | null = aRe.exec(html);
+      if (m === null) {
+        break;
+      }
+      const tagEnd: number = m[0].indexOf('>');
+      const tag: string = tagEnd > 0 ? m[0].substring(0, tagEnd + 1) : m[0];
+      const href: string = PageMediaProbe.attribute(tag, 'href');
+      if (href.length === 0 || /^(?:javascript:|data:|blob:|mailto:|#)/i.test(href)) {
+        continue;
+      }
+      const url: string = PageMediaProbe.absoluteUrl(ctx.pageUrl, href);
+      if (url.length === 0) {
+        continue;
+      }
+      const ext: string = PageMediaProbe.extension(url);
+      const isArchive: boolean = ARCHIVE_EXTENSIONS.includes(ext);
+      const isInstaller: boolean = INSTALLER_EXTENSIONS.includes(ext);
+      const isImage: boolean = IMAGE_EXTENSIONS.includes(ext);
+      if (!isArchive && !isInstaller && !isImage) {
+        continue;
+      }
+      if (isImage && (ctx.assetImages >= IMAGE_LIMIT ||
+        PageMediaProbe.isJunkImageUrl(url))) {
+        continue;
+      }
+      const item: PageMediaCandidate = new PageMediaCandidate();
+      item.url = url;
+      item.kind = isArchive ? 'archive' : isInstaller ? 'installer' : 'image';
+      item.format = ext;
+      item.title = PageMediaProbe.decodeTitle(m[1].replace(/<[^>]*>/g, ' '));
+      item.referer = ctx.pageUrl;
+      const before: number = ctx.items.length;
+      PageMediaProbe.addCandidate(ctx, item);
+      if (ctx.items.length > before) {
+        if (isImage) {
+          ctx.assetImages++;
+        } else {
+          ctx.assetFiles++;
+        }
+      }
+    }
+    // og:image 尺寸回填
+    for (let i: number = 0; i < ctx.items.length; i++) {
+      const item: PageMediaCandidate = ctx.items[i];
+      if (PageMediaProbe.kindOf(item) === 'image' && item.width === 0 &&
+        ctx.ogImageWidth > 0) {
+        item.width = ctx.ogImageWidth;
+        item.height = ctx.ogImageHeight;
+        break;
       }
     }
   }

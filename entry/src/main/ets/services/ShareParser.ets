@@ -134,6 +134,15 @@ export class ShareCandidate {
   sizeBytes: number = 0;
   /** true=sizeBytes 是估算值，展示带「约」 */
   sizeEstimated: boolean = false;
+  /** r753：sizeBytes 里包含的分离音频轨大小（YouTube adaptive 弹窗标总大小，
+   * 建任务时视频文件大小 = sizeBytes - audioSizeBytes；其余平台恒 0） */
+  audioSizeBytes: number = 0;
+  /** r759：SABR 录制档位高度（1080/720/480/360）；>0 表示录制候选，选后建录制任务不走直链下载 */
+  recordQuality: number = 0;
+  /** r759：录制候选的 watch 页地址（recordQuality>0 时填） */
+  recordWatchUrl: string = '';
+  /** r773：候选缩略图（视频封面/图片预览），空则 UI 用配对图片或官方图标占位 */
+  thumbnailUrl: string = '';
 }
 
 /** r340：YouTube 字幕轨道（来自 player 响应的 captions 段；抖音/小红书不用） */
@@ -155,6 +164,13 @@ export class ShareParseResult {
   candidates: ShareCandidate[] = [];
   /** r340：字幕轨道（仅 YouTube 解析填充，其余平台恒空） */
   captions: ShareCaptionTrack[] = [];
+  /** r756：YouTube 全部客户端直链探活失败、退回兜底候选（下载大概率 403，
+   * 会话层据此转 Web 登录态录制；探活通过/manifest/其余平台恒 false） */
+  youtubeProbeFailed: boolean = false;
+  /** r756：解析时浏览器是否已登录 YouTube（会话层转 Web 录制的门槛） */
+  youtubeLogin: boolean = false;
+  /** r759：探活全失败已登录时供选档的录制候选（1080/720/480/360 标预估大小） */
+  youtubeRecordTiers: ShareCandidate[] = [];
 }
 
 /** 一次 HTTP 请求的落地结果（手动跟重定向后用；finalUrl 是跟跳后真正落到的地址） */
@@ -390,7 +406,7 @@ const IPHONE_UA: string =
   'Mozilla/5.0 (iPhone; CPU iPhone OS 17_4 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.4 Mobile/15E148 Safari/604.1';
 const DESKTOP_UA: string =
   'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36';
-const YOUTUBE_ANDROID_UA: string = 'com.google.android.youtube/21.26.364 (Linux; U; Android 11) gzip';
+const YOUTUBE_ANDROID_UA: string = 'com.google.android.youtube/21.02.35 (Linux; U; Android 11) gzip';
 const YOUTUBE_INNERTUBE_KEY: string = 'AIzaSyAO_FJ2SlqU8Q4STEHLGCilw_Y9_11qcW8';
 
 /**
@@ -416,6 +432,10 @@ interface YoutubeProgressivePick {
   ext: string;
   itag: number;
   mime: string;
+  height: number;
+  sizeBytes: number;
+  sizeEstimated: boolean;
+  qualityLabel: string;
 }
 
 /** r751：挑中的一条 YouTube 分离轨（视频或音频） */
@@ -423,6 +443,16 @@ interface YoutubeTrackPick {
   url: string;
   itag: number;
   mime: string;
+  height: number;
+  sizeBytes: number;
+  sizeEstimated: boolean;
+  qualityLabel: string;
+}
+
+/** r753：一条 YouTube 格式的大小（contentLength/clen 精确值优先，码率×时长估算兜底） */
+interface YoutubeFormatSize {
+  sizeBytes: number;
+  estimated: boolean;
 }
 
 /** r751：manifest 兜底挑中项——类型由来源字段定（hlsManifestUrl / dashManifestUrl），不靠扩展名猜 */
@@ -516,6 +546,65 @@ function strOf(v: Object | undefined): string {
 /** JSON 值 → 数字（不是数字时返回 0） */
 function numOf(v: Object | undefined): number {
   return typeof v === 'number' ? v as number : 0;
+}
+
+/** r753：JSON 值 → 数字（数字或纯数字字符串都认，contentLength/approxDurationMs 是字符串） */
+function numTextOf(v: Object | undefined): number {
+  if (typeof v === 'number') {
+    return v as number;
+  }
+  if (typeof v === 'string') {
+    const n: number = parseInt(v as string, 10);
+    return isNaN(n) ? 0 : n;
+  }
+  return 0;
+}
+
+/**
+ * r753：一条 YouTube 格式的真实大小。优先 contentLength，其次直链 query 里的
+ * clen（googlevideo 签名参数，日志实证 itag18 clen=37011160），都没有才用
+ * 码率×时长估算。弹窗标大小与建任务切 Range 分段都靠它——googlevideo 对
+ * HEAD/整段 GET 常 403，探测拿不到大小时这是唯一可靠来源。
+ */
+function youtubeFormatSize(f: Record<string, Object>): YoutubeFormatSize {
+  const declared: number = numTextOf(f['contentLength']);
+  if (declared > 0) {
+    return { sizeBytes: declared, estimated: false };
+  }
+  const url: string = strOf(f['url']);
+  const m: RegExpExecArray | null = /[?&]clen=(\d+)/.exec(url);
+  if (m && m[1]) {
+    const clen: number = parseInt(m[1], 10);
+    if (!isNaN(clen) && clen > 0) {
+      return { sizeBytes: clen, estimated: false };
+    }
+  }
+  const bitrate: number = numOf(f['bitrate']);
+  const durMs: number = numTextOf(f['approxDurationMs']);
+  if (bitrate > 0 && durMs > 0) {
+    return { sizeBytes: Math.round(bitrate * durMs / 8000), estimated: true };
+  }
+  return { sizeBytes: 0, estimated: false };
+}
+
+/** r753：画质标签——qualityLabel 优先，其次 height 拼 p，itag 18/22 兜底 360p/720p */
+function youtubeQualityLabel(f: Record<string, Object>): string {
+  const ql: string = strOf(f['qualityLabel']).trim();
+  if (ql.length > 0) {
+    return ql;
+  }
+  const h: number = numOf(f['height']);
+  if (h > 0) {
+    return `${h}p`;
+  }
+  const itag: number = numOf(f['itag']);
+  if (itag === 18) {
+    return '360p';
+  }
+  if (itag === 22) {
+    return '720p';
+  }
+  return '';
 }
 
 
@@ -2218,26 +2307,6 @@ export class ShareParser {
     if (videoId.length === 0) {
       throw new Error('YouTube 解析失败：无法识别视频 ID');
     }
-    // r340：先取 visitorData 再发 player 请求。旧客户端 19.09.37 已被 YouTube
-    // 下线，且如今不带 visitorData 的请求会被以 FAILED_PRECONDITION 拒掉
-    // （HTTP 400，本地与真机都实测中招——这正是 r312 起 YouTube 解析全灭的原因；
-    // 配方照 yt-dlp 现行客户端定义：版本 21.26.364 + 首页抠 visitorData）。
-    // r751：首页失败（网络/非 200）都只是拿不到 visitorData，继续发 player
-    // 请求，不再提前判死刑——player 接口本身通不通由下面的分类计数说话。
-    let visitorData: string = '';
-    try {
-      const home: string = await ShareParser.fetchText('https://www.youtube.com/', DESKTOP_UA, undefined, true);
-      const m: RegExpExecArray | null = /"visitorData":"([^"]+)"/.exec(home);
-      if (m && m[1]) {
-        visitorData = m[1];
-        logInfo('ShareParse youtube 首页请求成功 visitorData=ok');
-      } else {
-        logWarn('ShareParse youtube 首页请求成功但未匹配 visitorData，继续无 visitorData 的 player 请求');
-      }
-    } catch (e) {
-      logWarn(`ShareParse youtube 首页请求失败，继续无 visitorData 的 player 请求 msg=${redactLogText((e as Error).message ?? '')}`);
-    }
-
     // r608：读 WebView 里的 YouTube 登录 Cookie（用户已在浏览页登录满龄账号），
     // 注入下面的 InnerTube player 请求——年龄门视频匿名必被 LOGIN_REQUIRED 挡下，
     // 带账号身份才有机会拿到明文 progressive 直链（yt-dlp --cookies-from-browser 同法）。
@@ -2254,9 +2323,51 @@ export class ShareParser {
     logInfo(`ShareParse youtube 登录Cookie=${sessionCookie.length > 0 ? `present(${sessionCookie.length})` : 'absent'}`);
     // r609：裸 Cookie 只证明"认得账号"，InnerTube 还要 SAPISIDHASH 授权头才认登录态——
     // WebView 播放器自己会算这个头，所以它能播、我们的 HTTP 请求却仍被判 LOGIN_REQUIRED。
+    // r752：登录态判定前置——visitorData 拉取、客户端顺序、年龄门报错分层都要看它。
+    const hasLoginSession: boolean = ShareParser.hasYoutubeLoginSession(sessionCookie);
     const cookieKeys: string = ShareParser.cookieKeyNames(sessionCookie);
+    // r752：签名不以 hasLoginSession 为硬条件，有非空 SAPISID 就签（GPT 审查修正）
     const authHeader: string = await ShareParser.youtubeSapisidAuth(sessionCookie);
-    logInfo(`ShareParse youtube Cookie键=${cookieKeys.length > 0 ? cookieKeys : 'empty'} SAPISIDHASH=${authHeader.length > 0 ? 'ok' : 'missing'}`);
+    const mwebAuthHeader: string = await ShareParser.youtubeSapisidAuth(sessionCookie, 'm');
+    logInfo(`ShareParse youtube Cookie键=${cookieKeys.length > 0 ? cookieKeys : 'empty'} SAPISIDHASH=${authHeader.length > 0 ? 'ok' : 'missing'} mSAPISIDHASH=${mwebAuthHeader.length > 0 ? 'ok' : 'missing'} login=${hasLoginSession}`);
+
+    // r340：先取 visitorData 再发 player 请求（旧客户端下线后不带 visitorData
+    // 会被 FAILED_PRECONDITION 拒，配方照 yt-dlp：版本 + 首页抠 visitorData）。
+    // r751：首页失败只是拿不到 visitorData，继续发 player 请求不提前判死刑。
+    // r752：已登录时首页请求带登录 Cookie，拿与账号会话对齐的 visitorData
+    // （匿名 visitorData 与登录 Cookie 不对齐会被降级为游客触发年龄门）；
+    // 失败/未匹配转匿名兜底，未登录路径与此前逐字一致。
+    let visitorData: string = '';
+    if (hasLoginSession) {
+      try {
+        const authHomeHeaders: Record<string, string> = { 'Cookie': sessionCookie };
+        const authHome: string = await ShareParser.fetchText(
+          'https://www.youtube.com/', DESKTOP_UA, authHomeHeaders, true);
+        const authMatch: RegExpExecArray | null = /"visitorData":"([^"]+)"/.exec(authHome);
+        if (authMatch && authMatch[1]) {
+          visitorData = authMatch[1];
+          logInfo('ShareParse youtube 已登录首页请求成功 visitorData=ok');
+        } else {
+          logWarn('ShareParse youtube 已登录首页请求成功但未匹配 visitorData，转匿名兜底');
+        }
+      } catch (e) {
+        logWarn(`ShareParse youtube 已登录首页请求失败，转匿名兜底 msg=${redactLogText((e as Error).message ?? '')}`);
+      }
+    }
+    if (visitorData.length === 0) {
+      try {
+        const home: string = await ShareParser.fetchText('https://www.youtube.com/', DESKTOP_UA, undefined, true);
+        const m: RegExpExecArray | null = /"visitorData":"([^"]+)"/.exec(home);
+        if (m && m[1]) {
+          visitorData = m[1];
+          logInfo('ShareParse youtube 首页请求成功 visitorData=ok');
+        } else {
+          logWarn('ShareParse youtube 首页请求成功但未匹配 visitorData，继续无 visitorData 的 player 请求');
+        }
+      } catch (e) {
+        logWarn(`ShareParse youtube 首页请求失败，继续无 visitorData 的 player 请求 msg=${redactLogText((e as Error).message ?? '')}`);
+      }
+    }
 
     // r595 多客户端回退：SABR 灰度是按视频/客户端部分下发的。ANDROID 命中灰度时
     // adaptiveFormats 全无 url（只有 initRange/indexRange/contentLength 分段元数据），
@@ -2273,7 +2384,20 @@ export class ShareParser {
     // r610：WEB_EMBEDDED 是 yt-dlp 对「UNPLAYABLE / The page needs to be reloaded」的官方
     // workaround（issue #17389）——登录态 WEB 客户端触发前端 challenge 时，内嵌播放器
     // 身份常被放行。排在 WEB 前，紧跟已带登录态的 MWEB 之后。
-    const profiles: string[] = ['ANDROID_VR', 'MWEB', 'WEB_EMBEDDED', 'ANDROID', 'VISIONOS', 'IOS', 'TV', 'WEB'];
+    // r752：未登录顺序逐字不变；已登录把能带 Cookie 的网页客户端提到最前，
+    // 只有它们注入登录凭证，原生客户端随后匿名兜底。
+    const anonymousProfiles: string[] = ['ANDROID_VR', 'MWEB', 'WEB_EMBEDDED', 'ANDROID', 'VISIONOS', 'IOS', 'TV', 'WEB'];
+    let profiles: string[] = anonymousProfiles;
+    if (hasLoginSession) {
+      // r755：已登录补 TV_AUTH（TVHTML5 原生支持 Cookie+SAPISIDHASH+www Origin/Referer），
+      // 匿名兜底逐字不变，WEB/MWEB/WEB_EMBEDDED 去重过滤不变，TV_AUTH 与匿名 TV 并存允许。
+      profiles = ['WEB', 'MWEB', 'WEB_EMBEDDED', 'TV_AUTH', 'ANDROID_VR_AUTH', 'IOS_AUTH'];
+      for (const p of anonymousProfiles) {
+        if (p !== 'WEB' && p !== 'MWEB' && p !== 'WEB_EMBEDDED') {
+          profiles.push(p);
+        }
+      }
+    }
     let firstReason: string = '';
     let sawAgeGate: boolean = false;
     let sawBotGate: boolean = false;
@@ -2292,8 +2416,10 @@ export class ShareParser {
     let firstHttp: number = 0;
     let firstStatus: string = '';
     for (const profile of profiles) {
+      // r752：SAPISIDHASH 与 Origin 同源，MWEB 用按 m.youtube.com 算的那份
+      const profileAuth: string = profile === 'MWEB' ? mwebAuthHeader : authHeader;
       const outcome: YoutubePlayerOutcome = await ShareParser.youtubePlayerRequest(
-        profile, videoId, visitorData, sessionCookie, authHeader);
+        profile, videoId, visitorData, sessionCookie, profileAuth);
       if (outcome.httpCode === 0) {
         networkCount++;
         logWarn(`ShareParse youtube[${profile}] player 网络异常 msg=${redactLogText(outcome.errorMsg)}`);
@@ -2365,12 +2491,26 @@ export class ShareParser {
       logInfo(`[YT]客户端 profile=${profile} formats=${fmtArr ? fmtArr.length : 0} ` +
         `adaptive=${adpArr ? adpArr.length : 0} hasProgressive=${outcome.hasProgressive}`);
       // r601：有 progressive 有声直链 → 立刻采用（声画同文件，无需合并）
-      if (outcome.hasProgressive) {
-        logInfo(`ShareParse youtube[${profile}] 拿到有声 progressive 直链，采用该客户端`);
-        return ShareParser.youtubeResultFromData(data);
+      // r754：不再见 progressive 立即采用——先组装候选（含 adaptive
+      // 多档）并探活最高档直链（+音频轨），可下载才采用；403 的
+      // 客户端（WEB/MWEB n 参数链）暂存兜底、继续试下一家
+      // （ANDROID_VR/IOS adaptive 免 pot 实测 Range 206）。
+      try {
+        const built: ShareParseResult =
+          ShareParser.youtubeResultFromData(data, profile, sessionCookie);
+        if (built.candidates.length > 0) {
+          const probeOk: boolean =
+            await ShareParser.youtubeProbeCandidate(built.candidates[0]);
+          if (probeOk) {
+            logInfo(`ShareParse youtube[${profile}] 探活通过，采用该客户端候选 ${built.candidates.length} 条`);
+            built.youtubeLogin = hasLoginSession;
+            return built;
+          }
+          logWarn(`ShareParse youtube[${profile}] 直链探活失败，暂存兜底继续试下一客户端`);
+        }
+      } catch (e) {
+        logWarn(`ShareParse youtube[${profile}] 候选组装失败 msg=${redactLogText((e as Error).message ?? '')}`);
       }
-      // 只有分离流：记下来，阶段 2 兜底用
-      logWarn(`ShareParse youtube[${profile}] 仅分离流（无声），暂存兜底，继续找有声 progressive`);
       fallbackDatas.push(data);
       fallbackProfiles.push(profile);
     }
@@ -2382,7 +2522,7 @@ export class ShareParser {
       let silentProfile: string = '';
       for (let i: number = 0; i < fallbackDatas.length; i++) {
         try {
-          const result: ShareParseResult = ShareParser.youtubeResultFromData(fallbackDatas[i]);
+          const result: ShareParseResult = ShareParser.youtubeResultFromData(fallbackDatas[i], fallbackProfiles[i], sessionCookie);
           if (result.candidates.length > 0) {
             let hasAudio: boolean = false;
             for (const cand of result.candidates) {
@@ -2393,6 +2533,9 @@ export class ShareParser {
             }
             if (hasAudio) {
               logWarn(`ShareParse youtube[${fallbackProfiles[i]}] 分离流兜底成功（带音频），候选 ${result.candidates.length} 条`);
+              // r756：探活全失败的兜底不得冒充成功，标记后会话层转 Web 录制
+              result.youtubeProbeFailed = true;
+              result.youtubeLogin = hasLoginSession;
               return result;
             }
             if (!silentResult) {
@@ -2409,6 +2552,8 @@ export class ShareParser {
       }
       if (silentResult) {
         logWarn(`ShareParse youtube[${silentProfile}] 无有声组，退回首个无声分离流`);
+        silentResult.youtubeProbeFailed = true;
+        silentResult.youtubeLogin = hasLoginSession;
         return silentResult;
       }
       logWarn(`ShareParse youtube 分离流兜底全部失败，共 ${fallbackDatas.length} 组，继续检查 manifest`);
@@ -2416,7 +2561,7 @@ export class ShareParser {
     // r751：manifest-only 兜底（:1762）
     if (manifestData) {
       logWarn(`ShareParse youtube 无 progressive 及分离流直链，退回 manifest: ${manifestProfile}`);
-      return ShareParser.youtubeResultFromData(manifestData);
+      return ShareParser.youtubeResultFromData(manifestData, manifestProfile, sessionCookie);
     }
     // r751：全部失败分类报错（:1792）——年龄门/bot/接口原因优先，
     // 其次真无直链才报 SABR，被挡状态报状态，网络/HTTP/损坏按计数报
@@ -2424,7 +2569,11 @@ export class ShareParser {
       `http=${httpCount} firstHttp=${firstHttp} broken=${brokenCount} ` +
       `okNoUrl=${okNoUrlCount} blockedStatus=${firstStatus}`);
     if (sawAgeGate) {
-      throw new Error('该视频需要年龄认证，无法解析');
+      // r752：年龄门报错分层——未登录提示先登录，已登录提示账号未过年龄验证
+      if (hasLoginSession) {
+        throw new Error('该视频受年龄限制，当前登录账号未通过年龄验证（需满 18 岁），无法解析');
+      }
+      throw new Error('该视频受年龄限制，请先在 App 浏览器登录已满 18 岁的 YouTube 账号后重试');
     }
     if (sawBotGate) {
       throw new Error('该视频触发了 YouTube 的登录验证（疑似机器人检测），可尝试更换网络或登录后再解析');
@@ -2479,11 +2628,57 @@ export class ShareParser {
   }
 
   /**
+   * r752：判断 WebView Cookie 是否为可用登录会话（稳妥口径）：LOGIN_INFO 与
+   * SAPISID（或 __Secure-3PAPISID）必须同时存在——只有 LOGIN_INFO 多为过期残留，
+   * 只有 SAPISID 缺会话凭据。只看键名，不取值、不落日志。
+   */
+  /** r756：会话层转 Web 录制前现读登录态（只判键名，不取值不落日志） */
+  static youtubeLoginPresent(): boolean {
+    try {
+      let cookie: string = webview.WebCookieManager.fetchCookieSync('https://www.youtube.com/');
+      if (cookie.length === 0) {
+        cookie = webview.WebCookieManager.fetchCookieSync('https://m.youtube.com/');
+      }
+      return ShareParser.hasYoutubeLoginSession(cookie);
+    } catch (e) {
+      return false;
+    }
+  }
+
+  private static hasYoutubeLoginSession(cookie: string): boolean {
+    if (cookie.length === 0) {
+      return false;
+    }
+    let hasLoginInfo: boolean = false;
+    let hasSapisid: boolean = false;
+    for (const part of cookie.split(';')) {
+      const idx: number = part.indexOf('=');
+      if (idx <= 0) {
+        continue;
+      }
+      const key: string = part.substring(0, idx).trim();
+      if (part.substring(idx + 1).trim().length === 0) {
+        continue;
+      }
+      if (key === 'LOGIN_INFO') {
+        hasLoginInfo = true;
+      } else if (key === 'SAPISID' || key === '__Secure-3PAPISID') {
+        hasSapisid = true;
+      }
+    }
+    return hasLoginInfo && hasSapisid;
+  }
+
+  /**
+   * r752：origin 默认 'www'（WEB/WEB_EMBEDDED 用），'m' 供 MWEB——SAPISIDHASH 里的
+   * origin 必须与请求头 Origin 同源，否则 hash 校验失败被当未登录。
+   */
+  /**
    * r609：按 yt-dlp 配方从登录 Cookie 算 SAPISIDHASH 授权头。
    * 格式：SAPISIDHASH <unix秒>_<sha1("<秒> <SAPISID> https://www.youtube.com")>
    * 没有 SAPISID 就返回空串（调用方行为与 r608 前一致）。
    */
-  private static async youtubeSapisidAuth(cookie: string): Promise<string> {
+  private static async youtubeSapisidAuth(cookie: string, origin: string = 'www'): Promise<string> {
     if (cookie.length === 0) {
       return '';
     }
@@ -2499,7 +2694,7 @@ export class ShareParser {
       return '';
     }
     const stamp: number = Math.floor(Date.now() / 1000);
-    const raw: string = `${stamp} ${sapisid} https://www.youtube.com`;
+    const raw: string = `${stamp} ${sapisid} https://${origin}.youtube.com`;
     try {
       const digest: string = await HashUtil.sha1Text(raw);
       return `SAPISIDHASH ${stamp}_${digest}`;
@@ -2513,11 +2708,77 @@ export class ShareParser {
    * 各客户端的 context 字段不同（ANDROID 带 androidSdkVersion，TV/WEB 用桌面/移动 UA），
    * 统一用 INNERTUBE_KEY + visitorData，逐格式检测明文 url 供回退判定。
    */
+  /**
+   * r754：直链探活——带候选同口径身份（UA/Origin/Referer/Cookie）发
+   * Range bytes=0-1023，200/206 才算可下载。WEB/MWEB 的 n 参数链
+   * 解析能过但下载全 403（真机实证），靠探活在解析期就换客户端，
+   * 而不是把必失败的候选交给用户。音频轨一并探（分离流合并前提）。
+   */
+  private static async youtubeProbeCandidate(cand: ShareCandidate): Promise<boolean> {
+    const videoOk: boolean = await ShareParser.youtubeProbeUrl(cand, cand.url);
+    if (!videoOk) {
+      return false;
+    }
+    if (cand.audioUrl.length > 0) {
+      return ShareParser.youtubeProbeUrl(cand, cand.audioUrl);
+    }
+    return true;
+  }
+
+  private static async youtubeProbeUrl(cand: ShareCandidate, url: string): Promise<boolean> {
+    const headers: Record<string, string> = { 'Range': 'bytes=0-1023' };
+    let ua: string = DESKTOP_UA;
+    if (cand.headers.length > 0) {
+      try {
+        const rec: Record<string, Object> | null = recOf(JSON.parse(cand.headers));
+        if (rec) {
+          for (const k of Object.keys(rec)) {
+            const v: string = strOf(rec[k]);
+            if (v.length === 0) {
+              continue;
+            }
+            if (k.toLowerCase() === 'user-agent') {
+              ua = v;
+            } else {
+              headers[k] = v;
+            }
+          }
+        }
+      } catch (e) {
+        // 头解析失败按桌面 UA 探，探活失败只影响客户端选择不拦解析
+      }
+    }
+    if (cand.referer.length > 0) {
+      headers['Referer'] = cand.referer;
+    }
+    if (cand.cookies.length > 0) {
+      headers['Cookie'] = cand.cookies;
+    }
+    try {
+      const r: HttpTextResult = await ShareParser.requestText(
+        url, http.RequestMethod.GET, ua, headers, null, 3, true, 6000);
+      logInfo(`ShareParse youtube 直链探活 code=${r.code} ok=${r.code === 200 || r.code === 206}`);
+      return r.code === 200 || r.code === 206;
+    } catch (e) {
+      logWarn(`ShareParse youtube 直链探活异常 msg=${redactLogText((e as Error).message ?? '')}`);
+      return false;
+    }
+  }
+
   private static async youtubePlayerRequest(
     profile: string, videoId: string, visitorData: string, cookie: string = '',
     auth: string = ''): Promise<YoutubePlayerOutcome> {
-    const client: Record<string, Object> = ShareParser.youtubeClientFor(profile, visitorData);
-    const ua: string = ShareParser.youtubeUaFor(profile);
+    // r754：*_AUTH 是带登录 Cookie 的原生客户端变体（年龄门兜底），
+    // context/UA 按基名取，凭证注入按网页客户端口径
+    const baseProfile: string = profile.endsWith('_AUTH')
+      ? profile.substring(0, profile.length - 5) : profile;
+    const client: Record<string, Object> = ShareParser.youtubeClientFor(baseProfile, visitorData);
+    // r755：仅 *_AUTH 把 visitorData 同步进 context.client（含 TV_AUTH，基名 TV），
+    // 匿名 VR/IOS context 不变。
+    if (profile.endsWith('_AUTH') && visitorData.length > 0) {
+      client['visitorData'] = visitorData;
+    }
+    const ua: string = ShareParser.youtubeUaFor(baseProfile);
     const contextRec: Record<string, Object> = { 'client': client };
     // r610：web_embedded 变体必须在 context 注入 thirdParty.embedUrl（yt-dlp _fix_embedded_ytcfg）
     if (profile === 'WEB_EMBEDDED') {
@@ -2536,13 +2797,22 @@ export class ShareParser {
     // r597：VISIONOS 客户端需带 X-Goog-Visitor-Id（值即 visitorData），
     // tunebox 2026-10 实测这是它返回明文 url 且无 PO-token 门槛的必要条件。
     const headers: Record<string, string> = { 'Content-Type': 'application/json' };
-    if (profile === 'VISIONOS' && visitorData.length > 0) {
+    if (baseProfile === 'VISIONOS' && visitorData.length > 0) {
       headers['X-Goog-Visitor-Id'] = visitorData;
     }
     // r601：ANDROID_VR 需带 X-YouTube-Client-Name=28 / Version，否则被判为非法客户端。
-    if (profile === 'ANDROID_VR') {
+    if (baseProfile === 'ANDROID_VR') {
       headers['X-YouTube-Client-Name'] = '28';
-      headers['X-YouTube-Client-Version'] = '1.60.19';
+      headers['X-YouTube-Client-Version'] = '1.65.10';
+    }
+    // r754：IOS=5 / ANDROID=3 同样带 client 名/版本头（本地对照实测口径）
+    if (baseProfile === 'IOS') {
+      headers['X-YouTube-Client-Name'] = '5';
+      headers['X-YouTube-Client-Version'] = '21.02.3';
+    }
+    if (baseProfile === 'ANDROID') {
+      headers['X-YouTube-Client-Name'] = '3';
+      headers['X-YouTube-Client-Version'] = '21.02.35';
     }
     // r610：WEB_EMBEDDED 的 clientName 数字是 56，带对应头避免被判非法客户端
     if (profile === 'WEB_EMBEDDED') {
@@ -2551,7 +2821,14 @@ export class ShareParser {
     }
     // r608：带 WebView 登录 Cookie 以账号身份请求 player API，突破年龄门。
     // 同时带 X-Goog-Visitor-Id 让访客上下文与 Cookie 对齐（有 visitorData 时才发）。
-    if (cookie.length > 0) {
+    // r752：凭证只给网页客户端——原生客户端（ANDROID_VR/ANDROID/VISIONOS/IOS/TV）
+    // 不带网页 Cookie 与 Authorization，避免被 YouTube 判成伪造客户端。
+    // r755：网页档=WEB/MWEB/WEB_EMBEDDED/TV_AUTH；原生 *_AUTH 不算网页档。
+    const isWebProfile: boolean = profile === 'WEB' || profile === 'MWEB' ||
+      profile === 'WEB_EMBEDDED' || profile === 'TV_AUTH';
+    const isNativeAuth: boolean = profile === 'ANDROID_VR_AUTH' ||
+      profile === 'IOS_AUTH';
+    if (isWebProfile && cookie.length > 0) {
       headers['Cookie'] = cookie;
       if (visitorData.length > 0) {
         headers['X-Goog-Visitor-Id'] = visitorData;
@@ -2560,11 +2837,21 @@ export class ShareParser {
     // r609：登录态三件套——yt-dlp 用登录 Cookie 请求 player API 的标准做法。
     // 光有裸 Cookie 会被当"未登录"挡年龄门；必须补 SAPISIDHASH 授权头 +
     // X-Goog-AuthUser，且浏览器客户端的 Origin/Referer 要与 Cookie 域一致。
-    if (auth.length > 0) {
+    if (isNativeAuth) {
+      // r755：原生 *_AUTH 剥离网页头，不发 Origin/Referer/Authorization/X-Goog-AuthUser，
+      // 只保留 Cookie 与 X-Goog-Visitor-Id。
+      if (cookie.length > 0) {
+        headers['Cookie'] = cookie;
+      }
+      if (visitorData.length > 0) {
+        headers['X-Goog-Visitor-Id'] = visitorData;
+      }
+    }
+    if (isWebProfile && auth.length > 0) {
       headers['Authorization'] = auth;
       headers['X-Goog-AuthUser'] = '0';
     }
-    if ((profile === 'WEB' || profile === 'MWEB' || profile === 'WEB_EMBEDDED') && cookie.length > 0) {
+    if (isWebProfile && cookie.length > 0) {
       // r610：WEB_EMBEDDED 的 HTTP Origin 必须与 SAPISIDHASH 计算时用的 origin 一致
       // （youtubeSapisidAuth 固定用 https://www.youtube.com），否则 hash 校验失败。
       const origin: string = profile === 'MWEB'
@@ -2590,6 +2877,27 @@ export class ShareParser {
       errorMsg: ''
     };
     if (resp.code !== 200) {
+      // r755：非 200 只记白名单字段 error.status/code（短枚举），不记自由文本
+      // error.message（GPT 审查：服务端文本可能回显凭证），outcome 结构不变。
+      let errStatus: string = '';
+      let errCode: number = 0;
+      try {
+        const root: Record<string, Object> | null = recOf(JSON.parse(resp.body));
+        const errRec: Record<string, Object> | null = root ? recOf(root['error']) : null;
+        if (errRec) {
+          const st: string = strOf(errRec['status']);
+          if (/^[A-Za-z0-9_.-]{1,32}$/.test(st)) {
+            errStatus = st;
+          }
+          errCode = numOf(errRec['code']);
+        }
+      } catch (e) {
+        errStatus = '';
+        errCode = 0;
+      }
+      if (errStatus.length > 0 || errCode !== 0) {
+        logWarn(`ShareParse youtube[${profile}] player 非200 status=${errStatus} code=${errCode}`);
+      }
       return out;
     }
     let data: Record<string, Object> | null = null;
@@ -2615,12 +2923,16 @@ export class ShareParser {
     if (profile === 'ANDROID_VR') {
       // r601：yt-dlp 现行 ANDROID_VR 配方——返回 itag 18/22 progressive（声画同文件），
       // 无 PO token 门槛，是当前拿有声单文件最稳的客户端。
+      // r754：钉 1.65.10（本地对照实测 adaptive 全档明文直链、无 n/pot、
+      // Range 206；更高版本可能只给 SABR）。device 字段按实测口径补齐。
       return {
         'clientName': 'ANDROID_VR',
-        'clientVersion': '1.60.19',
+        'clientVersion': '1.65.10',
+        'deviceMake': 'Oculus',
+        'deviceModel': 'Quest 3',
         'androidSdkVersion': 32,
         'osName': 'Android',
-        'osVersion': '12',
+        'osVersion': '12L',
         'hl': 'en', 'gl': 'US'
       };
     }
@@ -2665,11 +2977,11 @@ export class ShareParser {
     if (profile === 'IOS') {
       const c: Record<string, Object> = {
         'clientName': 'IOS',
-        'clientVersion': '20.10.4',
+        'clientVersion': '21.02.3',
         'deviceMake': 'Apple',
         'deviceModel': 'iPhone16,2',
-        'osName': 'iPhone',
-        'osVersion': '18.3.1.22D72',
+        'osName': 'iOS',
+        'osVersion': '18.3.2.22D82',
         'hl': 'en', 'gl': 'US'
       };
       return c;
@@ -2701,7 +3013,7 @@ export class ShareParser {
     // ANDROID（默认，保持原行为）
     const c: Record<string, Object> = {
       'clientName': 'ANDROID',
-      'clientVersion': '21.26.364',
+      'clientVersion': '21.02.35',
       'androidSdkVersion': 30,
       'osName': 'Android',
       'osVersion': '11',
@@ -2716,7 +3028,7 @@ export class ShareParser {
   /** r595/r597：各客户端请求 UA */
   private static youtubeUaFor(profile: string): string {
     if (profile === 'ANDROID_VR') {
-      return 'com.google.android.apps.youtube.vr.oculus/1.60.19 (Linux; U; Android 12; en_US; Quest 3) gzip';
+      return 'com.google.android.apps.youtube.vr.oculus/1.65.10 (Linux; U; Android 12L; eureka-user Build/SQ3A.220605.009.A1) gzip';
     }
     if (profile === 'MWEB') {
       return 'Mozilla/5.0 (Linux; Android 13) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Mobile Safari/537.36';
@@ -2726,7 +3038,7 @@ export class ShareParser {
       return DESKTOP_UA;
     }
     if (profile === 'IOS') {
-      return 'com.google.ios.youtube/20.10.4 (iPhone16,2; U; CPU iOS 18_3_1 like Mac OS X)';
+      return 'com.google.ios.youtube/21.02.3 (iPhone16,2; U; CPU iOS 18_3_2 like Mac OS X;)';
     }
     if (profile === 'TV') {
       return 'Mozilla/5.0 (ChromiumStylePlatform) Cobalt/Version';
@@ -3041,7 +3353,42 @@ export class ShareParser {
     return `https://www.youtube.com/watch?v=${id}`;
   }
 
-  private static youtubeResultFromData(data: Record<string, Object>): ShareParseResult {
+  /**
+   * r753：profile/cookie 是拿到这组直链的客户端与登录会话——候选必须把对齐的
+   * UA/Referer/Origin/Cookie 一并带给下载任务。11:07 真机实证：MWEB 登录态
+   * 解析出的 itag18 直链，候选只带 www Referer、无 UA 无 Cookie，建任务后
+   * 整段 GET 与 aria2 全 403。Web 轨（profile 空）按 WEB 桌面身份 + 现取
+   * 浏览器 Cookie 组装；原生客户端不带网页 Cookie/Referer，只带自身 UA。
+   */
+  private static youtubeResultFromData(data: Record<string, Object>,
+    profile: string = '', cookie: string = ''): ShareParseResult {
+    const clientProfile: string = profile.length > 0 ? profile : 'WEB';
+    const baseProfile: string = clientProfile.endsWith('_AUTH')
+      ? clientProfile.substring(0, clientProfile.length - 5) : clientProfile;
+    const isWebProfile: boolean = baseProfile === 'WEB' || baseProfile === 'MWEB' ||
+      baseProfile === 'WEB_EMBEDDED' || clientProfile.endsWith('_AUTH');
+    let sessionCookie: string = cookie;
+    if (isWebProfile && sessionCookie.length === 0) {
+      try {
+        sessionCookie = webview.WebCookieManager.fetchCookieSync('https://www.youtube.com/');
+        if (sessionCookie.length === 0) {
+          sessionCookie = webview.WebCookieManager.fetchCookieSync('https://m.youtube.com/');
+        }
+      } catch (e) {
+        sessionCookie = '';
+      }
+    }
+    const origin: string = clientProfile === 'MWEB'
+      ? 'https://m.youtube.com' : 'https://www.youtube.com';
+    const candReferer: string = isWebProfile ? `${origin}/` : '';
+    const candCookies: string = isWebProfile ? sessionCookie : '';
+    const headerRec: Record<string, string> = {
+      'User-Agent': ShareParser.youtubeUaFor(baseProfile)
+    };
+    if (isWebProfile) {
+      headerRec['Origin'] = origin;
+    }
+    const candHeaders: string = JSON.stringify(headerRec);
     const details: Record<string, Object> | null = recOf(data['videoDetails']);
     let title: string = details ? strOf(details['title']) : '';
     if (title.length === 0) {
@@ -3055,7 +3402,11 @@ export class ShareParser {
     let audioUrl: string = '';
     let audioItag: number = 0;
     let audioMime: string = '';
+    let audioSizeBytes: number = 0;
     let videoOnly: boolean = false;
+    let qualityLabel: string = '';
+    let sizeBytes: number = 0;
+    let sizeEstimated: boolean = false;
     if (sd) {
       const progressive: YoutubeProgressivePick =
         ShareParser.pickProgressive(arrOf(sd['formats']));
@@ -3063,12 +3414,18 @@ export class ShareParser {
       chosenExt = progressive.ext;
       videoItag = progressive.itag;
       videoMime = progressive.mime;
+      qualityLabel = progressive.qualityLabel;
+      sizeBytes = progressive.sizeBytes;
+      sizeEstimated = progressive.sizeEstimated;
       if (chosenUrl.length === 0) {
         const adaptive: YoutubeTrackPick =
           ShareParser.pickAdaptiveVideo(arrOf(sd['adaptiveFormats']));
         chosenUrl = adaptive.url;
         videoItag = adaptive.itag;
         videoMime = adaptive.mime;
+        qualityLabel = adaptive.qualityLabel;
+        sizeBytes = adaptive.sizeBytes;
+        sizeEstimated = adaptive.sizeEstimated;
         chosenExt = adaptive.mime.toLowerCase().indexOf('webm') >= 0 ? 'webm' : 'mp4';
         videoOnly = chosenUrl.length > 0;
         // r598：分离流同时挑一条音频（audio/mp4，itag 140 优先），下完视频后引擎拉它合并
@@ -3078,6 +3435,10 @@ export class ShareParser {
           audioUrl = audio.url;
           audioItag = audio.itag;
           audioMime = audio.mime;
+          audioSizeBytes = audio.sizeBytes;
+          if (audio.sizeEstimated) {
+            sizeEstimated = true;
+          }
         }
       }
       logInfo(`[YT]选轨 mode=${videoOnly ? 'adaptive' : 'progressive'} videoItag=${videoItag} ` +
@@ -3091,7 +3452,7 @@ export class ShareParser {
         logWarn(`ShareParse youtube 逐格式无直链，改用 manifest 兜底: ${redactUrlForLog(manifest.url)}`);
         const mResult: ShareParseResult = new ShareParseResult();
         mResult.platform = 'YouTube';
-        mResult.referer = 'https://www.youtube.com/';
+        mResult.referer = candReferer;
         mResult.title = title;
         const mCand: ShareCandidate = new ShareCandidate();
         mCand.kind = 'video';
@@ -3099,7 +3460,9 @@ export class ShareParser {
         mCand.label = manifest.isDash ? 'DASH 流' : 'HLS 流';
         mCand.fileName = `${ShareParser.fileBase(title, 'YouTube视频')}.${manifest.isDash ? 'mpd' : 'm3u8'}`;
         mCand.platform = mResult.platform;
-        mCand.referer = mResult.referer;
+        mCand.referer = candReferer;
+        mCand.cookies = candCookies;
+        mCand.headers = candHeaders;
         mResult.candidates.push(mCand);
         mResult.captions = ShareParser.parseCaptionTracks(data);
         logWarn(`YouTube 解析成功（manifest 兜底）: ${title}`);
@@ -3116,18 +3479,79 @@ export class ShareParser {
     }
     const result: ShareParseResult = new ShareParseResult();
     result.platform = 'YouTube';
-    result.referer = 'https://www.youtube.com/';
+    result.referer = candReferer;
     result.title = title;
-    const c: ShareCandidate = new ShareCandidate();
-    c.kind = 'video';
-    c.url = chosenUrl;
-    // r598：音频流地址随候选下传，派发时写进任务的 audioUrl
-    c.audioUrl = audioUrl;
-    c.label = '视频';
-    c.fileName = `${ShareParser.fileBase(title, 'YouTube视频')}.${chosenExt}`;
-    c.platform = result.platform;
-    c.referer = result.referer;
-    result.candidates.push(c);
+    // r754：adaptive 明文 mp4 轨枚举多档候选（1080/720/480/360 降序，
+    // 最高档 twTop 默认选），每档配同一条音频轨、标视频+音频总大小，
+    // 文件名带档位后缀防派发同名去重；progressive 有声单文件作末位
+    // 兜底档。无 adaptive 明文轨或无音频时保持旧单候选行为。
+    const tiers: YoutubeTrackPick[] = sd
+      ? ShareParser.youtubeAdaptiveTiers(arrOf(sd['adaptiveFormats'])) : [];
+    const tierAudio: YoutubeTrackPick = sd
+      ? ShareParser.pickAdaptiveAudio(arrOf(sd['adaptiveFormats']))
+      : { url: '', itag: 0, mime: '', height: 0, sizeBytes: 0, sizeEstimated: false, qualityLabel: '' };
+    if (tiers.length > 0 && tierAudio.url.length > 0) {
+      const base: string = ShareParser.fileBase(title, 'YouTube视频');
+      for (let i: number = 0; i < tiers.length; i++) {
+        const t: YoutubeTrackPick = tiers[i];
+        const tc: ShareCandidate = new ShareCandidate();
+        tc.kind = 'video';
+        tc.url = t.url;
+        tc.audioUrl = tierAudio.url;
+        tc.label = t.qualityLabel.length > 0 ? t.qualityLabel : `${t.height}p`;
+        tc.sizeBytes = t.sizeBytes + tierAudio.sizeBytes;
+        tc.sizeEstimated = t.sizeEstimated || tierAudio.sizeEstimated;
+        tc.audioSizeBytes = tierAudio.sizeBytes;
+        tc.fileName = `${base}-${t.height}p.mp4`;
+        tc.platform = result.platform;
+        tc.referer = candReferer;
+        tc.cookies = candCookies;
+        tc.headers = candHeaders;
+        tc.twGroup = 0;
+        tc.twTop = i === 0;
+        result.candidates.push(tc);
+      }
+      if (!videoOnly && chosenUrl.length > 0) {
+        const pc: ShareCandidate = new ShareCandidate();
+        pc.kind = 'video';
+        pc.url = chosenUrl;
+        pc.label = `${qualityLabel.length > 0 ? qualityLabel : '视频'} 单文件`;
+        pc.sizeBytes = sizeBytes;
+        pc.sizeEstimated = sizeEstimated;
+        pc.fileName = `${base}.${chosenExt}`;
+        pc.platform = result.platform;
+        pc.referer = candReferer;
+        pc.cookies = candCookies;
+        pc.headers = candHeaders;
+        pc.twGroup = 0;
+        pc.twTop = false;
+        result.candidates.push(pc);
+      }
+      const labels: string[] = [];
+      for (const cand of result.candidates) {
+        labels.push(`${cand.label}/${cand.sizeBytes}`);
+      }
+      logInfo(`ShareParse youtube 候选 profile=${clientProfile} tiers=[${labels.join(',')}] ` +
+        `audioItag=${tierAudio.itag} hasCookie=${candCookies.length > 0}`);
+    } else {
+      const c: ShareCandidate = new ShareCandidate();
+      c.kind = 'video';
+      c.url = chosenUrl;
+      c.audioUrl = audioUrl;
+      c.label = qualityLabel.length > 0 ? qualityLabel : '视频';
+      c.sizeBytes = sizeBytes + audioSizeBytes;
+      c.sizeEstimated = sizeEstimated;
+      c.audioSizeBytes = audioSizeBytes;
+      c.fileName = `${ShareParser.fileBase(title, 'YouTube视频')}.${chosenExt}`;
+      c.platform = result.platform;
+      c.referer = candReferer;
+      c.cookies = candCookies;
+      c.headers = candHeaders;
+      logInfo(`ShareParse youtube 候选 profile=${clientProfile} label=${c.label} ` +
+        `sizeBytes=${c.sizeBytes} audioSizeBytes=${audioSizeBytes} ` +
+        `estimated=${sizeEstimated} hasCookie=${candCookies.length > 0}`);
+      result.candidates.push(c);
+    }
     // r340：字幕轨道一并带回（结果弹窗列出、可单独下成 SRT）
     result.captions = ShareParser.parseCaptionTracks(data);
     const fmtArr: Object[] | null = sd ? arrOf(sd['formats']) : null;
@@ -3135,7 +3559,80 @@ export class ShareParser {
     const fmtCount: number = (fmtArr ? fmtArr.length : 0) + (adpArr ? adpArr.length : 0);
     logInfo(`ShareParse youtube play=OK formats=${fmtCount} captions=${result.captions.length}`);
     logWarn(`YouTube 解析成功: ${title}`);
+    // r759：预组录制选档候选（探活全失败已登录时会话层换上，先弹选档再开录）
+    result.youtubeRecordTiers = ShareParser.youtubeRecordTiers(sd, title, result.platform);
     return result;
+  }
+
+  /** r759：录制选档候选——adaptiveFormats 按高度分档（不要求明文 url），
+   * 大小取 contentLength 或码率×时长，叠加最佳音频轨，标估算；无档位信息时
+   * 按标准码率表×时长估算四档（时长未知大小 0，弹窗标大小待确认）。 */
+  static youtubeRecordTiers(sd: Record<string, Object> | null, title: string,
+    platform: string): ShareCandidate[] {
+    const heights: number[] = [1080, 720, 480, 360];
+    const stdBitrate: Map<number, number> = new Map<number, number>();
+    stdBitrate.set(1080, 4500000); stdBitrate.set(720, 2200000);
+    stdBitrate.set(480, 1000000); stdBitrate.set(360, 600000);
+    const bestSize: Map<number, number> = new Map<number, number>();
+    const bestBitrate: Map<number, number> = new Map<number, number>();
+    let audioSize: number = 0;
+    let durSec: number = 0;
+    const adp: Object[] = sd ? (arrOf(sd['adaptiveFormats']) ?? []) : [];
+    for (const node of adp) {
+      const f: Record<string, Object> | null = recOf(node);
+      if (!f) { continue; }
+      const mime: string = strOf(f['mimeType']).toLowerCase();
+      const size: YoutubeFormatSize = youtubeFormatSize(f);
+      const durMs: number = numTextOf(f['approxDurationMs']);
+      if (durMs > 0) { durSec = Math.max(durSec, durMs / 1000); }
+      if (mime.indexOf('audio/') === 0) {
+        if (size.sizeBytes > audioSize) { audioSize = size.sizeBytes; }
+        continue;
+      }
+      if (mime.indexOf('video/') !== 0) { continue; }
+      const h: number = numOf(f['height']);
+      if (heights.indexOf(h) < 0) { continue; }
+      const b: number = numOf(f['bitrate']);
+      if (b > (bestBitrate.get(h) ?? 0)) {
+        bestBitrate.set(h, b);
+        bestSize.set(h, size.sizeBytes);
+      }
+    }
+    const base: string = ShareParser.fileBase(title, 'YouTube视频');
+    const out: ShareCandidate[] = [];
+    for (const h of heights) {
+      // 有真实档位信息时只列实际存在的档；全无信息时四档全列（播放器自回落）
+      if (bestSize.size > 0 && !bestSize.has(h)) { continue; }
+      const c: ShareCandidate = new ShareCandidate();
+      c.kind = 'video';
+      c.label = `${h}p 录制`;
+      let sz: number = bestSize.get(h) ?? 0;
+      if (sz <= 0 && durSec > 0) {
+        sz = Math.floor((stdBitrate.get(h) ?? 0) * durSec / 8);
+      }
+      c.sizeBytes = sz > 0 ? sz + audioSize : 0;
+      c.sizeEstimated = true;
+      c.audioSizeBytes = audioSize;
+      c.fileName = `${base}-${h}p.mp4`;
+      c.platform = platform;
+      c.twGroup = 0;
+      c.twTop = out.length === 0;
+      c.recordQuality = h;
+      out.push(c);
+    }
+    return out;
+  }
+
+  /** r759：无档位信息（年龄门抛错等）的录制选档兜底结果 */
+  static youtubeRecordFallbackResult(watchUrl: string): ShareParseResult {
+    const r: ShareParseResult = new ShareParseResult();
+    r.platform = 'YouTube';
+    r.title = 'YouTube视频';
+    r.youtubeProbeFailed = true;
+    r.youtubeLogin = true;
+    r.candidates = ShareParser.youtubeRecordTiers(null, r.title, r.platform);
+    for (const c of r.candidates) { c.recordWatchUrl = watchUrl; }
+    return r;
   }
 
   /** r340：从 player 响应里抠字幕轨道；结构对不上就返回空数组（字幕是附加信息，不拦解析） */
@@ -3187,17 +3684,16 @@ export class ShareParser {
    * 扩展名按真实 mime/itag 定（webm 系给 .webm），不写死 mp4。
    */
   private static pickProgressive(formats: Object[] | null): YoutubeProgressivePick {
-    const pick: YoutubeProgressivePick = { url: '', ext: 'mp4', itag: 0, mime: '' };
+    const empty: YoutubeProgressivePick = {
+      url: '', ext: 'mp4', itag: 0, mime: '', height: 0,
+      sizeBytes: 0, sizeEstimated: false, qualityLabel: ''
+    };
     if (!formats) {
-      return pick;
+      return empty;
     }
-    let url22: string = '';
-    let mime22: string = '';
-    let url18: string = '';
-    let mime18: string = '';
-    let bestUrl: string = '';
-    let bestItag: number = 0;
-    let bestMime: string = '';
+    let pick22: YoutubeProgressivePick | null = null;
+    let pick18: YoutubeProgressivePick | null = null;
+    let best: YoutubeProgressivePick | null = null;
     let bestHeight: number = -1;
     let bestBitrate: number = -1;
     for (let i: number = 0; i < formats.length; i++) {
@@ -3211,44 +3707,108 @@ export class ShareParser {
       }
       const itag: number = numOf(f['itag']);
       const mime: string = strOf(f['mimeType']).toLowerCase();
+      const size: YoutubeFormatSize = youtubeFormatSize(f);
+      const cand: YoutubeProgressivePick = {
+        url: u,
+        ext: mime.indexOf('webm') >= 0 || (itag >= 43 && itag <= 46) ? 'webm' : 'mp4',
+        itag: itag,
+        mime: mime.length > 0 ? mime : 'video/mp4',
+        height: numOf(f['height']),
+        sizeBytes: size.sizeBytes,
+        sizeEstimated: size.estimated,
+        qualityLabel: youtubeQualityLabel(f)
+      };
       if (itag === 22) {
-        url22 = u;
-        mime22 = mime;
+        pick22 = cand;
       } else if (itag === 18) {
-        url18 = u;
-        mime18 = mime;
+        pick18 = cand;
       }
       const h: number = numOf(f['height']);
       const b: number = numOf(f['bitrate']);
       if (h > bestHeight || (h === bestHeight && b > bestBitrate)) {
         bestHeight = h;
         bestBitrate = b;
-        bestUrl = u;
-        bestItag = itag;
-        bestMime = mime;
+        best = cand;
       }
     }
-    if (url22.length > 0) {
-      pick.url = url22;
-      pick.itag = 22;
-      pick.mime = mime22.length > 0 ? mime22 : 'video/mp4';
-      pick.ext = pick.mime.indexOf('webm') >= 0 ? 'webm' : 'mp4';
-      return pick;
+    if (pick22) {
+      return pick22;
     }
-    if (url18.length > 0) {
-      pick.url = url18;
-      pick.itag = 18;
-      pick.mime = mime18.length > 0 ? mime18 : 'video/mp4';
-      pick.ext = pick.mime.indexOf('webm') >= 0 ? 'webm' : 'mp4';
-      return pick;
+    if (pick18) {
+      return pick18;
     }
-    pick.url = bestUrl;
-    pick.itag = bestItag;
-    pick.mime = bestMime;
-    if ((bestItag >= 43 && bestItag <= 46) || bestMime.indexOf('webm') >= 0) {
-      pick.ext = 'webm';
+    return best ?? empty;
+  }
+
+  /**
+   * r754：adaptive 明文 video/mp4 轨按 height 分档（1080/720/480/360…，
+   * 封顶 1080 避免 4K 合并负担；全档 >1080 时取最低一档），同档取码率
+   * 最高、avc1 编码优先（合并产物兼容性），降序返回。webm/vp9 不进档
+   * （引擎合并只认 mp4）。无明文轨返回空数组，调用方走旧单候选路径。
+   */
+  private static youtubeAdaptiveTiers(formats: Object[] | null): YoutubeTrackPick[] {
+    const byHeight: Map<number, YoutubeTrackPick> = new Map<number, YoutubeTrackPick>();
+    const bitrateOf: Map<number, number> = new Map<number, number>();
+    if (!formats) {
+      return [];
     }
-    return pick;
+    for (const node of formats) {
+      const f: Record<string, Object> | null = recOf(node);
+      if (!f) {
+        continue;
+      }
+      const u: string = strOf(f['url']);
+      const mime: string = strOf(f['mimeType']).toLowerCase();
+      const height: number = numOf(f['height']);
+      if (u.length === 0 || mime.indexOf('video/mp4') !== 0 || height <= 0) {
+        continue;
+      }
+      const size: YoutubeFormatSize = youtubeFormatSize(f);
+      const cand: YoutubeTrackPick = {
+        url: u,
+        itag: numOf(f['itag']),
+        mime: strOf(f['mimeType']),
+        height: height,
+        sizeBytes: size.sizeBytes,
+        sizeEstimated: size.estimated,
+        qualityLabel: youtubeQualityLabel(f)
+      };
+      const b: number = numOf(f['bitrate']);
+      const prev: YoutubeTrackPick | undefined = byHeight.get(height);
+      if (!prev) {
+        byHeight.set(height, cand);
+        bitrateOf.set(height, b);
+        continue;
+      }
+      const prevAvc: boolean = prev.mime.toLowerCase().indexOf('avc1') >= 0;
+      const candAvc: boolean = mime.indexOf('avc1') >= 0;
+      const prevB: number = bitrateOf.get(height) ?? 0;
+      if ((candAvc && !prevAvc) || (candAvc === prevAvc && b > prevB)) {
+        byHeight.set(height, cand);
+        bitrateOf.set(height, b);
+      }
+    }
+    const heights: number[] = [];
+    byHeight.forEach((_v: YoutubeTrackPick, h: number) => {
+      heights.push(h);
+    });
+    heights.sort((a: number, b: number) => b - a);
+    const tiers: YoutubeTrackPick[] = [];
+    for (const h of heights) {
+      if (h <= 1080) {
+        const t: YoutubeTrackPick | undefined = byHeight.get(h);
+        if (t) {
+          tiers.push(t);
+        }
+      }
+    }
+    if (tiers.length === 0 && heights.length > 0) {
+      const lowest: YoutubeTrackPick | undefined = byHeight.get(heights[heights.length - 1]);
+      if (lowest) {
+        tiers.push(lowest);
+      }
+    }
+    return tiers.slice(0, 6);
   }
 
   /**
@@ -3256,16 +3816,17 @@ export class ShareParser {
    * （下回来是无声的，靠音频轨合并）。mime 须以 video/mp4|video/webm 开头。
    */
   private static pickAdaptiveVideo(formats: Object[] | null): YoutubeTrackPick {
-    const pick: YoutubeTrackPick = { url: '', itag: 0, mime: '' };
+    const empty: YoutubeTrackPick = {
+      url: '', itag: 0, mime: '', height: 0,
+      sizeBytes: 0, sizeEstimated: false, qualityLabel: ''
+    };
     if (!formats) {
-      return pick;
+      return empty;
     }
-    let mp4Url: string = '';
+    let mp4Pick: YoutubeTrackPick | null = null;
     let mp4Bitrate: number = -1;
-    let webmUrl: string = '';
+    let webmPick: YoutubeTrackPick | null = null;
     let webmBitrate: number = -1;
-    let webmItag: number = 0;
-    let webmMime: string = '';
     for (const node of formats) {
       const f: Record<string, Object> | null = recOf(node);
       if (!f) {
@@ -3277,30 +3838,32 @@ export class ShareParser {
       }
       const mime: string = strOf(f['mimeType']).toLowerCase();
       const b: number = numOf(f['bitrate']);
+      const size: YoutubeFormatSize = youtubeFormatSize(f);
+      const cand: YoutubeTrackPick = {
+        url: u,
+        itag: numOf(f['itag']),
+        mime: strOf(f['mimeType']),
+        height: numOf(f['height']),
+        sizeBytes: size.sizeBytes,
+        sizeEstimated: size.estimated,
+        qualityLabel: youtubeQualityLabel(f)
+      };
       if (mime.indexOf('video/mp4') === 0) {
         if (b > mp4Bitrate) {
           mp4Bitrate = b;
-          mp4Url = u;
-          pick.itag = numOf(f['itag']);
-          pick.mime = strOf(f['mimeType']);
+          mp4Pick = cand;
         }
       } else if (mime.indexOf('video/webm') === 0) {
         if (b > webmBitrate) {
           webmBitrate = b;
-          webmUrl = u;
-          webmItag = numOf(f['itag']);
-          webmMime = strOf(f['mimeType']);
+          webmPick = cand;
         }
       }
     }
-    if (mp4Url.length > 0) {
-      pick.url = mp4Url;
-      return pick;
+    if (mp4Pick) {
+      return mp4Pick;
     }
-    pick.url = webmUrl;
-    pick.itag = webmItag;
-    pick.mime = webmMime;
-    return pick;
+    return webmPick ?? empty;
   }
 
   /**
@@ -3310,7 +3873,10 @@ export class ShareParser {
    * 合格轨里优先 itag 140（m4a 128k，兼容性最好），否则码率最高。
    */
   private static pickAdaptiveAudio(formats: Object[] | null): YoutubeTrackPick {
-    const pick: YoutubeTrackPick = { url: '', itag: 0, mime: '' };
+    const pick: YoutubeTrackPick = {
+      url: '', itag: 0, mime: '', height: 0,
+      sizeBytes: 0, sizeEstimated: false, qualityLabel: ''
+    };
     if (!formats) {
       return pick;
     }
@@ -3338,6 +3904,7 @@ export class ShareParser {
     let fallbackItag: number = 0;
     let fallbackMime: string = '';
     let fallbackBitrate: number = -1;
+    let fallbackSize: YoutubeFormatSize = { sizeBytes: 0, estimated: false };
     for (const node of formats) {
       const f: Record<string, Object> | null = recOf(node);
       if (!f) {
@@ -3368,6 +3935,9 @@ export class ShareParser {
         pick.url = u;
         pick.itag = 140;
         pick.mime = mime;
+        const size140: YoutubeFormatSize = youtubeFormatSize(f);
+        pick.sizeBytes = size140.sizeBytes;
+        pick.sizeEstimated = size140.estimated;
         return pick;
       }
       const b: number = numOf(f['bitrate']);
@@ -3376,11 +3946,14 @@ export class ShareParser {
         fallbackUrl = u;
         fallbackItag = numOf(f['itag']);
         fallbackMime = mime;
+        fallbackSize = youtubeFormatSize(f);
       }
     }
     pick.url = fallbackUrl;
     pick.itag = fallbackItag;
     pick.mime = fallbackMime;
+    pick.sizeBytes = fallbackSize.sizeBytes;
+    pick.sizeEstimated = fallbackSize.estimated;
     return pick;
   }
 
