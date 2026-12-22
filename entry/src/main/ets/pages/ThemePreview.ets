@@ -95,7 +95,7 @@ export struct ThemePreview {
         .fontSize(13).fontColor(Theme.muted()).padding({ left: 16, right: 16, top: 12, bottom: 8 })
 
       Row({ space: 8 }) {
-        TextInput({ placeholder: '主题 JSON 地址，如 https://…/theme.json', text: this.themeUrl })
+        TextInput({ placeholder: '主题 JSON 地址，如 https://…/theme.json', text: this.themeUrl }).backgroundColor(Theme.inputBg())
           .layoutWeight(1)
           .onChange((v: string) => {
             this.themeUrl = v;
@@ -104,7 +104,7 @@ export struct ThemePreview {
           if (this.themeUrl.trim().length > 0) {
             this.fetchTheme(this.themeUrl.trim());
           }
-        }).systemMaterial(Theme.material()).backgroundColor(Theme.glass()).fontColor(Theme.text()).backgroundBlurStyle(BlurStyle.Thin)}.padding({ left: 16, right: 16, bottom: 8 })
+        })/* r819 内容区假挂载删，统一玻璃回落 */.backgroundColor(Theme.glass()).fontColor(Theme.text()).backgroundEffect(Theme.glassEffect())}.padding({ left: 16, right: 16, bottom: 8 })
 
       Button('从本地 theme.idmtheme 导入').border({ width: 1, color: Theme.controlBorder() }).padding({ left: 18, right: 18 }).onClick(async () => {
         try {
@@ -117,7 +117,7 @@ export struct ThemePreview {
         } catch (e) {
           promptAction.showToast({ message: `导入失败: ${(e as Error).message}` });
         }
-      }).margin({ left: 16, bottom: 8 }).systemMaterial(Theme.material()).backgroundColor(Theme.glass()).fontColor(Theme.text()).backgroundBlurStyle(BlurStyle.Thin)
+      }).margin({ left: 16, bottom: 8 })/* r819 内容区假挂载删，统一玻璃回落 */.backgroundColor(Theme.glass()).fontColor(Theme.text()).backgroundEffect(Theme.glassEffect())
         if (this.loading) {
         Text('拉取中…').fontSize(14).fontColor(Theme.muted()).padding(16)
       } else if (this.errorMsg.length > 0) {
@@ -131,7 +131,7 @@ export struct ThemePreview {
           Text(this.theme.description).fontSize(14).fontColor(Theme.text())
           Row() {
             Text('强调色：').fontSize(14).fontColor(Theme.text())
-            Button('').width(36).height(36).backgroundColor(Theme.withAlpha(this.theme.accentColor, 'B3')).borderRadius(18).systemMaterial(Theme.material(this.theme.accentColor)).backgroundBlurStyle(BlurStyle.Thin)
+            Button('').width(36).height(36).backgroundColor(Theme.withAlpha(this.theme.accentColor, 'B3')).borderRadius(18).systemMaterial(Theme.material(this.theme.accentColor)) // r820 真材质不叠自绘
             Text(this.theme.accentColor).fontSize(14).fontColor(Theme.muted())
           }.padding({ top: 8 })
           Text(this.theme.url).fontSize(12).fontColor(Theme.muted()).maxLines(1)

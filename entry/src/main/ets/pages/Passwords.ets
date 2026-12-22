@@ -29,8 +29,11 @@ export struct Passwords {
    * 条目时去掉自有横向 padding（List padding 承担），余逐项不变 */
   @Builder
   private passwordsDescRow(inList: boolean) {
-    Text('浏览器保存的网站账号。密码 AES 加密存储，这里不显示原文；打开对应网站时自动填。')
+    Column() {
+      Text('已保存密码').fontSize(16).fontWeight(FontWeight.Bold).fontColor(Theme.text()).padding({ left: inList ? 0 : 16, right: inList ? 0 : 16, bottom: 4 })
+      Text('浏览器保存的网站账号。密码 AES 加密存储，这里不显示原文；打开对应网站时自动填。')
       .fontSize(13).fontColor(Theme.muted()).padding({ left: inList ? 0 : 16, right: inList ? 0 : 16, bottom: 8 })
+    }.alignItems(HorizontalAlign.Start)
   }
 
   build(): void {
@@ -73,6 +76,6 @@ export struct Passwords {
           })
         }.layoutWeight(1).width('100%').padding({ left: 16, right: 16 })
       }
-    }.padding({ bottom: Immersive.navBarHeightVp + 24 }).width('100%').height('100%').backgroundColor(Theme.background())
+    }.padding({ bottom: 8 }) // r864 去底部灰色遮挡带.width('100%').height('100%').backgroundColor(Theme.background())
   }
 }

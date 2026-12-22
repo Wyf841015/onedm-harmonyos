@@ -260,6 +260,18 @@ export class FileLister {
    * force=true 时等在飞扫描落定后强制重扫。公共目录尚未确立时先
    * ensurePublicDirPath 确立（失败降级只扫沙箱）。
    */
+  /** r831：外部已改动下载目录（文件页删散文件走回收站、不经引擎
+   * emitRemoved 递增脏标记）时作废内存缓存——原 deleteSelected 后
+   * refresh() 命中旧缓存，已删行残影留到重启才消失。递增脏标记 +
+   * 清内存缓存，下一次 listDownloadDir 必真扫并重写磁盘快照 */
+  static invalidateCache(): void {
+    AppStorage.setOrCreate<number>('filesDirtyTick',
+      (AppStorage.get<number>('filesDirtyTick') ?? 0) + 1);
+    FileLister.cachedFiles = null;
+    FileLister.cachedKey = '';
+    FileLister.cachedDirtyTick = -1;
+  }
+
   static async listDownloadDir(context?: common.Context,
     force: boolean = false): Promise<ListedFile[]> {
     if (!force) {

@@ -21,13 +21,20 @@ export class NavStore {
   }
 
   /** 打开一个目标页；param 是给目标页的参数对象（如 { taskId }），不需要可省略 */
+  private static settingsPages: string[] = ['About', 'Logs', 'Aria2Settings', 'DriveBrowser', 'ManualFilters',
+    'Passwords', 'SchedulerPage', 'SiteSettingsList', 'UrlAppMapping',
+    'SettingsDownload', 'SettingsBrowser', 'SettingsEngine', 'SettingsLanguage', 'SettingsAppearance']; // r863 五子页统一压栈
+
   static push(name: string, param?: ESObject): void {
-    NavStore.stack.pushPath({ name: name, param: param });
+    // r857 设置二级页关系统转场，改目标页自带整页滑入（同更多下载）
+    NavStore.stack.pushPath({ name: name, param: param }, NavStore.settingsPages.indexOf(name) < 0);
   }
 
-  /** 返回上一级 */
+  /** 返回上一级；r860 设置二级页关系统弹出动画，改目标页自带整页滑出（与进入对等） */
   static pop(): void {
-    NavStore.stack.pop();
+    const names: string[] = NavStore.stack.getAllPathName();
+    const top: string = names.length > 0 ? names[names.length - 1] : '';
+    NavStore.stack.pop(NavStore.settingsPages.indexOf(top) < 0);
   }
 
   /** 回到栈底（主入口 'Home' 目标页）：弹掉它之上的全部目标页，Home 本身保留 */

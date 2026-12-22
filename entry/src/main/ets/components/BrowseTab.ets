@@ -52,8 +52,6 @@ export struct BrowseTab {
   /** r481：浅/深两份中性材质实例的缓存（材质对象不可变，按主题各造一份、
    * 切换时换实例——与 Theme.material() 的按 key 缓存同理，不每次 build 现造）。
    * 取值走 currentStartBtnMaterial()，浅色份与 r476–r480 的单份逐字一致。 */
-  private startBtnMaterialLight: uiMaterial.ImmersiveMaterial | undefined = undefined;
-  private startBtnMaterialDark: uiMaterial.ImmersiveMaterial | undefined = undefined;
   /** r481：主题重画计数（r369/r370 同款式，MainTabs/HomeTab/BrowserLite 通用）。
    * 本页 build 里的 Theme.* 都是静态调用、不读任何 @State，细粒度渲染下
    * 不在任何状态的依赖集里——页面活着时切外观（设置页改主题、光感自动
@@ -88,31 +86,12 @@ export struct BrowseTab {
    * 材质时返回 undefined（四处回落 r454 玻璃配方，与改前一致）。
    */
   private currentStartBtnMaterial(): uiMaterial.ImmersiveMaterial | undefined {
-    if (!this.startBtnMaterialSupported) {
+    // r825：全包统一底栏材质——直接复用 Theme.barMaterial() 同一缓存实例，
+    // 不再自造 ULTRA_THIN+tint+colorInvert 的起始页专用材质。
+    if (!this.startBtnMaterialSupported || this.themeTick < 0) {
       return undefined;
     }
-    if (this.themeTick >= 0 && Theme.isDark()) {
-      if (this.startBtnMaterialDark === undefined) {
-        this.startBtnMaterialDark = new uiMaterial.ImmersiveMaterial({
-          style: uiMaterial.ImmersiveStyle.THIN,
-          materialColor: '#991E1E1E',
-          colorInvert: true,
-          interactive: true,
-          lightEffect: { color: '#FFFFFF' }
-        });
-      }
-      return this.startBtnMaterialDark;
-    }
-    if (this.startBtnMaterialLight === undefined) {
-      this.startBtnMaterialLight = new uiMaterial.ImmersiveMaterial({
-        style: uiMaterial.ImmersiveStyle.THIN,
-        materialColor: '#80FFFFFF',
-        colorInvert: true,
-        interactive: true,
-        lightEffect: { color: '#007AFF' }
-      });
-    }
-    return this.startBtnMaterialLight;
+    return Theme.barMaterial();
   }
 
   /** r481：「搜索」小钮底色跟随主题（读 themeTick 挂依赖，同材质口径）。
@@ -204,7 +183,7 @@ export struct BrowseTab {
         }.height(44).borderRadius(22).margin({ left: 24, right: 24 })
         .selectedColor(Color.Transparent)
         .backgroundColor(this.startBtnMaterialSupported ? Color.Transparent : this.themeGlass())
-        .backgroundBlurStyle(this.startBtnMaterialSupported ? BlurStyle.NONE : BlurStyle.Thin)
+        .backgroundEffect(this.startBtnMaterialSupported ? Theme.noEffect() : Theme.glassEffect())
         .border({ width: this.startBtnMaterialSupported ? 0 : 1, color: this.themeBorder() })
         .systemMaterial(this.currentStartBtnMaterial())
         .onChange(() => {
@@ -219,7 +198,7 @@ export struct BrowseTab {
             // r476：同 ⋯ 钮——Toggle 承载原地真材质，不支持时回落玻璃配方
             // r479：selectedColor 透明 + isOn $$ 绑定，防选中蓝残留（类头注）
             .backgroundColor(this.startBtnMaterialSupported ? Color.Transparent : this.themeGlass())
-            .backgroundBlurStyle(this.startBtnMaterialSupported ? BlurStyle.NONE : BlurStyle.Thin)
+            .backgroundEffect(this.startBtnMaterialSupported ? Theme.noEffect() : Theme.glassEffect())
             .border({ width: this.startBtnMaterialSupported ? 0 : 1, color: this.themeBorder() })
             .systemMaterial(this.currentStartBtnMaterial())
             .selectedColor(Color.Transparent)
@@ -235,7 +214,7 @@ export struct BrowseTab {
             // r476：同 ⋯ 钮——Toggle 承载原地真材质，不支持时回落玻璃配方
             // r479：selectedColor 透明 + isOn $$ 绑定，防选中蓝残留（类头注）
             .backgroundColor(this.startBtnMaterialSupported ? Color.Transparent : this.themeGlass())
-            .backgroundBlurStyle(this.startBtnMaterialSupported ? BlurStyle.NONE : BlurStyle.Thin)
+            .backgroundEffect(this.startBtnMaterialSupported ? Theme.noEffect() : Theme.glassEffect())
             .border({ width: this.startBtnMaterialSupported ? 0 : 1, color: this.themeBorder() })
             .systemMaterial(this.currentStartBtnMaterial())
             .selectedColor(Color.Transparent)

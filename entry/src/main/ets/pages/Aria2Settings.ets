@@ -33,7 +33,7 @@ struct Aria2EditDialog {
   build() {
     Column({ space: 8 }) {
       Text(this.title).fontSize(18).fontWeight(FontWeight.Bold).fontColor(Theme.text()).width('100%').textAlign(TextAlign.Start)
-      TextInput({ text: this.local, placeholder: this.value }).height(44).borderRadius(22)
+      TextInput({ text: this.local, placeholder: this.value }).backgroundColor(Theme.inputBg()).height(44).borderRadius(22)
         .padding({ left: 16, right: 16 })
         .type(this.isNumber ? InputType.Number : InputType.Normal)
         .onChange((v: string) => {
@@ -41,7 +41,7 @@ struct Aria2EditDialog {
         })
       Row({ space: 12 }) {
         Button('保存').border({ width: 1, color: Theme.controlBorder() }).layoutWeight(1).height(48).borderRadius(24).fontSize(15)
-          .systemMaterial(Theme.material()).backgroundColor(Theme.glass()).fontColor(Theme.text()).backgroundBlurStyle(BlurStyle.Thin).focusable(false)
+          /* r819 内容区假挂载删，统一玻璃回落 */.backgroundColor(Theme.dialogBtnBg()) /* r821 弹窗按钮白底 */.fontColor(Theme.text()).focusable(false)
           .onClick(() => {
             this.onSave(this.local);
           })
@@ -175,6 +175,7 @@ export struct Aria2Settings {
       cornerRadius: 24,
       width: '92%',
       maskColor: 'rgba(0, 0, 0, 0.22)',
+      backgroundBlurStyle: Theme.dialogBlurStyle(), // r822 所有弹窗统一模糊背景
       systemMaterial: Theme.materialOrFallback()
     });
     this.editController.open();
@@ -207,6 +208,7 @@ export struct Aria2Settings {
       cornerRadius: 24,
       width: '92%',
       maskColor: 'rgba(0, 0, 0, 0.22)',
+      backgroundBlurStyle: Theme.dialogBlurStyle(), // r822 所有弹窗统一模糊背景
       systemMaterial: Theme.materialOrFallback()
     });
     this.editController.open();
@@ -240,6 +242,7 @@ export struct Aria2Settings {
       cornerRadius: 16,
       width: menuW, // r781：按文字自适应宽
       maskColor: 'rgba(0, 0, 0, 0.22)',
+      backgroundBlurStyle: Theme.dialogBlurStyle(), // r822 所有弹窗统一模糊背景
       systemMaterial: Theme.materialOrFallback()
     });
     this.optionController.open();
@@ -250,7 +253,7 @@ export struct Aria2Settings {
       Column() {
         // r423：栏高占位（topInsetVp + 56）
         Column().width('100%').height(this.topInsetVp + 56)
-        Text('基础设置').fontSize(16).fontWeight(FontWeight.Bold).fontColor(Theme.text())
+        Text('并发与分片') // r873.fontSize(16).fontWeight(FontWeight.Bold).fontColor(Theme.text())
           .width('100%').textAlign(TextAlign.Center).padding({ top: 20, bottom: 8 })
         Column() {
           this.valueRow('最大同时下载数', `${this.maxConcurrent}`, () => {
@@ -275,7 +278,7 @@ export struct Aria2Settings {
           })
         }.padding(12).backgroundColor(Theme.surface()).borderRadius(8).alignItems(HorizontalAlign.Start)
 
-        Text('下载设置').fontSize(16).fontWeight(FontWeight.Bold).fontColor(Theme.text())
+        Text('限速与续传').fontSize(16).fontWeight(FontWeight.Bold).fontColor(Theme.text())
           .width('100%').textAlign(TextAlign.Center).padding({ top: 20, bottom: 8 })
         Column() {
           this.valueRow('全局最大下载速度', this.maxOverallDownloadLimitKBps === 0 ? '不限制' : `${this.maxOverallDownloadLimitKBps} KB/s`, () => {
@@ -291,6 +294,7 @@ export struct Aria2Settings {
           this.toggleRow('断点续传', this.continueDownload, (v: boolean) => {
             this.continueDownload = v;
           })
+          Text('存储').fontSize(15).fontWeight(FontWeight.Bold).fontColor(Theme.text()).padding({ top: 12, bottom: 4 })
           this.valueRow('文件预分配方式', this.fileAllocation, () => {
             this.editFileAllocation();
           })
@@ -301,12 +305,9 @@ export struct Aria2Settings {
           })
         }.padding(12).backgroundColor(Theme.surface()).borderRadius(8).alignItems(HorizontalAlign.Start)
 
-        Text('高级设置').fontSize(16).fontWeight(FontWeight.Bold).fontColor(Theme.text())
+        Text('网络与重试').fontSize(16).fontWeight(FontWeight.Bold).fontColor(Theme.text())
           .width('100%').textAlign(TextAlign.Center).padding({ top: 20, bottom: 8 })
         Column() {
-          this.valueRow('User-Agent', this.userAgent, () => {
-            this.editUserAgent();
-          })
           this.valueRow('连接超时时间', `${this.connectTimeoutSec} 秒`, () => {
             this.editNumber('连接超时时间（秒）', this.connectTimeoutSec, 10, 300, 60, (v: number) => {
               this.connectTimeoutSec = v;
@@ -326,6 +327,10 @@ export struct Aria2Settings {
             this.editNumber('重试等待时间（秒）', this.retryWaitSec, 0, 60, 3, (v: number) => {
               this.retryWaitSec = v;
             });
+          })
+          Text('身份标识').fontSize(15).fontWeight(FontWeight.Bold).fontColor(Theme.text()).padding({ top: 12, bottom: 4 })
+          this.valueRow('User-Agent', this.userAgent, () => {
+            this.editUserAgent();
           })
         }.padding(12).backgroundColor(Theme.surface()).borderRadius(8).alignItems(HorizontalAlign.Start)
       }.padding({ left: 16, right: 16, bottom: Immersive.navBarHeightVp + 24 }).backgroundColor(Theme.background())

@@ -31,10 +31,10 @@ export struct CapturedLinks {
         Blank()
         Button('全部下载').border({ width: 1, color: Theme.controlBorder() }).padding({ left: 18, right: 18 }).onClick(() => {
           this.downloadAll();
-        }).systemMaterial(Theme.material()).backgroundColor(Theme.glass()).fontColor(Theme.text()).backgroundBlurStyle(BlurStyle.Thin)
+        })/* r819 内容区假挂载删，统一玻璃回落 */.backgroundColor(Theme.glass()).fontColor(Theme.text()).backgroundEffect(Theme.glassEffect())
         Button('清空').border({ width: 1, color: Theme.controlBorder() }).padding({ left: 18, right: 18 }).onClick(() => {
           this.clearAll();
-        }).systemMaterial(Theme.material()).backgroundColor(Theme.glass()).fontColor(Theme.text()).backgroundBlurStyle(BlurStyle.Thin)}.padding({ left: 16, right: 16, top: 12, bottom: 12 })
+        })/* r819 内容区假挂载删，统一玻璃回落 */.backgroundColor(Theme.glass()).fontColor(Theme.text()).backgroundEffect(Theme.glassEffect())}.padding({ left: 16, right: 16, top: 12, bottom: 12 })
 
       if (this.links.length === 0) {
         Text('还没有捕获到视频链接。去浏览器打开一个视频页面，播放后嗅探到的地址会出现在这里。')
@@ -66,10 +66,10 @@ export struct CapturedLinks {
                 Row({ space: 8 }) {
                   Button('下载').border({ width: 1, color: Theme.controlBorder() }).padding({ left: 18, right: 18 }).onClick(() => {
                     this.downloadOne(link);
-                  }).systemMaterial(Theme.material()).backgroundColor(Theme.glass()).fontColor(Theme.text()).backgroundBlurStyle(BlurStyle.Thin)
+                  })/* r819 内容区假挂载删，统一玻璃回落 */.backgroundColor(Theme.glass()).fontColor(Theme.text()).backgroundEffect(Theme.glassEffect())
         Button('删除').border({ width: 1, color: Theme.controlBorder() }).padding({ left: 18, right: 18 }).onClick(() => {
                     this.removeOne(link.url);
-                  }).systemMaterial(Theme.material())
+                  })/* r819 内容区假挂载删，统一玻璃回落 */
                 }.padding({ top: 4 })
               }
               .padding(12)

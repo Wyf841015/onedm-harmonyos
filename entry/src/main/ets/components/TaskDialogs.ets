@@ -2350,7 +2350,7 @@ export struct NewDownloadDialog {
         .defaultFocus(true)
         .enableKeyboardOnFocus(true)
         .height(40)
-        .backgroundColor(Theme.isDark() ? '#262629' : '#F2F3F5')
+        .backgroundColor(Theme.inputBg())
         .borderRadius(20)
         .placeholderColor('#8E8E93')
         .fontColor($r('sys.color.font_primary'))
@@ -2361,7 +2361,7 @@ export struct NewDownloadDialog {
       if (this.stage === 'edit' && this.mode === 'ftp') {
         TextInput({ placeholder: '用户名（可空 = 匿名）', text: this.localUser }).height(44).borderRadius(22).padding({ left: 16, right: 16 })
           .height(40)
-          .backgroundColor(Theme.isDark() ? '#262629' : '#F2F3F5')
+          .backgroundColor(Theme.inputBg())
           .borderRadius(20)
           .placeholderColor('#8E8E93')
           .fontColor($r('sys.color.font_primary'))
@@ -2370,7 +2370,7 @@ export struct NewDownloadDialog {
           })
         TextInput({ placeholder: '密码（可空）', text: this.localPass }).height(44).borderRadius(22).padding({ left: 16, right: 16 })
           .height(40)
-          .backgroundColor(Theme.isDark() ? '#262629' : '#F2F3F5')
+          .backgroundColor(Theme.inputBg())
           .borderRadius(20)
           .placeholderColor('#8E8E93')
           .fontColor($r('sys.color.font_primary'))
@@ -2385,7 +2385,7 @@ export struct NewDownloadDialog {
       Column({ space: 8 }) {
       TextInput({ placeholder: '文件名（空 = 自动）', text: this.localFileName, controller: this.fileNameInputController }).height(44).borderRadius(22).padding({ left: 16, right: 16 })
         .height(40)
-        .backgroundColor(Theme.isDark() ? '#262629' : '#F2F3F5')
+        .backgroundColor(Theme.inputBg())
         .borderRadius(20)
         .placeholderColor('#8E8E93')
         .fontColor($r('sys.color.font_primary'))
@@ -2401,10 +2401,10 @@ export struct NewDownloadDialog {
       if (this.busyText.length > 0) {
         Button('取消')
           .border({ width: 1, color: Theme.controlBorder() })
-          .systemMaterial(Theme.material())
+          /* r819 内容区假挂载删，统一玻璃回落 */
           .width('100%').height(48).borderRadius(24)
           .fontSize(15)
-          .backgroundColor(Theme.glass()).backgroundBlurStyle(BlurStyle.Thin)
+          .backgroundColor(Theme.dialogBtnBg()) /* r821 弹窗按钮白底 */
           .fontColor(Theme.text())
           .focusable(false)
           .onClick(() => {
@@ -2415,10 +2415,10 @@ export struct NewDownloadDialog {
         Row({ space: 12 }) {
           Button('取消')
             .border({ width: 1, color: Theme.controlBorder() })
-            .systemMaterial(Theme.material())
+            /* r819 内容区假挂载删，统一玻璃回落 */
             .layoutWeight(1).height(48).borderRadius(24)
             .fontSize(15)
-            .backgroundColor(Theme.glass()).backgroundBlurStyle(BlurStyle.Thin)
+            .backgroundColor(Theme.dialogBtnBg()) /* r821 弹窗按钮白底 */
             .fontColor(Theme.text())
             .focusable(false)
             .onClick(() => {
@@ -2426,10 +2426,10 @@ export struct NewDownloadDialog {
             })
           Button('下载')
             .border({ width: 1, color: Theme.controlBorder() })
-            .systemMaterial(Theme.material())
+            /* r819 内容区假挂载删，统一玻璃回落 */
             .layoutWeight(1).height(48).borderRadius(24)
             .fontSize(15)
-            .backgroundColor(Theme.glass()).backgroundBlurStyle(BlurStyle.Thin)
+            .backgroundColor(Theme.dialogBtnBg()) /* r821 弹窗按钮白底 */
             .fontColor(Theme.text())
             .focusable(false)
             .onClick(() => {
@@ -2816,9 +2816,9 @@ export struct QualitySelectDialog {
             .fontSize(13).fontColor(Theme.muted()).layoutWeight(1)
           Button(this.selectedIndices.length >= this.groupCount() ? '全不选' : '全选')
             .border({ width: 1, color: Theme.controlBorder() })
-            .systemMaterial(Theme.material()).padding({ left: 14, right: 14 })
+            /* r819 内容区假挂载删，统一玻璃回落 */.padding({ left: 14, right: 14 })
             .height(32).borderRadius(16).fontSize(13)
-            .backgroundColor(Theme.glass()).backgroundBlurStyle(BlurStyle.Thin)
+            .backgroundColor(Theme.glass()).backgroundEffect(Theme.glassEffect())
             .fontColor($r('sys.color.font_primary'))
             .onClick(() => {
               this.toggleAll();
@@ -2843,8 +2843,8 @@ export struct QualitySelectDialog {
         Row({ space: 12 }) {
           Button('取消')
             .border({ width: 1, color: Theme.controlBorder() })
-            .systemMaterial(Theme.material()).layoutWeight(1).height(48).borderRadius(24)
-            .fontSize(15).backgroundColor(Theme.glass()).backgroundBlurStyle(BlurStyle.Thin)
+            /* r819 内容区假挂载删，统一玻璃回落 */.layoutWeight(1).height(48).borderRadius(24)
+            .fontSize(15).backgroundColor(Theme.dialogBtnBg()) /* r821 弹窗按钮白底 */
             .fontColor(Theme.text()).focusable(false)
             .onClick(() => {
               this.onCancel();
@@ -2853,8 +2853,8 @@ export struct QualitySelectDialog {
           Button(this.errorText.length > 0 ? this.fallbackText :
             '下载')
             .border({ width: 1, color: Theme.controlBorder() })
-            .systemMaterial(Theme.material()).layoutWeight(1).height(48).borderRadius(24)
-            .fontSize(15).backgroundColor(Theme.glass()).backgroundBlurStyle(BlurStyle.Thin)
+            /* r819 内容区假挂载删，统一玻璃回落 */.layoutWeight(1).height(48).borderRadius(24)
+            .fontSize(15).backgroundColor(Theme.dialogBtnBg()) /* r821 弹窗按钮白底 */
             .fontColor(Theme.text()).focusable(false)
             .onClick(() => {
               if (this.selectedIndices.length === 0 && this.errorText.length === 0) {
@@ -8089,13 +8089,13 @@ export struct ShareParsePanel {
         // 收尾（撤 r435–r437 的整页式 Blank 锚定/居中，见结构体头注）。
         if (!this.embedded) {
           Text('解析分享链接').fontSize(18).fontWeight(FontWeight.Bold).fontColor(Theme.text()).width('100%').textAlign(TextAlign.Start)
-          TextInput({ placeholder: '粘贴分享链接或整段分享文案', text: this.localText, controller: this.parseInputController })
+          TextInput({ placeholder: '粘贴分享链接或整段分享文案', text: this.localText, controller: this.parseInputController }).backgroundColor(Theme.inputBg())
           .id('shareParseInput')
           // 打开自动获焦弹输入法；autoParse 入口马上自动解析并收键盘，不先弹免闪
           .defaultFocus(!this.autoParse)
           .enableKeyboardOnFocus(true)
           .height(40)
-          .backgroundColor(Theme.isDark() ? '#262629' : '#F2F3F5')
+          .backgroundColor(Theme.inputBg())
           .borderRadius(20)
           .padding({ left: 16, right: 16 })
           .placeholderColor('#8E8E93')
@@ -8115,10 +8115,10 @@ export struct ShareParsePanel {
           Button('取消')
             .focusable(false)
             .border({ width: 1, color: Theme.controlBorder() })
-            .systemMaterial(Theme.material())
+            /* r819 内容区假挂载删，统一玻璃回落 */
             .width('100%').height(48).borderRadius(24)
             .fontSize(15)
-            .backgroundColor(Theme.glass()).backgroundBlurStyle(BlurStyle.Thin)
+            .backgroundColor(Theme.dialogBtnBg()) /* r821 弹窗按钮白底 */
             .fontColor(Theme.text())
             .onClick(() => {
               this.submitParse();
@@ -8129,10 +8129,10 @@ export struct ShareParsePanel {
             Button('取消')
               .focusable(false)
               .border({ width: 1, color: Theme.controlBorder() })
-              .systemMaterial(Theme.material())
+              /* r819 内容区假挂载删，统一玻璃回落 */
               .layoutWeight(1).height(48).borderRadius(24)
               .fontSize(15)
-              .backgroundColor(Theme.glass()).backgroundBlurStyle(BlurStyle.Thin)
+              .backgroundColor(Theme.dialogBtnBg()) /* r821 弹窗按钮白底 */
               .fontColor(Theme.text())
               .onClick(() => {
                 this.onCancelRequest();
@@ -8140,10 +8140,10 @@ export struct ShareParsePanel {
             Button('解析')
               .focusable(false)
               .border({ width: 1, color: Theme.controlBorder() })
-              .systemMaterial(Theme.material())
+              /* r819 内容区假挂载删，统一玻璃回落 */
               .layoutWeight(1).height(48).borderRadius(24)
               .fontSize(15)
-              .backgroundColor(Theme.glass()).backgroundBlurStyle(BlurStyle.Thin)
+              .backgroundColor(Theme.dialogBtnBg()) /* r821 弹窗按钮白底 */
               .fontColor(Theme.text())
               .onClick(() => {
                 this.submitParse();
@@ -8560,22 +8560,22 @@ export struct ShareResultPanel {
     return '';
   }
 
-  /** r773：统一 44x44 缩略图槽（视频封面/图片真图，探不到官方图标占位同尺寸），
+  /** r773：统一 56x56 缩略图槽 r878 与文件页一致（视频封面/图片真图，探不到官方图标占位同尺寸），
    * 所有候选行标题左对齐同一竖线 */
   @Builder
   private candidateThumb(i: number) {
     Stack() {
       if (this.candidateThumbSrc(i).length > 0) {
-        Image(this.candidateThumbSrc(i)).width(44).height(44).borderRadius(8)
+        Image(this.candidateThumbSrc(i)).width(56).height(56).borderRadius(12)
           .objectFit(ImageFit.Cover)
       } else {
-        SymbolGlyph(this.result.candidates[i].kind === 'audio' ?
-          $r('sys.symbol.music_note_list') :
-          (this.result.candidates[i].kind === 'image' ? $r('sys.symbol.picture_fill') :
-            $r('sys.symbol.video_fill')))
-          .fontSize(24).fontColor(['#007AFF'])
+        Image(this.result.candidates[i].kind === 'audio' ?
+          $r('app.media.file_audio') :
+          (this.result.candidates[i].kind === 'image' ? $r('app.media.file_image') :
+            $r('app.media.file_video')))
+          .width(56).height(56).objectFit(ImageFit.Cover)
       }
-    }.width(44).height(44).borderRadius(8).flexShrink(0)
+    }.width(56).height(56).borderRadius(12).clip(true).flexShrink(0)
     .backgroundColor('rgba(128,128,128,0.12)')
     .alignContent(Alignment.Center)
   }
@@ -8599,9 +8599,9 @@ export struct ShareResultPanel {
         .fontSize(13).fontColor(Theme.muted()).layoutWeight(1)
       Button(this.isAllCandidatesSelected() ? '全不选' : '全选')
         .border({ width: 1, color: Theme.controlBorder() })
-        .systemMaterial(Theme.material()).padding({ left: 16, right: 16 })
+        /* r819 内容区假挂载删，统一玻璃回落 */.padding({ left: 16, right: 16 })
         .height(36).borderRadius(18).fontSize(14)
-        .backgroundColor(Theme.glass()).backgroundBlurStyle(BlurStyle.Thin)
+        .backgroundColor(Theme.glass()).backgroundEffect(Theme.glassEffect())
         .fontColor(Theme.text()).focusable(false)
         .onClick(() => { this.toggleAllCandidates(); })
     }.width('100%').padding({ right: 32 })
@@ -8614,8 +8614,8 @@ export struct ShareResultPanel {
       if (this.showCancel) {
         Button('取消')
           .border({ width: 1, color: Theme.controlBorder() })
-          .systemMaterial(Theme.material()).layoutWeight(1).height(48).borderRadius(24).fontSize(15)
-          .backgroundColor(Theme.glass()).backgroundBlurStyle(BlurStyle.Thin)
+          /* r819 内容区假挂载删，统一玻璃回落 */.layoutWeight(1).height(48).borderRadius(24).fontSize(15)
+          .backgroundColor(Theme.dialogBtnBg()) /* r821 弹窗按钮白底 */
           .fontColor(Theme.text()).focusable(false)
           .onClick(() => {
             this.onRequestClose();
@@ -8623,8 +8623,8 @@ export struct ShareResultPanel {
       }
       Button('下载')
         .border({ width: 1, color: Theme.controlBorder() })
-        .systemMaterial(Theme.material()).layoutWeight(1).height(48).borderRadius(24).fontSize(15)
-        .backgroundColor(Theme.glass()).backgroundBlurStyle(BlurStyle.Thin)
+        /* r819 内容区假挂载删，统一玻璃回落 */.layoutWeight(1).height(48).borderRadius(24).fontSize(15)
+        .backgroundColor(Theme.dialogBtnBg()) /* r821 弹窗按钮白底 */
         // r771：取消勾选也不变灰，与取消同款黑字白底；未选点按提示先勾选
         .fontColor(Theme.text()).focusable(false)
         .onClick(() => {
@@ -8763,8 +8763,8 @@ export struct ShareResultPanel {
         this.twGroupSize(this.result.candidates[i].twGroup) > 1) {
         Button(this.twExpanded.includes(this.result.candidates[i].twGroup) ? '收起' : '展开')
           .border({ width: 1, color: Theme.controlBorder() })
-          .systemMaterial(Theme.material()).padding({ left: 10, right: 10 }).height(34).borderRadius(17).fontSize(14)
-          .backgroundColor(Theme.glass()).backgroundBlurStyle(BlurStyle.Thin).fontColor($r('sys.color.font_primary'))
+          /* r819 内容区假挂载删，统一玻璃回落 */.padding({ left: 10, right: 10 }).height(34).borderRadius(17).fontSize(14)
+          .backgroundColor(Theme.glass()).backgroundEffect(Theme.glassEffect()).fontColor($r('sys.color.font_primary'))
           .flexShrink(0)
           .onClick(() => {
             this.twExpandTapAt = Date.now();
@@ -9016,8 +9016,8 @@ export struct ShareResultPanel {
                 Text(spCaptionLabel(t)).fontSize(15).fontColor(Theme.text()).layoutWeight(1)
                   .maxLines(1).textOverflow({ overflow: TextOverflow.Ellipsis })
                 Button('下载').border({ width: 1, color: Theme.controlBorder() })
-                  .systemMaterial(Theme.material()).padding({ left: 14, right: 14 }).height(34).borderRadius(17).fontSize(14)
-                  .backgroundColor(Theme.glass()).backgroundBlurStyle(BlurStyle.Thin).fontColor($r('sys.color.font_primary'))
+                  /* r819 内容区假挂载删，统一玻璃回落 */.padding({ left: 14, right: 14 }).height(34).borderRadius(17).fontSize(14)
+                  .backgroundColor(Theme.glass()).backgroundEffect(Theme.glassEffect()).fontColor($r('sys.color.font_primary'))
                   .onClick(() => {
                     this.downloadSubtitle(i);
                   })
@@ -9099,20 +9099,20 @@ export struct DeleteConfirmDialog {
         .fontSize(13).fontColor(Theme.muted())
       Row({ space: 8 }) {
         // r782：删除确认类恢复取消钮（r779 误删），与删除等宽；点空白不关、侧滑关
-        Button('取消').border({ width: 1, color: Theme.controlBorder() }).systemMaterial(Theme.material()).padding({ left: 12, right: 12 }).layoutWeight(1).height(48).borderRadius(24).fontSize(15)
-          .backgroundColor(Theme.glass()).backgroundBlurStyle(BlurStyle.Thin).fontColor(Theme.text()).borderRadius(24)
+        Button('取消').border({ width: 1, color: Theme.controlBorder() })/* r819 内容区假挂载删，统一玻璃回落 */.padding({ left: 12, right: 12 }).layoutWeight(1).height(48).borderRadius(24).fontSize(15)
+          .backgroundColor(Theme.dialogBtnBg()) /* r821 弹窗按钮白底 */.fontColor(Theme.text()).borderRadius(24)
           .onClick(() => {
             this.controller?.close();
           })
-        Button('删除').border({ width: 1, color: Theme.controlBorder() }).systemMaterial(Theme.material()).padding({ left: 12, right: 12 }).layoutWeight(1).height(48).borderRadius(24).fontSize(15)
-          .backgroundColor(Theme.glass()).backgroundBlurStyle(BlurStyle.Thin).fontColor(Color.Red).borderRadius(24)
+        Button('删除').border({ width: 1, color: Theme.controlBorder() })/* r819 内容区假挂载删，统一玻璃回落 */.padding({ left: 12, right: 12 }).layoutWeight(1).height(48).borderRadius(24).fontSize(15)
+          .backgroundColor(Theme.dialogBtnBg()) /* r821 弹窗按钮白底 */.fontColor(Color.Red).borderRadius(24)
           .onClick(() => {
             this.onConfirm();
           })
       }
       .width('100%')
     }
-    .padding(16).width('100%').backgroundColor(Theme.surface()).borderRadius(24) // r802 不透明底防透影
+    .padding(16).width('100%').backgroundColor(Color.Transparent).borderRadius(24) // r824 撤 r802 实底：控制器材质+模糊背板透出，与其他弹窗统一
   }
 }
 
@@ -9148,7 +9148,7 @@ export struct SpeedLimitDialog {
         .defaultFocus(true)
         .enableKeyboardOnFocus(true)
         .height(40).borderRadius(20).padding({ left: 16, right: 16 })
-        .backgroundColor(Theme.isDark() ? '#262629' : '#F2F3F5')
+        .backgroundColor(Theme.inputBg())
         .placeholderColor('#8E8E93')
         .fontColor($r('sys.color.font_primary'))
         .type(InputType.Number)
@@ -9162,10 +9162,10 @@ export struct SpeedLimitDialog {
       Row({ space: 12 }) {
         Button('确定')
         .border({ width: 1, color: Theme.controlBorder() })
-        .systemMaterial(Theme.material())
+        /* r819 内容区假挂载删，统一玻璃回落 */
         .layoutWeight(1).height(48).borderRadius(24)
         .fontSize(15)
-        .backgroundColor(Theme.glass()).backgroundBlurStyle(BlurStyle.Thin)
+        .backgroundColor(Theme.dialogBtnBg()) /* r821 弹窗按钮白底 */
         .fontColor(Theme.text()).focusable(false)
         .onClick(() => {
           const parsed: number = parseInt(this.localText.trim(), 10);
@@ -9205,7 +9205,7 @@ export struct MirrorUrlDialog {
         .defaultFocus(true)
         .enableKeyboardOnFocus(true)
         .height(40).borderRadius(20).padding({ left: 16, right: 16 })
-        .backgroundColor(Theme.isDark() ? '#262629' : '#F2F3F5')
+        .backgroundColor(Theme.inputBg())
         .placeholderColor('#8E8E93')
         .fontColor($r('sys.color.font_primary'))
         .onChange((v: string) => {
@@ -9218,8 +9218,8 @@ export struct MirrorUrlDialog {
       Row({ space: 12 }) {
         Button('确定')
           .border({ width: 1, color: Theme.controlBorder() })
-          .systemMaterial(Theme.material()).layoutWeight(1).height(48).borderRadius(24)
-          .fontSize(15).backgroundColor(Theme.glass()).backgroundBlurStyle(BlurStyle.Thin)
+          /* r819 内容区假挂载删，统一玻璃回落 */.layoutWeight(1).height(48).borderRadius(24)
+          .fontSize(15).backgroundColor(Theme.dialogBtnBg()) /* r821 弹窗按钮白底 */
           .fontColor(Theme.text()).focusable(false)
           .onClick(() => {
             this.onConfirm(this.localText);

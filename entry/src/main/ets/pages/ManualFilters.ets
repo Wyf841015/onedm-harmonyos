@@ -13,6 +13,7 @@ export struct ManualFilters {
   @State rules: string[] = [];
   @State ruleInput: string = '';
   @State searchText: string = '';
+  @State searchToggleOn: boolean = false; // r825 Toggle 真材质宿主
   @State selecting: boolean = false;
   @State selected: Set<string> = new Set<string>();
 
@@ -46,19 +47,27 @@ export struct ManualFilters {
           if (!this.selecting) {
             this.selected.clear();
           }
-        }).systemMaterial(Theme.material()).backgroundColor(Theme.glass()).fontColor(Theme.text()).backgroundBlurStyle(BlurStyle.Thin)}.padding({ left: 16, right: 16, top: 12, bottom: 12 }).width('100%')
+        })/* r819 内容区假挂载删，统一玻璃回落 */.backgroundColor(Theme.glass()).fontColor(Theme.text()) /* r859 去实时模糊，保留半透明玻璃色 */}.padding({ left: 16, right: 16, top: 12, bottom: 12 }).width('100%')
 
       Text('手写拦截规则，一行一条：域名（如 ads.example.com）或 AdBlock 格式（||example.com^）。保存后立即生效。')
         .fontSize(13).fontColor(Theme.muted()).padding({ left: 16, right: 16, bottom: 8 })
 
-      TextInput({ placeholder: '搜索规则', text: this.searchText })
-        .onChange((v: string) => {
-          this.searchText = v;
-        })
-        .margin({ left: 16, right: 16, bottom: 8 })
+      Toggle({ type: ToggleType.Button, isOn: $$this.searchToggleOn }) {
+        TextInput({ placeholder: '搜索规则', text: this.searchText }).height(40).width('100%')
+          .backgroundColor(Color.Transparent).border({ width: 0 })
+          .fontColor(Theme.text()).placeholderColor(Theme.muted())
+          .onChange((v: string) => {
+            this.searchText = v;
+          })
+      }.height(40).borderRadius(20).margin({ left: 16, right: 16, bottom: 8 })
+      .selectedColor(Color.Transparent).backgroundColor(Color.Transparent)
+      .systemMaterial(Theme.barMaterial())
+      .onChange(() => { this.searchToggleOn = false; })
+      .priorityGesture(PanGesture({ fingers: 1, direction: PanDirection.Horizontal, distance: 12 }))
 
+      Text('新增规则').fontSize(16).fontWeight(FontWeight.Bold).fontColor(Theme.text()).width('100%').padding({ left: 16, right: 16, bottom: 4 }) // r873
       Row({ space: 8 }) {
-        TextInput({ placeholder: '新增规则，如 ||ads.example.com^', text: this.ruleInput })
+        TextInput({ placeholder: '新增规则，如 ||ads.example.com^', text: this.ruleInput }).backgroundColor(Theme.inputBg())
           .layoutWeight(1)
           .height(40)
           .onChange((v: string) => {
@@ -72,7 +81,7 @@ export struct ManualFilters {
           } else {
             promptAction.showToast({ message: '规则无效或已存在' });
           }
-        }).systemMaterial(Theme.material()).backgroundColor(Theme.glass()).fontColor(Theme.text()).backgroundBlurStyle(BlurStyle.Thin)}.padding({ left: 16, right: 16, bottom: 8 })
+        })/* r819 内容区假挂载删，统一玻璃回落 */.backgroundColor(Theme.glass()).fontColor(Theme.text()) /* r859 去实时模糊，保留半透明玻璃色 */}.padding({ left: 16, right: 16, bottom: 8 })
 
       if (this.selecting && this.selected.size > 0) {
         Row() {
@@ -83,9 +92,10 @@ export struct ManualFilters {
             }
             this.selected.clear();
             await this.reload();
-          }).systemMaterial(Theme.material()).backgroundColor(Theme.glass()).fontColor(Theme.text()).backgroundBlurStyle(BlurStyle.Thin)}.padding({ left: 16, right: 16, bottom: 8 })
+          })/* r819 内容区假挂载删，统一玻璃回落 */.backgroundColor(Theme.glass()).fontColor(Theme.text()) /* r859 去实时模糊，保留半透明玻璃色 */}.padding({ left: 16, right: 16, bottom: 8 })
       }
 
+      Text('已有规则').fontSize(16).fontWeight(FontWeight.Bold).fontColor(Theme.text()).width('100%').padding({ left: 16, right: 16, top: 8, bottom: 4 })
       List() {
         ForEach(this.filteredRules(), (rule: string) => {
           ListItem() {
@@ -116,9 +126,9 @@ export struct ManualFilters {
           await FilterSourceStore.getInstance().clearManualRules();
           await this.reload();
           promptAction.showToast({ message: '已清空手动规则' });
-        }).systemMaterial(Theme.material()).backgroundColor(Theme.glass()).fontColor(Theme.text()).backgroundBlurStyle(BlurStyle.Thin)
+        })/* r819 内容区假挂载删，统一玻璃回落 */.backgroundColor(Theme.glass()).fontColor(Theme.text()) /* r859 去实时模糊，保留半透明玻璃色 */
         Text(`${this.rules.length} 条规则`).fontSize(13).fontColor(Theme.muted()).layoutWeight(1)
       }.padding(12)
-    }.padding({ top: Immersive.statusBarHeightVp, bottom: Immersive.navBarHeightVp }).width('100%').height('100%').backgroundColor(Theme.background())
+    }.padding({ top: Immersive.statusBarHeightVp, bottom: 8 }).width('100%').height('100%').backgroundColor(Theme.background())
   }
 }

@@ -64,8 +64,10 @@
 import common from '@ohos.app.ability.common';
 import { SymbolGlyphModifier, SegmentButton, SegmentButtonOptions, Chip, uiMaterial } from '@kit.ArkUI';
 import { LengthMetrics } from '@ohos.arkui.node';
-import { HdsTabs, HdsTabsController, HdsNavigation, HdsNavDestination, ScrollEffectType, BottomBuilderShowType, HdsTabsFloatingStyle, HdsAnimationMode, BlurStrategy } from '@kit.UIDesignKit';
+import { HdsNavigation, HdsNavDestination, ScrollEffectType, BlurStrategy } from '@kit.UIDesignKit'; // r820 主底栏改 ArkUI Tabs 真材质宿主（同浏览器底栏）
 import { logInfo, redactUrlForLog } from '../utils/Logger';
+import { FrameProbe } from '../utils/FrameProbe';
+import { UiActivity } from '../utils/UiActivity'; // r866 预载避让滑动
 import { FileLister, FileKind, ListedFile } from '../utils/FileLister';
 import { ThumbnailService, ThumbKind, ThumbPrewarmItem } from '../services/ThumbnailService';
 import EntryAbility from '../entryability/EntryAbility';
@@ -77,6 +79,8 @@ import { NavStore } from '../services/NavStore';
 import { WebViewFetcher } from '../services/WebViewFetcher';
 import { HomeTab } from '../components/HomeTab';
 import { SniffHostWeb } from '../components/SniffHostWeb';
+import { SniffHost } from '../services/SniffHost';
+import { CdpPassiveSniffer } from '../services/CdpPassiveSniffer';
 import { FilesTab } from '../components/FilesTab';
 import { BrowseTab } from '../components/BrowseTab';
 import { Settings } from '../pages/Settings';
@@ -109,6 +113,13 @@ import { FolderView } from '../pages/FolderView';
 struct MainTabs {
   /** 底部避让高度（vp）：EntryAbility 启动时写入，avoidAreaChange 监听更新 */
   @StorageProp('bottomInsetVp') bottomInsetVp: number = 20;
+  @StorageProp('topInsetVp') topInsetVp: number = 48; // r825 分段/搜索浮层定位（标题带 56 之下）
+  @State homeSegmentToggleOn: boolean = false; // r825 Toggle 真材质宿主选中态复位用
+  @State filesSegmentToggleOn: boolean = false;
+  @State homeSearchToggleOn: boolean = false;
+  @State filesSearchToggleOn: boolean = false;
+  @State homeSearchClearToggleOn: boolean = false;
+  @State filesSearchClearToggleOn: boolean = false;
   @State selectedTab: number = 0;
   @State visitedTabs: boolean[] = [true, false, false, false];
   @State hostMounted: boolean = false;
@@ -116,6 +127,10 @@ struct MainTabs {
   private hostMountTimer: number = -1;
   private filePreloadTimer: number = -1;
   private filePreloadDone: boolean = false;
+  private tabPreloadTimer: number = -1; // r868 可让步串行预载队列
+  private tabPreloadQueue: number[] = [];
+  private hostIdleTimer: number = -1; // r868 旁听宿主闲置挂起巡检
+  private hostIdleStreak: number = 0;
   /** r364：首页标题栏桥的渲染侧订阅（状态本体归 HomeTab，本页只读渲染；
    * 'homeMultiSelect' 与 onBackPress 读的同一键。计数两键带 Watch 改分段字，
    * 分段下标键带 Watch 对齐选中态——守卫见各 Watch 方法） */
@@ -131,6 +146,7 @@ struct MainTabs {
    * 状态未变不重复调 hide/show 动画）。r404–r409 本字段守的即此隐藏动画，
    * r410–r416 迷你栏期改守 applyMiniBarStyle，r417 随路线回退恢复原职 */
   private tabBarHiddenApplied: boolean = false;
+  @State tabBarHidden: boolean = false; // r820 ArkUI 底栏隐藏态（translate+opacity 动画）
   @StorageProp('homeSelectedCount') barSelectedCount: number = 0;
   @StorageProp('homeAllSelected') barAllSelected: boolean = false;
   @StorageProp('homeVisibleCount') barVisibleCount: number = 0;
@@ -171,10 +187,10 @@ struct MainTabs {
       { text: '音频(0)' }, { text: '其他(0)' }],
     fontSize: 14,
     selectedFontSize: 14,
-    selectedBackgroundColor: '#000000',
+    selectedBackgroundColor: '#000000', // r826 恢复纯黑选中块（用户定：文件段要黑）
     selectedFontColor: '#FFFFFF',
     buttonPadding: { top: 8, bottom: 8, left: 8, right: 8 },
-    backgroundSystemMaterial: Theme.immersive(uiMaterial.ImmersiveStyle.ULTRA_THIN)
+    backgroundColor: Color.Transparent // r825 轨道透明，材质由外层 Toggle 宿主（同底栏 barMaterial）承担
   });
   /** r425：设置页签子菜单的 @StorageProp 镜像已整套删除——本栏标题与
    * 返回箭头都撤掉后（见 settingsBarTitleRow 注）再无渲染侧消费者；子
@@ -183,7 +199,7 @@ struct MainTabs {
    *（状态本体归 Settings 的 @StorageLink），供 settingsBarTitleRow 区分
    * 根层（显「设置」）与页内子菜单（空置、保持 r425 定版）；返回消费仍
    * 走 handleRootBack 直读本体，不经本镜像 */
-  @StorageProp('settingsSubMenu') barSettingsSubMenu: string = '';
+  @StorageProp('settingsSubMenu') @Watch('onTabBarScrollHiddenChanged') barSettingsSubMenu: string = ''; // r862 子菜单藏底栏
   @StorageProp('homeDlCount') @Watch('onHomeBarCountsChanged') barDlCount: number = 0;
   @StorageProp('homeCompCount') @Watch('onHomeBarCountsChanged') barCompCount: number = 0;
   @StorageProp('homeBarSegmentIndex') @Watch('onHomeBarSegmentIndexChanged') barSegmentIndex: number = 0;
@@ -204,7 +220,7 @@ struct MainTabs {
   /** r396：页签控制器——程序切页签（跳首页 / 回浏览器）除落 selectedTab
    * 外再调 changeIndex 双保险（宿主原设计只有点按一条切换来源、HdsTabs
    * 只给单向 index；r395 真机上 selectedTab 已落 0 而页签没切过去） */
-  private tabsController: HdsTabsController = new HdsTabsController();
+  private tabsController: TabsController = new TabsController(); // r820 ArkUI Tabs 控制器（同浏览器底栏宿主）
   /** r394（追加）：一次性“返回回浏览器”武装——跳首页落定后，用户在首页
    * 按返回 → 回浏览页签而不是退出应用（消费在 handleRootBack）。作废条件：
    * 用户手动切页签（onChange 判别）、Home 被压栈页盖住（Home 目标页
@@ -236,10 +252,10 @@ struct MainTabs {
     buttons: [{ text: '下载中(0)' }, { text: '已完成(0)' }],
     fontSize: 14,
     selectedFontSize: 14,
-    selectedBackgroundColor: $r('sys.color.segment_button_checked_foreground_color'),
+    selectedBackgroundColor: $r('sys.color.segment_button_checked_foreground_color'), // r826 恢复系统选中色，选中块明显
     selectedFontColor: $r('sys.color.ohos_id_color_text_primary'),
     buttonPadding: { top: 8, bottom: 8, left: 8, right: 8 },
-    backgroundSystemMaterial: Theme.immersive(uiMaterial.ImmersiveStyle.ULTRA_THIN)
+    backgroundColor: Color.Transparent // r825 轨道透明，材质由外层 Toggle 宿主（同底栏 barMaterial）承担
   });
   /** r369：主题重画计数（BrowserLite 同款式）：切主题时 themeListener 自增，
    * 本页 build / destinationBuilder 里的 Theme.background() 绑定随之重算——
@@ -248,13 +264,14 @@ struct MainTabs {
   private themeListener: () => void = () => {
     this.themeTick++;
     this.syncHomeSegmentColors();
+    // r825：分段材质在 Toggle 宿主上随 build 取 Theme.barMaterial()，选项对象不再钉材质实例
   };
 
   /** r800 恢复 r371：首页分段选中配色随主题成对同步（深色深灰胶囊白字，
    * 防白底白字；浅色原 sys 资源） */
   private syncHomeSegmentColors(): void {
     if (Theme.isDark()) {
-      this.homeSegmentOptions.selectedBackgroundColor = '#3A3A3C';
+      this.homeSegmentOptions.selectedBackgroundColor = '#3A3A3C'; // r826 深色实底选中块
       this.homeSegmentOptions.selectedFontColor = '#FFFFFF';
     } else {
       this.homeSegmentOptions.selectedBackgroundColor =
@@ -264,6 +281,7 @@ struct MainTabs {
   }
 
   onPageShow(): void {
+    this.syncHomeSegmentColors(); // r826 深色冷启也用实底选中块
     // r364：标题栏分段与 HomeTab 发布值的初始对齐（HomeTab 若在本页 Watch
     // 就绪前已发布，@StorageProp 初值已含其值、但改字/对齐靠 Watch 触发；
     // 此处主动同步一次兜底，两方法自带同值守卫、重复调用无副作用）
@@ -283,23 +301,21 @@ struct MainTabs {
     }
   }
 
+  /** r868 P0 点击抢占：点按页签立即挂载（删原 320ms 延迟空白），
+   * 并从预载队列摘除该页，队列继续服务其余页。浏览页签本体是无 Web
+   * 的壳（搜索框+历史/收藏，Web 只在点搜索进 BrowserLite 时建），
+   * 挂载即有内容，骨架与 Web 解耦。 */
   private markTabVisited(index: number): void {
-    if (index < 0 || index >= this.visitedTabs.length || this.visitedTabs[index] ||
-      this.tabBuildTimers[index] >= 0) {
+    if (index < 0 || index >= this.visitedTabs.length) {
       return;
     }
-    if (index === 1) {
-      const next: boolean[] = this.visitedTabs.slice();
-      next[index] = true;
-      this.visitedTabs = next;
+    this.tabPreloadQueue = this.tabPreloadQueue.filter((t: number) => t !== index);
+    if (this.visitedTabs[index]) {
       return;
     }
-    this.tabBuildTimers[index] = setTimeout(() => {
-      this.tabBuildTimers[index] = -1;
-      const next: boolean[] = this.visitedTabs.slice();
-      next[index] = true;
-      this.visitedTabs = next;
-    }, 320);
+    const next: boolean[] = this.visitedTabs.slice();
+    next[index] = true;
+    this.visitedTabs = next;
   }
 
   private requestBarSearchFocus(tabIndex: number, armedKey: string, inputId: string): void {
@@ -357,6 +373,65 @@ struct MainTabs {
     }
   }
 
+
+  /** r868 可让步串行预载队列：首帧后静默 500ms，设置→文件→浏览壳
+   * 依次预挂载（visited 置真、Hidden 常驻），每步间隔 150ms；
+   * 滑动/交互中延后 250ms 让路（最多 20 次后照常，防无限推迟）；
+   * 点击抢占见 markTabVisited。文件页挂载先出快照，目录预扫仍 3 秒。 */
+  private runTabPreloadQueue(deferCount: number): void {
+    if (this.tabPreloadTimer >= 0) {
+      return;
+    }
+    this.tabPreloadTimer = setTimeout(() => {
+      this.tabPreloadTimer = -1;
+      while (this.tabPreloadQueue.length > 0 &&
+        this.visitedTabs[this.tabPreloadQueue[0]]) {
+        this.tabPreloadQueue.shift();
+      }
+      if (this.tabPreloadQueue.length === 0) {
+        return;
+      }
+      if (deferCount < 20 && UiActivity.isInteracting()) {
+        this.runTabPreloadQueue(deferCount + 1);
+        return;
+      }
+      const tabIndex: number = this.tabPreloadQueue.shift() ?? -1;
+      if (tabIndex >= 0 && !this.visitedTabs[tabIndex]) {
+        const next: boolean[] = this.visitedTabs.slice();
+        next[tabIndex] = true;
+        this.visitedTabs = next;
+        logInfo(`[启动耗时] 页签预载完成 tab=${tabIndex}`);
+      }
+      if (this.tabPreloadQueue.length > 0) {
+        this.tabPreloadTimer = setTimeout(() => {
+          this.tabPreloadTimer = -1;
+          this.runTabPreloadQueue(0);
+        }, 150);
+      }
+    }, deferCount > 0 ? 250 : 500);
+  }
+
+  /** r868 Hidden 不等于冻结：旁听宿主无会话无等待者连续闲置约 60 秒
+   * （30 秒巡检两次）即置空挂起，停页面定时器/媒体；下轮旁听照常载入。 */
+  private armHostIdleWatch(): void {
+    if (this.hostIdleTimer >= 0) {
+      return;
+    }
+    this.hostIdleTimer = setTimeout(() => {
+      this.hostIdleTimer = -1;
+      if (SniffHost.isIdleCandidate() && !CdpPassiveSniffer.hasActiveSession()) {
+        this.hostIdleStreak++;
+        if (this.hostIdleStreak >= 2) {
+          this.hostIdleStreak = 0;
+          SniffHost.blank('idle60s');
+        }
+      } else {
+        this.hostIdleStreak = 0;
+      }
+      this.armHostIdleWatch();
+    }, 30000);
+  }
+
   aboutToAppear(): void {
     // r366 兜底：NavStore 初始栈在类加载时已带 'Home' 初始路径，栈为空只可能是
     // 初始路径被意外清掉——补推一次，保证四页签宿主目标页恒在栈底
@@ -367,6 +442,8 @@ struct MainTabs {
     // themeTick 让本页的 Theme.background() 绑定重算
     Theme.onThemeChanged(this.themeListener);
     logInfo(`[启动耗时] MainTabs aboutToAppear t=${Date.now()}`);
+    FrameProbe.context = `tab=${this.selectedTab}`;
+    FrameProbe.start(); // r850 掉帧探针（临时）
     // 旁听宿主/文件预扫延后：首帧后 1.2s 挂宿主、3s 再扫下载目录+
     // 缩略图预热，避免与首帧渲染和后台 store 初始化抢主线程。
     // （此前定时器误放在 themeListener 里，靠主题通知触发。）
@@ -383,6 +460,11 @@ struct MainTabs {
         this.preloadFilesAndThumbs();
       }, 3000);
     }
+    // r868 预载队列（r867 的 300/600ms 基线升级为可让步串行队列）：
+    // 静默500ms后设置→文件→浏览壳依次挂载，约800ms内四页齐备。
+    this.tabPreloadQueue = [3, 1, 2];
+    this.runTabPreloadQueue(0);
+    this.armHostIdleWatch();
     // r371：首帧前先把分段选中配色按当前主题对齐一次（字段初值是浅色钉法，
     // 深色启动时靠这一下在挂载前纠正，之后靠 themeListener 跟随）
   }
@@ -396,6 +478,14 @@ struct MainTabs {
     if (this.filePreloadTimer >= 0) {
       clearTimeout(this.filePreloadTimer);
       this.filePreloadTimer = -1;
+    }
+    if (this.tabPreloadTimer >= 0) {
+      clearTimeout(this.tabPreloadTimer);
+      this.tabPreloadTimer = -1;
+    }
+    if (this.hostIdleTimer >= 0) {
+      clearTimeout(this.hostIdleTimer);
+      this.hostIdleTimer = -1;
     }
     for (let i: number = 0; i < this.tabBuildTimers.length; i++) {
       if (this.tabBuildTimers[i] >= 0) {
@@ -572,17 +662,12 @@ struct MainTabs {
    * 未选中弱化色，与 r279 自绘项的配色尺寸一致；选中高亮的光效滑动是
    * HdsTabs 对原生项的内置渲染，不再自绘胶囊。
    */
-  private tabBarStyle(icon: Resource, label: string): BottomTabBarStyle {
-    const symbol: TabBarSymbol = {
-      normal: this.tabSymbol(icon, Theme.muted()),
-      selected: this.tabSymbol(icon, '#007AFF')
-    };
-    return new BottomTabBarStyle(symbol, label)
-      .labelStyle({
-        font: { size: 11 },
-        selectedColor: '#007AFF',
-        unselectedColor: Theme.muted()
-      });
+  @Builder
+  private mainTabItem(icon: Resource, label: string, index: number) {
+    Column({ space: 2 }) {
+      SymbolGlyph(icon).fontSize(22).fontColor([this.selectedTab === index ? '#007AFF' : Theme.muted()])
+      Text(label).fontSize(11).fontColor(this.selectedTab === index ? '#007AFF' : Theme.muted())
+    }.justifyContent(FlexAlign.Center).width('100%').height(64).translate({ y: -5 })
   }
 
   /**
@@ -654,6 +739,7 @@ struct MainTabs {
       this.homeSegmentIndexes = [this.barSegmentIndex];
     }
   }
+
 
   /** r427：筛选键 ↔ 分段下标（与 FileListView 的同名映射逐项一致） */
   private filesFilterIndexOf(key: string): number {
@@ -775,16 +861,13 @@ struct MainTabs {
     // Scroller、无人写桥，到达该页签时 onChange 已复位，栏保持常显
     // （与本版之前行为一致）
     const hide: boolean = (this.selectedTab === 0 && this.barMultiSelect) ||
-      (this.selectedTab === 1 && this.barFilesMultiSelect) || this.barScrollHidden;
+      (this.selectedTab === 1 && this.barFilesMultiSelect) || this.barScrollHidden ||
+      (this.selectedTab === 3 && this.barSettingsSubMenu !== ''); // r862 设置二级页全部无底栏
     if (hide === this.tabBarHiddenApplied) {
       return;
     }
     this.tabBarHiddenApplied = hide;
-    if (hide) {
-      this.tabsController.applyHideAnimation(HdsAnimationMode.SCROLL_ANIMATION);
-    } else {
-      this.tabsController.applyShowAnimation(HdsAnimationMode.SCROLL_ANIMATION);
-    }
+    this.tabBarHidden = hide; // r820 底栏本体 translate/opacity 动画（见 homeTabsContent）
   }
 
   /**
@@ -814,7 +897,7 @@ struct MainTabs {
           .backgroundColor(Color.Transparent)
           .enabled(this.barVisibleCount > 0)
           .opacity(this.barVisibleCount > 0 ? 1 : 0.5)
-          .systemMaterial(Theme.immersive(uiMaterial.ImmersiveStyle.THIN))
+          .systemMaterial(Theme.segmentMaterial())
           .onClick(() => {
             this.bumpHomeSignal('homeSelectAllSignal');
           })
@@ -826,7 +909,8 @@ struct MainTabs {
           size: { height: 40 },
           padding: { start: LengthMetrics.vp(18), end: LengthMetrics.vp(18) },
           borderRadius: 20,
-          backgroundSystemMaterial: Theme.immersive(uiMaterial.ImmersiveStyle.THIN),
+          backgroundColor: Color.Transparent, // r821 轨道默认底色盖材质，透明后真材质才透
+          backgroundSystemMaterial: Theme.segmentMaterial(),
           onClicked: () => {
             this.bumpHomeSignal('homeMultiSelectToggleSignal');
           }
@@ -835,7 +919,7 @@ struct MainTabs {
           SymbolGlyph($r('sys.symbol.ellipsis_circle')).fontSize(18).fontColor([Theme.text()])
         }.border({ width: 1, color: Theme.controlBorder() }).width(40).height(40).borderRadius(20)
         .backgroundColor(Color.Transparent)
-        .systemMaterial(Theme.immersive(uiMaterial.ImmersiveStyle.THIN))
+        .systemMaterial(Theme.segmentMaterial())
         .onClick(() => {
           this.bumpHomeSignal('homeMoreMenuSignal');
         })
@@ -932,7 +1016,7 @@ struct MainTabs {
         Button(this.barFilesAllSelected ? '取消全选' : '全选').border({ width: 1, color: Theme.controlBorder() }).padding({ left: 18, right: 18 }).height(40)
           .borderRadius(20).fontSize(13).fontColor(Theme.text())
           .backgroundColor(Color.Transparent)
-          .systemMaterial(Theme.immersive(uiMaterial.ImmersiveStyle.THIN))
+          .systemMaterial(Theme.segmentMaterial())
           .onClick(() => {
             this.bumpHomeSignal('filesSelectAllSignal');
           })
@@ -941,7 +1025,7 @@ struct MainTabs {
         Button('多选').border({ width: 1, color: Theme.controlBorder() }).padding({ left: 18, right: 18 }).height(40)
           .borderRadius(20).fontSize(13).fontColor(Theme.text())
           .backgroundColor(Color.Transparent)
-          .systemMaterial(Theme.immersive(uiMaterial.ImmersiveStyle.THIN))
+          .systemMaterial(Theme.segmentMaterial())
           .onClick(() => {
             this.bumpHomeSignal('filesMultiEnterSignal');
           })
@@ -1031,24 +1115,34 @@ struct MainTabs {
 
   @Builder
   private segmentTrack(isHome: boolean) {
+    // r825：分段改 Toggle(Button) 真材质宿主（官方生效位，同 BrowseTab 搜索壳），
+    // 材质直接复用底栏 Theme.barMaterial() 同一缓存实例；原 HDS bottomBuilder
+    // 内 SegmentButton 自带 backgroundSystemMaterial 真机不透（与底栏观感不一致）。
+    // 横向 Pan 改 priorityGesture：拖动松手切档照旧，且不穿透带动下方任务卡左滑。
     if (isHome) {
-      SegmentButton({
-        options: this.homeSegmentOptions,
-        selectedIndexes: $homeSegmentIndexes,
-        onItemClicked: (index: number) => {
-          if (this.segClickSuppressed(true, index)) {
-            this.homeSegmentIndexes = [this.segDragSuppressIndex];
-            return;
+      Toggle({ type: ToggleType.Button, isOn: $$this.homeSegmentToggleOn }) {
+        SegmentButton({
+          options: this.homeSegmentOptions,
+          selectedIndexes: $homeSegmentIndexes,
+          onItemClicked: (index: number) => {
+            if (this.segClickSuppressed(true, index)) {
+              this.homeSegmentIndexes = [this.segDragSuppressIndex];
+              return;
+            }
+            AppStorage.setOrCreate<number>('homeSegmentRequestIndex', index);
+            this.bumpHomeSignal('homeSegmentRequestSignal');
           }
-          AppStorage.setOrCreate<number>('homeSegmentRequestIndex', index);
-          this.bumpHomeSignal('homeSegmentRequestSignal');
-        }
-      })
-      .onAreaChange((oldArea: Area, newArea: Area) => {
-        this.homeSegGlobalX = Number(newArea.globalPosition.x);
-        this.homeSegWidth = Number(newArea.width);
-      })
-      .parallelGesture(
+        }).width('100%').height(36)
+        .onAreaChange((oldArea: Area, newArea: Area) => {
+          this.homeSegGlobalX = Number(newArea.globalPosition.x);
+          this.homeSegWidth = Number(newArea.width);
+        })
+      }.width('100%').height(36).borderRadius(18)
+      .selectedColor(Color.Transparent)
+      .backgroundColor(Color.Transparent)
+      .systemMaterial(Theme.barMaterial())
+      .onChange(() => { this.homeSegmentToggleOn = false; })
+      .priorityGesture(
         PanGesture({ fingers: 1, direction: PanDirection.Horizontal, distance: 12 })
           .onActionEnd((event: GestureEvent) => {
             if (event.fingerList.length > 0) {
@@ -1057,22 +1151,28 @@ struct MainTabs {
           })
       )
     } else {
-      SegmentButton({
-        options: this.filesSegmentOptions,
-        selectedIndexes: $filesSegmentIndexes,
-        onItemClicked: (index: number) => {
-          if (this.segClickSuppressed(false, index)) {
-            this.filesSegmentIndexes = [this.segDragSuppressIndex];
-            return;
+      Toggle({ type: ToggleType.Button, isOn: $$this.filesSegmentToggleOn }) {
+        SegmentButton({
+          options: this.filesSegmentOptions,
+          selectedIndexes: $filesSegmentIndexes,
+          onItemClicked: (index: number) => {
+            if (this.segClickSuppressed(false, index)) {
+              this.filesSegmentIndexes = [this.segDragSuppressIndex];
+              return;
+            }
+            this.onFilesBarSegmentClicked(index);
           }
-          this.onFilesBarSegmentClicked(index);
-        }
-      })
-      .onAreaChange((oldArea: Area, newArea: Area) => {
-        this.filesSegGlobalX = Number(newArea.globalPosition.x);
-        this.filesSegWidth = Number(newArea.width);
-      })
-      .parallelGesture(
+        }).width('100%').height(36)
+        .onAreaChange((oldArea: Area, newArea: Area) => {
+          this.filesSegGlobalX = Number(newArea.globalPosition.x);
+          this.filesSegWidth = Number(newArea.width);
+        })
+      }.width('100%').height(36).borderRadius(18)
+      .selectedColor(Color.Transparent)
+      .backgroundColor(Color.Transparent)
+      .systemMaterial(Theme.barMaterial())
+      .onChange(() => { this.filesSegmentToggleOn = false; })
+      .priorityGesture(
         PanGesture({ fingers: 1, direction: PanDirection.Horizontal, distance: 12 })
           .onActionEnd((event: GestureEvent) => {
             if (event.fingerList.length > 0) {
@@ -1142,41 +1242,61 @@ struct MainTabs {
   private homeBarSearchRow() {
     Row({ space: 8 }) {
       if (this.barHomeSearchArmed) {
-        Row({ space: 8 }) {
-          SymbolGlyph($r('sys.symbol.magnifyingglass')).fontSize(16).fontColor([Theme.muted()])
-          TextInput({ placeholder: '搜索任务名', text: this.barHomeKeyword })
-            .id('homeBarSearchInput')
-            .layoutWeight(1).height(40).backgroundColor(Color.Transparent).border({ width: 0 })
-            .fontColor(Theme.text()).placeholderColor(Theme.muted())
-            .onChange((v: string) => {
-              AppStorage.setOrCreate<string>('homeKeyword', v);
-            })
-        }.padding({ left: 16, right: 16 }).layoutWeight(1)
-        .systemMaterial(Theme.material()).borderRadius(20)
+        // r825：搜索框 Toggle 真材质宿主，材质复用底栏 barMaterial 同一实例
+        Toggle({ type: ToggleType.Button, isOn: $$this.homeSearchToggleOn }) {
+          Row({ space: 8 }) {
+            SymbolGlyph($r('sys.symbol.magnifyingglass')).fontSize(16).fontColor([Theme.muted()])
+            TextInput({ placeholder: '搜索任务名', text: this.barHomeKeyword })
+              .id('homeBarSearchInput')
+              .layoutWeight(1).height(40).backgroundColor(Color.Transparent).border({ width: 0 })
+              .fontColor(Theme.text()).placeholderColor(Theme.muted())
+              .onChange((v: string) => {
+                AppStorage.setOrCreate<string>('homeKeyword', v);
+              })
+          }.padding({ left: 16, right: 16 }).width('100%').height(40)
+        }.layoutWeight(1).height(40).borderRadius(20)
+        .selectedColor(Color.Transparent).backgroundColor(Color.Transparent)
+        .systemMaterial(Theme.barMaterial())
+        .onChange(() => { this.homeSearchToggleOn = false; })
+        .priorityGesture(PanGesture({ fingers: 1, direction: PanDirection.Horizontal, distance: 12 }))
       } else {
         // r417 点按激活占位行：与真框同几何（药丸容器 + 字形 + 文案），
         // 不可聚焦；点按写激活标记挂真框、约 50ms 后显式 requestFocus。
         // 有关键词时照样显示关键词（与 filesBarBottom 占位行同规则）
-        Row({ space: 8 }) {
-          SymbolGlyph($r('sys.symbol.magnifyingglass')).fontSize(16).fontColor([Theme.muted()])
-          Text(this.barHomeKeyword.length > 0 ? this.barHomeKeyword : '搜索任务名').fontSize(16)
-            .fontColor(this.barHomeKeyword.length > 0 ? Theme.text() : Theme.muted())
-            .layoutWeight(1)
-        }.height(40).padding({ left: 16, right: 16 }).layoutWeight(1)
-        .alignItems(VerticalAlign.Center)
-        .systemMaterial(Theme.material()).borderRadius(20)
-        .onClick(() => {
-          AppStorage.setOrCreate<boolean>('homeSearchArmed', true);
-          this.requestBarSearchFocus(0, 'homeSearchArmed', 'homeBarSearchInput');
-          logInfo('首页搜索框已点按激活（标题栏）');
+        Toggle({ type: ToggleType.Button, isOn: $$this.homeSearchToggleOn }) {
+          Row({ space: 8 }) {
+            SymbolGlyph($r('sys.symbol.magnifyingglass')).fontSize(16).fontColor([Theme.muted()])
+            Text(this.barHomeKeyword.length > 0 ? this.barHomeKeyword : '搜索任务名').fontSize(16)
+              .fontColor(this.barHomeKeyword.length > 0 ? Theme.text() : Theme.muted())
+              .layoutWeight(1)
+          }.height(40).padding({ left: 16, right: 16 }).width('100%')
+          .alignItems(VerticalAlign.Center)
+        }.layoutWeight(1).height(40).borderRadius(20)
+        .selectedColor(Color.Transparent).backgroundColor(Color.Transparent)
+        .systemMaterial(Theme.barMaterial())
+        .onChange((isOn: boolean) => {
+          this.homeSearchToggleOn = false;
+          if (isOn) {
+            AppStorage.setOrCreate<boolean>('homeSearchArmed', true);
+            this.requestBarSearchFocus(0, 'homeSearchArmed', 'homeBarSearchInput');
+            logInfo('首页搜索框已点按激活（Toggle 宿主）');
+          }
         })
+        .priorityGesture(PanGesture({ fingers: 1, direction: PanDirection.Horizontal, distance: 12 }))
       }
       if (this.barHomeKeyword.length > 0) {
-        Button('✕').border({ width: 1, color: Theme.controlBorder() }).width(36).height(36).borderRadius(18).fontSize(14)
-          .systemMaterial(Theme.material()).backgroundColor(Theme.glass()).fontColor(Theme.text()).backgroundBlurStyle(BlurStyle.Thin)
-          .onClick(() => {
+        Toggle({ type: ToggleType.Button, isOn: $$this.homeSearchClearToggleOn }) {
+          Text('✕').fontSize(14).fontColor(Theme.text())
+        }.width(36).height(36).borderRadius(18)
+        .selectedColor(Color.Transparent).backgroundColor(Color.Transparent)
+        .border({ width: 1, color: Theme.controlBorder() })
+        .systemMaterial(Theme.barMaterial())
+        .onChange((isOn: boolean) => {
+          this.homeSearchClearToggleOn = false;
+          if (isOn) {
             AppStorage.setOrCreate<string>('homeKeyword', '');
-          })
+          }
+        })
       }
     }.padding({ left: 16, right: 16, top: 8, bottom: 8 }).width('100%')
   }
@@ -1207,37 +1327,57 @@ struct MainTabs {
       // 搜索行（文件名过滤，带清除 ✕）——与 FileListView 页内版逐项同源
       Row({ space: 8 }) {
         if (this.barFilesSearchArmed) {
-          TextInput({ placeholder: '搜索文件名', text: this.barFilesKeyword }).height(40).borderRadius(20)
-            .id('filesBarSearchInput')
-            .padding({ left: 16, right: 12 }).layoutWeight(1)
-            .systemMaterial(Theme.material())
-            .placeholderColor('#8E8E93').fontColor(Theme.text())
-            .onChange((value: string) => {
-              AppStorage.setOrCreate<string>('filesKeyword', value);
-            })
+          Toggle({ type: ToggleType.Button, isOn: $$this.filesSearchToggleOn }) {
+            TextInput({ placeholder: '搜索文件名', text: this.barFilesKeyword }).height(40).borderRadius(20)
+              .id('filesBarSearchInput')
+              .padding({ left: 16, right: 12 }).width('100%')
+              .backgroundColor(Color.Transparent).border({ width: 0 })
+              .placeholderColor('#8E8E93').fontColor(Theme.text())
+              .onChange((value: string) => {
+                AppStorage.setOrCreate<string>('filesKeyword', value);
+              })
+          }.layoutWeight(1).height(40).borderRadius(20)
+          .selectedColor(Color.Transparent).backgroundColor(Color.Transparent)
+          .systemMaterial(Theme.barMaterial())
+          .onChange(() => { this.filesSearchToggleOn = false; })
+          .priorityGesture(PanGesture({ fingers: 1, direction: PanDirection.Horizontal, distance: 12 }))
         } else {
           // r417 点按激活占位行：与真框同几何、同材质（r431 起真框与
           // 占位行都只挂 systemMaterial 沉浸材质、无底色无描边），不可聚焦；点按
           // 写激活标记挂真框、约 50ms 后显式 requestFocus（等真框挂载
           // 落位，与页内版同时延同落点）。有关键词时照样显示关键词
-          Row() {
-            Text(this.barFilesKeyword.length > 0 ? this.barFilesKeyword : '搜索文件名').fontSize(16)
-              .fontColor(this.barFilesKeyword.length > 0 ? Theme.text() : '#8E8E93')
-          }.height(40).borderRadius(20).padding({ left: 16, right: 12 }).layoutWeight(1)
-          .alignItems(VerticalAlign.Center)
-          .systemMaterial(Theme.material())
-          .onClick(() => {
-            AppStorage.setOrCreate<boolean>('filesSearchArmed', true);
-            this.requestBarSearchFocus(1, 'filesSearchArmed', 'filesBarSearchInput');
-            logInfo('文件页搜索框已点按激活（标题栏）');
+          Toggle({ type: ToggleType.Button, isOn: $$this.filesSearchToggleOn }) {
+            Row() {
+              Text(this.barFilesKeyword.length > 0 ? this.barFilesKeyword : '搜索文件名').fontSize(16)
+                .fontColor(this.barFilesKeyword.length > 0 ? Theme.text() : '#8E8E93')
+            }.height(40).padding({ left: 16, right: 12 }).width('100%')
+            .alignItems(VerticalAlign.Center)
+          }.layoutWeight(1).height(40).borderRadius(20)
+          .selectedColor(Color.Transparent).backgroundColor(Color.Transparent)
+          .systemMaterial(Theme.barMaterial())
+          .onChange((isOn: boolean) => {
+            this.filesSearchToggleOn = false;
+            if (isOn) {
+              AppStorage.setOrCreate<boolean>('filesSearchArmed', true);
+              this.requestBarSearchFocus(1, 'filesSearchArmed', 'filesBarSearchInput');
+              logInfo('文件页搜索框已点按激活（Toggle 宿主）');
+            }
           })
+          .priorityGesture(PanGesture({ fingers: 1, direction: PanDirection.Horizontal, distance: 12 }))
         }
         if (this.barFilesKeyword.length > 0) {
-          Button('✕').border({ width: 1, color: Theme.controlBorder() }).width(36).height(36).borderRadius(18).fontSize(14)
-            .systemMaterial(Theme.material()).backgroundColor(Theme.glass()).fontColor(Theme.text()).backgroundBlurStyle(BlurStyle.Thin)
-            .onClick(() => {
+          Toggle({ type: ToggleType.Button, isOn: $$this.filesSearchClearToggleOn }) {
+            Text('✕').fontSize(14).fontColor(Theme.text())
+          }.width(36).height(36).borderRadius(18)
+          .selectedColor(Color.Transparent).backgroundColor(Color.Transparent)
+          .border({ width: 1, color: Theme.controlBorder() })
+          .systemMaterial(Theme.barMaterial())
+          .onChange((isOn: boolean) => {
+            this.filesSearchClearToggleOn = false;
+            if (isOn) {
               AppStorage.setOrCreate<string>('filesKeyword', '');
-            })
+            }
+          })
         }
       }.padding({ left: 16, right: 16, top: 8, bottom: 8 }).width('100%')
       // 筛选分段行（r785 自绘同首页，选中黑底白字定版不变）
@@ -1253,26 +1393,6 @@ struct MainTabs {
    * 档位映射设置里的沉浸光感厚度，见 Theme.hdsBarMaterialParams）。
    * r417：r410–r416 的 miniBar 字段整段删除（迷你栏路线推翻，见文件头
    * r417 注），样式回到 r404 时代的纯页签栏配置。 */
-  private tabsFloatingStyle(): HdsTabsFloatingStyle {
-    return {
-      // 胶囊左右各留 24vp（与 r279 / BrowserLite 底栏一致）
-      barSideMargin: 24,
-      // 栏离底部 = max(底部避让, 28) + 8vp，停在系统小横条上方，不重叠不掉出
-      barBottomMargin: Math.max(this.bottomInsetVp, 28) + 8,
-      // 浮动栏的底部渐变遮罩：r279 起设透明防蒙白栏下方页面内容；
-      // r433 按华为工单 D657224 demo 改回启用——maskColor 取页底色
-      // @40%（Theme.gradientMaskColor，浅 #66F2F3F5 / 深 #66121212，
-      // 随主题走）、maskHeight 92，栏下方内容渐隐羽化而非硬切
-      gradientMask: { maskColor: Theme.gradientMaskColor(), maskHeight: 92 },
-      // 光效颜色（HdsTabsFloatingStyle.lightColor，“Sets light color”）：设选中蓝，
-      // 点页签时蓝光沿栏流向被点页签，与奇妙下载录屏的光色一致（r281 新增，待真机验证）
-      // r485：改走 Theme.lightEffectColor() 主题分色（浅蓝深白，与全应用同
-      // 口径）——深色下写死蓝光与「深色统一白」冲突（用户截图实证）
-      lightColor: Theme.lightEffectColor(),
-      systemMaterialEffect: Theme.hdsBarMaterialParams()
-    };
-  }
-
   /**
    * r366：四页签宿主（原 build() 根内容整树原样迁入，成为 'Home' 目标页的内容）。
    * 注：HdsTabsOptions 的 index 不支持 $$ 双向绑定语法（编译器不认），
@@ -1282,93 +1402,97 @@ struct MainTabs {
    */
   @Builder
   private homeTabsContent() {
-    HdsTabs({ barPosition: BarPosition.End, index: this.selectedTab, controller: this.tabsController }) {
-      TabContent() {
-        if (this.visitedTabs[0]) {
-          HomeTab()
+    // r820：内容与底栏解耦——内容四页签常驻 Stack（visited 后不卸载、切页签只切可见性，
+    // 状态/滚动不丢）；底栏用与浏览器底栏逐项同款的 ArkUI Tabs 悬浮宿主：
+    // barPosition End + barOverlap + FloatingTabBarStyle.systemMaterial=Theme.barMaterial()
+    // + barSideMargin 24 + barBottomMargin max(避让,28)+8 + maskColor 透明。
+    // 这是官方真材质生效位，通透/流光与浏览器底栏同源；原 HdsTabs 是另一套渲染、参数改了也不透。
+    Stack({ alignContent: Alignment.Bottom }) {
+      if (this.visitedTabs[0]) {
+        Column() { HomeTab() }.width('100%').height('100%')
+          .visibility(this.selectedTab === 0 ? Visibility.Visible : Visibility.Hidden)
+      }
+      if (this.visitedTabs[1]) {
+        Column() { FilesTab() }.width('100%').height('100%')
+          .visibility(this.selectedTab === 1 ? Visibility.Visible : Visibility.Hidden)
+      }
+      if (this.visitedTabs[2]) {
+        Column() { BrowseTab() }.width('100%').height('100%')
+          .visibility(this.selectedTab === 2 ? Visibility.Visible : Visibility.Hidden)
+      }
+      if (this.visitedTabs[3]) {
+        Column() { Settings({ bottomPadding: 132, tabHosted: true }) }.width('100%').height('100%')
+          .visibility(this.selectedTab === 3 ? Visibility.Visible : Visibility.Hidden)
+      }
+      // r825：分段/搜索两行移出 HDS bottomBuilder（Toggle 在其内曾破坏标题栏测量，
+      // 且 SegmentButton/Row 自带材质在该宿主下不透），改内容层浮层 Toggle 真材质宿主；
+      // 几何不变：标题带 56 之下 100 高，内容占位 barSpacerH/barTopInset 不动。
+      // 容器 Transparent：空白处触摸穿透列表，只有分段/搜索胶囊本体接手势。
+      if (this.selectedTab === 0 || this.selectedTab === 1) {
+        Column() {
+          Blank().height(this.topInsetVp + 56).width('100%').hitTestBehavior(HitTestMode.None)
+          Column() {
+            this.tabBarBottomRow();
+          }.width('100%').height(this.selectedTab === 0 ? HOME_BAR_BOTTOM_HEIGHT : FILES_BAR_BOTTOM_HEIGHT)
+          .hitTestBehavior(HitTestMode.Transparent)
+        }.width('100%').height(this.topInsetVp + 56 + 100)
+        .position({ x: 0, y: 0 })
+        .hitTestBehavior(HitTestMode.Transparent)
+      }
+      Tabs({ barPosition: BarPosition.End, index: this.selectedTab, controller: this.tabsController }) {
+        TabContent() { Column() {}.width('100%').height('100%') }
+          .tabBar(this.mainTabItem($r('sys.symbol.house_fill'), '首页', 0))
+        TabContent() { Column() {}.width('100%').height('100%') }
+          .tabBar(this.mainTabItem($r('sys.symbol.folder_fill'), '文件', 1))
+        TabContent() { Column() {}.width('100%').height('100%') }
+          .tabBar(this.mainTabItem($r('sys.symbol.discover_fill'), '浏览', 2))
+        TabContent() { Column() {}.width('100%').height('100%') }
+          .tabBar(this.mainTabItem($r('sys.symbol.gearshape_fill'), '设置', 3))
+      }
+      .barOverlap(true)
+      .barFloatingStyle({
+        systemMaterial: Theme.barMaterial(),
+        barSideMargin: 24,
+        barBottomMargin: Math.max(this.bottomInsetVp, 28) + 8,
+        maskColor: Color.Transparent
+      })
+      .scrollable(false)
+      .animationDuration(0) // r821 空页签动画只增合成开销，内容可见性本就瞬切
+      .onChange((index: number) => {
+        FrameProbe.context = `tab=${index}`; // r850 探针上下文
+        if (index === this.lastSignalTabTarget) {
+          this.lastSignalTabTarget = -1;
         } else {
-          Column() {}.width('100%').height('100%')
+          this.disarmReturnToBrowser();
         }
-      }.tabBar(this.tabBarStyle($r('sys.symbol.house_fill'), '首页'))
-
-      TabContent() {
-        if (this.visitedTabs[1]) {
-          FilesTab()
-        } else {
-          Column() {}.width('100%').height('100%')
+        if (index !== this.selectedTab) {
+          const n: number = AppStorage.get<number>('multiSelectExitSignal') ?? 0;
+          AppStorage.setOrCreate<number>('multiSelectExitSignal', n + 1);
         }
-      }.tabBar(this.tabBarStyle($r('sys.symbol.folder_fill'), '文件'))
-
-      TabContent() {
-        if (this.visitedTabs[2]) {
-          BrowseTab()
-        } else {
-          Column() {}.width('100%').height('100%')
+        if (index === 0 && index !== this.selectedTab) {
+          this.bumpHomeSignal('homeShownTick');
         }
-      }.tabBar(this.tabBarStyle($r('sys.symbol.discover_fill'), '浏览'))
-
-      TabContent() {
-        // r424：页签形态传 tabHosted（标题改由宿主标题栏承载、根 Scroll
-        // 绑 TabScrollers.settings）；压栈 'Settings' 目标页不传、保持原样
-        if (this.visitedTabs[3]) {
-          Settings({ bottomPadding: 132, tabHosted: true }) // r787：底部日志/关于不被悬浮导航栏遮挡（原96贴栏）
-        } else {
-          Column() {}.width('100%').height('100%')
-        }
-      }.tabBar(this.tabBarStyle($r('sys.symbol.gearshape_fill'), '设置'))
+        this.markTabVisited(index);
+        this.selectedTab = index;
+        AppStorage.setOrCreate<boolean>('tabBarScrollHidden', false);
+        this.syncTabBarVisibility();
+      })
+      .width('100%')
+      .height(76 + Math.max(this.bottomInsetVp, 28))
+      .translate({ y: this.tabBarHidden ? 150 : 0 })
+      .opacity(this.tabBarHidden ? 0 : 1)
+      .animation({ duration: 320, curve: Curve.EaseInOut })
+      // r829：底栏带改 Default 吃掉整带触摸（照浏览器底栏口径）——r825 的
+      // Transparent 不阻塞兄弟节点，priority 横向 Pan 又因 Tabs 本体不命中
+      // 根本进不了手势竞技场，横滑仍穿透到下方 ListItem 的 swipeAction，
+      // 任务卡跟着左滑露删除钮。Default 后底栏带（76+避让高）内触摸只归
+      // 底栏，列表左滑/点按不再收到；带外列表照常滚动。FAB 底边距底
+      // 104vp，正落在带顶之上，不被挡。隐藏态仍 None 不拦触摸。
+      .hitTestBehavior(this.tabBarHidden ? HitTestMode.None : HitTestMode.Default)
+      .priorityGesture(PanGesture({ fingers: 1, direction: PanDirection.Horizontal, distance: 8 }))
     }
-    // 悬浮形态：盖在内容区之上（与 r279 几何一致，底部补偿不用收）
-    .barOverlap(true)
-    // 浮动样式 + 真材质（组装见 tabsFloatingStyle）
-    // r485：表达式显式读 themeTick（与本页底色表达式同款）——lightColor 自
-    // 本版起随主题分色，themeTick 变化时本表达式必重算、栏光色即时跟变
-    .barFloatingStyle(this.themeTick >= 0 ? this.tabsFloatingStyle() : this.tabsFloatingStyle())
-    // 只点按切页签：关掉内容区滑动切页。切换动画时长 300ms（r281：原为 0，
-    // 会把选中光效的流动动画一并压掉；300 与奇妙下载录屏里光效时长一致）
-    .scrollable(false)
-    .animationDuration(320)
-    .onChange((index: number) => {
-      // r394（追加）：程序切换（跳首页 / 回浏览器，发起处已记目标下标）的
-      // 回调不算手动切换；其余下标变化都是用户点按 → “回浏览器”武装作废
-      if (index === this.lastSignalTabTarget) {
-        this.lastSignalTabTarget = -1;
-      } else {
-        // r469：作废走统一出口（连 ↓ 交接一并清，见 disarmReturnToBrowser）
-        this.disarmReturnToBrowser();
-      }
-      // r343：真正切了页签（index 与当前不同）时发全局退出多选信号——首页/文件页
-      // 在多选里切走再回来应已退出多选（用户口述定版）。index 未变的回调（初始
-      // 挂载若触发也必是同值）不发信号；页签页经 @StorageProp 收到后各自退出。
-      if (index !== this.selectedTab) {
-        const n: number = AppStorage.get<number>('multiSelectExitSignal') ?? 0;
-        AppStorage.setOrCreate<number>('multiSelectExitSignal', n + 1);
-      }
-      // r379：切回首页页签 → 自增 'homeShownTick'，HomeTab 收到后重挂引擎
-      // 监听并与引擎全量对齐（与 Home 目标页 onShown 同一座桥）
-      if (index === 0 && index !== this.selectedTab) {
-        this.bumpHomeSignal('homeShownTick');
-      }
-      this.markTabVisited(index);
-      this.selectedTab = index;
-      // r451：切页签复位滚动隐藏——新页签的栏恒从显示态起步，隐藏只由
-      // 该页签自己的后续滚动产生
-      AppStorage.setOrCreate<boolean>('tabBarScrollHidden', false);
-      // r404：切页签改变了判定输入（当前页签变了）→ 校准页签栏显隐
-      // （r417 恢复隐藏版）。多选页签切走时各页随即经退出信号关多选、镜像 Watch
-      // 还会再校准一次，守卫保证不重复调控制器
-      this.syncTabBarVisibility();
-    })
     .width('100%').height('100%')
-    // r370：底色表达式显式读 themeTick（与 Home 目标页底色同款）——原先只调
-    // Theme.background() 不读任何状态，本 Builder 不在 themeTick 的依赖集
-    // 里、切主题时不重算，宿主底色会冻在首帧主题（HomeTab 根 Stack 同病，
-    // 见 HomeTab r370 注）。本层在各页签根之下，改对后四页签的衬底都跟色。
     .backgroundColor(this.themeTick >= 0 ? Theme.background() : Theme.background())
-    // r370：r367 在此设的 expandSafeArea(SYSTEM, TOP) 撤除——穿栏线收尾：
-    // r367/r368 两版真机均未透出，r369 截图更给出几何实证（分段与首卡间
-    // 约 140vp 死空白 = HomeTab 补偿量本身，帧上扩从未发生、补偿无从吸收）。
-    // 本宿主与 HomeTab 根的两处 expandSafeArea 及五处补偿整套删除，布局链
-    // 回到 r366 原样；栏底透明（titleBar 双态 Transparent）保留，不影响栏观感。
   }
 
   /**
@@ -1451,23 +1575,7 @@ struct MainTabs {
           blurStrategy: BlurStrategy.ENABLE
         },
         content: {
-          stackBuilder: () => { this.tabBarTitleRow(); },
-          bottomBuilder: {
-            builder: () => { this.tabBarBottomRow(); },
-            // r406：高度按页签取——首页 44（分段行），其余 0：r405 时固定 44、
-            // 非首页分段渲染空，文件页标题行与搜索框之间压出一条 44vp 透明
-            // 空白带（用户截图报障）。selectedTab 是 @State、与 hideTitleBar
-            // 同款反应式读法，切换时高度随之重算
-            // r427：文件页签改给 FILES_BAR_BOTTOM_HEIGHT（100）——文件页的
-            // 搜索行 + 筛选分段行自本版起住进本 bottomBuilder（filesBarBottom，
-            // 与首页分段同托管同材质，用户定版要与首页一模一样的效果），
-            // 文件页体顶部占位由 FilesTab 的 barTopInset 同步加这 100
-            // r430：首页改给 HOME_BAR_BOTTOM_HEIGHT（100）——分段行之下再
-            // 加常驻搜索行（homeBarSearchRow，用户定版搜索框固定、位置与
-            // 文件页一样），HomeTab 的 barSpacerH 同步加这 100
-            height: this.selectedTab === 0 ? HOME_BAR_BOTTOM_HEIGHT : (this.selectedTab === 1 ? FILES_BAR_BOTTOM_HEIGHT : 0),
-            showType: BottomBuilderShowType.DIRECTLY_SHOW
-          }
+          stackBuilder: () => { this.tabBarTitleRow(); }
         }
       })
       // r424：设置页签也显示本栏；r425 定版：本栏在设置页签下不承载任何
@@ -1543,6 +1651,10 @@ struct MainTabs {
       // 标题栏渐变模糊联动；目标页底色同 Home 表达式（读 themeTick 即时跟色）
       .bindToScrollable([PageScrollers.about])
       .backgroundColor(this.themeTick >= 0 ? Theme.background() : Theme.background())
+    
+      .transition(TransitionEffect.asymmetric(
+        TransitionEffect.translate({ x: '100%' }).animation({ duration: 320, curve: Curve.EaseOut }),
+        TransitionEffect.translate({ x: '100%' }).animation({ duration: 320, curve: Curve.EaseOut }))) // r860 返回滑出与进入对等
     } else if (name === 'Licenses') {
       HdsNavDestination() {
         Licenses()
@@ -1578,6 +1690,10 @@ struct MainTabs {
       // 标题栏渐变模糊联动；目标页底色同 Home 表达式（读 themeTick 即时跟色）
       .bindToScrollable([PageScrollers.logs])
       .backgroundColor(this.themeTick >= 0 ? Theme.background() : Theme.background())
+    
+      .transition(TransitionEffect.asymmetric(
+        TransitionEffect.translate({ x: '100%' }).animation({ duration: 320, curve: Curve.EaseOut }),
+        TransitionEffect.translate({ x: '100%' }).animation({ duration: 320, curve: Curve.EaseOut }))) // r860 返回滑出与进入对等
     } else if (name === 'Shortcuts') {
       HdsNavDestination() {
         Shortcuts()
@@ -1632,6 +1748,10 @@ struct MainTabs {
       // 标题栏渐变模糊联动；目标页底色同 Home 表达式（读 themeTick 即时跟色）
       .bindToScrollable([PageScrollers.aria2Settings])
       .backgroundColor(this.themeTick >= 0 ? Theme.background() : Theme.background())
+    
+      .transition(TransitionEffect.asymmetric(
+        TransitionEffect.translate({ x: '100%' }).animation({ duration: 320, curve: Curve.EaseOut }),
+        TransitionEffect.translate({ x: '100%' }).animation({ duration: 320, curve: Curve.EaseOut }))) // r860 返回滑出与进入对等
     } else if (name === 'TaskDetails') {
       // 页眉带状态操作按钮（暂停/打开/删除等），是复合形态：隐藏原生标题栏，页眉保持原样
       HdsNavDestination() {
@@ -1700,12 +1820,20 @@ struct MainTabs {
       // 标题栏渐变模糊联动；目标页底色同 Home 表达式（读 themeTick 即时跟色）
       .bindToScrollable([PageScrollers.driveBrowser])
       .backgroundColor(this.themeTick >= 0 ? Theme.background() : Theme.background())
+    
+      .transition(TransitionEffect.asymmetric(
+        TransitionEffect.translate({ x: '100%' }).animation({ duration: 320, curve: Curve.EaseOut }),
+        TransitionEffect.translate({ x: '100%' }).animation({ duration: 320, curve: Curve.EaseOut }))) // r860 返回滑出与进入对等
     } else if (name === 'ManualFilters') {
       // 页眉带多选按钮（复合形态）：隐藏原生标题栏，页眉保持原样
       HdsNavDestination() {
         ManualFilters()
       }.hideTitleBar(true)
       .backgroundColor(this.themeTick >= 0 ? Theme.background() : Theme.background())
+    
+      .transition(TransitionEffect.asymmetric(
+        TransitionEffect.translate({ x: '100%' }).animation({ duration: 320, curve: Curve.EaseOut }),
+        TransitionEffect.translate({ x: '100%' }).animation({ duration: 320, curve: Curve.EaseOut }))) // r860 返回滑出与进入对等
     } else if (name === 'Passwords') {
       HdsNavDestination() {
         Passwords()
@@ -1724,6 +1852,10 @@ struct MainTabs {
       // 标题栏渐变模糊联动；目标页底色同 Home 表达式（读 themeTick 即时跟色）
       .bindToScrollable([PageScrollers.passwords])
       .backgroundColor(this.themeTick >= 0 ? Theme.background() : Theme.background())
+    
+      .transition(TransitionEffect.asymmetric(
+        TransitionEffect.translate({ x: '100%' }).animation({ duration: 320, curve: Curve.EaseOut }),
+        TransitionEffect.translate({ x: '100%' }).animation({ duration: 320, curve: Curve.EaseOut }))) // r860 返回滑出与进入对等
     } else if (name === 'SchedulerPage') {
       HdsNavDestination() {
         SchedulerPage()
@@ -1742,6 +1874,10 @@ struct MainTabs {
       // 标题栏渐变模糊联动；目标页底色同 Home 表达式（读 themeTick 即时跟色）
       .bindToScrollable([PageScrollers.scheduler])
       .backgroundColor(this.themeTick >= 0 ? Theme.background() : Theme.background())
+    
+      .transition(TransitionEffect.asymmetric(
+        TransitionEffect.translate({ x: '100%' }).animation({ duration: 320, curve: Curve.EaseOut }),
+        TransitionEffect.translate({ x: '100%' }).animation({ duration: 320, curve: Curve.EaseOut }))) // r860 返回滑出与进入对等
     } else if (name === 'SiteSettingsList') {
       HdsNavDestination() {
         SiteSettingsList()
@@ -1760,6 +1896,10 @@ struct MainTabs {
       // 标题栏渐变模糊联动；目标页底色同 Home 表达式（读 themeTick 即时跟色）
       .bindToScrollable([PageScrollers.siteSettings])
       .backgroundColor(this.themeTick >= 0 ? Theme.background() : Theme.background())
+    
+      .transition(TransitionEffect.asymmetric(
+        TransitionEffect.translate({ x: '100%' }).animation({ duration: 320, curve: Curve.EaseOut }),
+        TransitionEffect.translate({ x: '100%' }).animation({ duration: 320, curve: Curve.EaseOut }))) // r860 返回滑出与进入对等
     } else if (name === 'UrlAppMapping') {
       HdsNavDestination() {
         UrlAppMappingPage()
@@ -1778,6 +1918,10 @@ struct MainTabs {
       // 标题栏渐变模糊联动；目标页底色同 Home 表达式（读 themeTick 即时跟色）
       .bindToScrollable([PageScrollers.urlAppMapping])
       .backgroundColor(this.themeTick >= 0 ? Theme.background() : Theme.background())
+    
+      .transition(TransitionEffect.asymmetric(
+        TransitionEffect.translate({ x: '100%' }).animation({ duration: 320, curve: Curve.EaseOut }),
+        TransitionEffect.translate({ x: '100%' }).animation({ duration: 320, curve: Curve.EaseOut }))) // r860 返回滑出与进入对等
     } else if (name === 'TextViewer') {
       // 页眉是文件名+另存为（复合形态）：隐藏原生标题栏，页眉保持原样
       HdsNavDestination() {
@@ -1838,6 +1982,51 @@ struct MainTabs {
         })
       }.hideTitleBar(true)
       .backgroundColor(this.themeTick >= 0 ? Theme.background() : Theme.background())
+    } else if (name === 'SettingsDownload') {
+      // r863 设置子页统一压栈（与定时/映射等 9 页同 transition/无底栏）
+      HdsNavDestination() {
+        Settings({ fixedSubMenu: 'download' })
+      }.hideTitleBar(true)
+      .backgroundColor(this.themeTick >= 0 ? Theme.background() : Theme.background())
+      .transition(TransitionEffect.asymmetric(
+        TransitionEffect.translate({ x: '100%' }).animation({ duration: 320, curve: Curve.EaseOut }),
+        TransitionEffect.translate({ x: '100%' }).animation({ duration: 320, curve: Curve.EaseOut })))
+    } else if (name === 'SettingsBrowser') {
+      // r863 设置子页统一压栈（与定时/映射等 9 页同 transition/无底栏）
+      HdsNavDestination() {
+        Settings({ fixedSubMenu: 'browser' })
+      }.hideTitleBar(true)
+      .backgroundColor(this.themeTick >= 0 ? Theme.background() : Theme.background())
+      .transition(TransitionEffect.asymmetric(
+        TransitionEffect.translate({ x: '100%' }).animation({ duration: 320, curve: Curve.EaseOut }),
+        TransitionEffect.translate({ x: '100%' }).animation({ duration: 320, curve: Curve.EaseOut })))
+    } else if (name === 'SettingsEngine') {
+      // r863 设置子页统一压栈（与定时/映射等 9 页同 transition/无底栏）
+      HdsNavDestination() {
+        Settings({ fixedSubMenu: 'engine' })
+      }.hideTitleBar(true)
+      .backgroundColor(this.themeTick >= 0 ? Theme.background() : Theme.background())
+      .transition(TransitionEffect.asymmetric(
+        TransitionEffect.translate({ x: '100%' }).animation({ duration: 320, curve: Curve.EaseOut }),
+        TransitionEffect.translate({ x: '100%' }).animation({ duration: 320, curve: Curve.EaseOut })))
+    } else if (name === 'SettingsLanguage') {
+      // r863 设置子页统一压栈（与定时/映射等 9 页同 transition/无底栏）
+      HdsNavDestination() {
+        Settings({ fixedSubMenu: 'language' })
+      }.hideTitleBar(true)
+      .backgroundColor(this.themeTick >= 0 ? Theme.background() : Theme.background())
+      .transition(TransitionEffect.asymmetric(
+        TransitionEffect.translate({ x: '100%' }).animation({ duration: 320, curve: Curve.EaseOut }),
+        TransitionEffect.translate({ x: '100%' }).animation({ duration: 320, curve: Curve.EaseOut })))
+    } else if (name === 'SettingsAppearance') {
+      // r863 设置子页统一压栈（与定时/映射等 9 页同 transition/无底栏）
+      HdsNavDestination() {
+        Settings({ fixedSubMenu: 'appearance' })
+      }.hideTitleBar(true)
+      .backgroundColor(this.themeTick >= 0 ? Theme.background() : Theme.background())
+      .transition(TransitionEffect.asymmetric(
+        TransitionEffect.translate({ x: '100%' }).animation({ duration: 320, curve: Curve.EaseOut }),
+        TransitionEffect.translate({ x: '100%' }).animation({ duration: 320, curve: Curve.EaseOut })))
     } else if (name === 'Settings') {
       // 设置页自带动态页眉（标题随子菜单变、子菜单有页内返回箭头）：隐藏原生标题栏。
       // 子菜单开着时按返回先关子菜单、不直接弹页——与页签形态下 MainTabs.onBackPress

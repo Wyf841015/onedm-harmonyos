@@ -957,6 +957,15 @@ export class SniffHost {
    * 静息时也带着片段标记，下一轮旁听预挂载在 CDP 目标列表里能直接凭
    * 标记认出它。
    */
+  /** r868：宿主是否闲置可挂起（无等待者、停在非空白页）——调用方连续
+   * 两次（间隔30秒）都闲置且无旁听会话才 blank，防误杀。 */
+  static isIdleCandidate(): boolean {
+    return SniffHost.controller !== null && !SniffHost.waiter &&
+      !SniffHost.navTextWaiter && !SniffHost.navTextReading &&
+      SniffHost.loadedUrl.length > 0 &&
+      !SniffHost.loadedUrl.startsWith('about:');
+  }
+
   static blank(reason: string): void {
     const pendingUrl: string = SniffHost.waiter ? SniffHost.waiter.url :
       (SniffHost.navTextWaiter ? SniffHost.navTextWaiter.url : SniffHost.loadedUrl);

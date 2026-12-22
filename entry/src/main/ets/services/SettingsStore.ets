@@ -194,7 +194,7 @@ export class SettingsStore {
    * 沉浸光感材质厚度：thin / regular / thick（薄 / 中 / 厚）。
    * 只影响按钮与弹窗的玻璃厚度（底色不透明度、描边、以及底部页签栏的系统材质档），不影响功能。
    */
-  materialStrength: string = 'thick';
+  materialStrength: string = 'regular'; // r818 默认中档，不再默认最厚
 
   // ---- 下载后处理（r491） ----
   /** 下载完成后按文件类型把新文件移入下载目录下的分类子文件夹（视频/图片/音频/文档/压缩包/其他） */

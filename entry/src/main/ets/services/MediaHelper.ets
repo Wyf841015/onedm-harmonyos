@@ -1736,6 +1736,14 @@ export class MediaHelper {
       const hitUris: string[] = [];
       for (const p of paths) {
         const value: string = map.get(p) ?? '';
+        if (!MediaHelper.canHaveGalleryCopy(p)) {
+          // r830：非视频/图片不可能有相册副本；同路径残留映射是旧文件
+          // 的，摘掉不连删，绝不为安装包等弹系统删图片/视频确认
+          if (value.length > 0) {
+            MediaHelper.pruneGalleryMapEntry(p, '非媒体文件残留映射');
+          }
+          continue;
+        }
         if (value.endsWith('|adopted')) {
           // 认领资产不是本应用建的副本：只摘映射，不连删
           map.delete(p);
@@ -1744,6 +1752,20 @@ export class MediaHelper {
         }
         const uri: string = MediaHelper.galleryUriOf(value);
         if (uri.length > 0) {
+          // r830：指纹大小与现文件不符 = 路径已被新文件占用，映射属于
+          // 旧文件，摘掉不连删（防删错资产、防无谓系统确认弹窗）
+          const parts: string[] = value.split('|');
+          if (parts.length >= 3 && parts[1].length > 0) {
+            try {
+              const stat: fs.Stat = fs.statSync(p);
+              if (stat.isFile() && Number(parts[1]) !== stat.size) {
+                MediaHelper.pruneGalleryMapEntry(p, '删除时源文件大小不符');
+                continue;
+              }
+            } catch (e) {
+              // 源文件已不在：副本仍应同步删，不因核验失败放弃
+            }
+          }
           hitPaths.push(p);
           hitUris.push(uri);
         }
@@ -2721,7 +2743,52 @@ export class MediaHelper {
     return install.includes(MediaHelper.extOfName(fileName));
   }
 
-  static fileTileSymbol(fileName: string, hint: string = '', url: string = ''): Resource {
+  /**
+   * r830：删除确认文案按文件类型——全同类才报类名（安装包/视频/图片/
+   * 音频），混合或认不出报「文件」。多选删安装包不再出现图片/视频字样。
+   */
+  static deleteTypeLabel(names: string[]): string {
+    if (names.length === 0) {
+      return '文件';
+    }
+    let label: string = '';
+    for (const name of names) {
+      let cur: string = '文件';
+      if (MediaHelper.isInstallFile(name)) {
+        cur = '安装包';
+      } else if (MediaHelper.isVideoFile(name)) {
+        cur = '视频';
+      } else if (MediaHelper.isImageFile(name) ||
+        ['avif', 'heic', 'heif'].includes(MediaHelper.extOfName(name))) {
+        cur = '图片';
+      } else if (MediaHelper.isAudioFile(name)) {
+        cur = '音频';
+      }
+      if (label.length === 0) {
+        label = cur;
+      } else if (label !== cur) {
+        return '文件';
+      }
+    }
+    return label;
+  }
+
+  /**
+   * r830：只有视频/图片才可能有相册副本（登记入口只认 mp4 与图片，
+   * 改名后的常见视频/图片扩展名一并放行）。安装包/压缩包/音频/文档等
+   * 永不走 deleteAssets——否则残留映射会让系统弹「删除图片/视频」确认，
+   * 用户多选删安装包却被问删图片视频（真机实证）。
+   */
+  private static canHaveGalleryCopy(path: string): boolean {
+    const ext: string = MediaHelper.extOfName(path);
+    const media: string[] = ['mp4', 'mkv', 'mov', 'webm', 'm4v', 'avi', 'ts',
+      'm2ts', 'mts', 'wmv', 'flv', 'mpg', 'mpeg', '3gp', '3g2', 'rmvb', 'rm',
+      'vob', 'asf', 'jpg', 'jpeg', 'png', 'webp', 'gif', 'avif', 'bmp',
+      'heic', 'heif'];
+    return media.includes(ext);
+  }
+
+  static fileTileIcon(fileName: string, hint: string = '', url: string = ''): Resource {
     let ext: string = MediaHelper.extOfName(fileName);
     if (ext.length === 0 && url.length > 0) {
       const path: string = url.split('?')[0].split('#')[0];
@@ -2740,7 +2807,8 @@ export class MediaHelper {
     const install: string[] = ['hap', 'app', 'hsp', 'har', 'apk', 'apks', 'aab', 'xapk',
       'apkm', 'ipa', 'exe', 'msi', 'dmg', 'pkg', 'deb', 'rpm', 'appimage'];
     const ebook: string[] = ['epub', 'mobi', 'azw', 'azw3', 'chm', 'fb2', 'lit', 'pdb', 'cbr', 'cbz', 'xps', 'oxps', 'djvu', 'djv', 'ps', 'eps'];
-    const doc: string[] = ['doc', 'docx', 'rtf', 'odt', 'txt', 'md', 'log', 'tex', 'pages', 'wps', 'et', 'dps', 'numbers2'];
+    const doc: string[] = ['doc', 'docx', 'rtf', 'odt', 'tex', 'pages', 'wps', 'et', 'dps', 'numbers2'];
+    const txt: string[] = ['txt', 'md', 'log']; // r875 文本独立图标
     const sheet: string[] = ['xls', 'xlsx', 'csv', 'ods', 'numbers'];
     const slides: string[] = ['ppt', 'pptx', 'odp', 'key'];
     const code: string[] = ['js', 'ts', 'ets', 'java', 'kt', 'py', 'c', 'cpp', 'h',
@@ -2749,52 +2817,55 @@ export class MediaHelper {
     const font: string[] = ['ttf', 'otf', 'woff', 'woff2'];
     const disk: string[] = ['iso', 'img', 'bin', 'cue', 'nrg'];
     if (audio.includes(ext) || (ext.length === 0 && hint === 'audio')) {
-      return $r('sys.symbol.music_note_list');
+      return $r('app.media.file_audio');
     }
     if (video.includes(ext) || (ext.length === 0 && hint === 'video')) {
-      return $r('sys.symbol.video_fill');
+      return $r('app.media.file_video');
     }
     if (image.includes(ext)) {
-      return $r('sys.symbol.picture_fill');
+      return $r('app.media.file_image');
     }
     if (archive.includes(ext)) {
-      return $r('sys.symbol.doc_zipper_fill');
+      return $r('app.media.file_zip');
     }
     if (install.includes(ext)) {
       // 官方 install（应用包样式）；此前 square_and_arrow_down 像下载图标
-      return $r('sys.symbol.square_and_arrow_down'); // r799 install真机渲染像倒拇指，改方框下箭头安装包
+      return $r('app.media.file_hap'); // r799 install真机渲染像倒拇指，改方框下箭头安装包
     }
     if (ebook.includes(ext)) {
-      return $r('sys.symbol.book_pages_fill');
+      return $r('app.media.file_ebook');
+    }
+    if (txt.includes(ext)) {
+      return $r('app.media.file_txt');
     }
     if (doc.includes(ext)) {
-      return $r('sys.symbol.doc_plaintext_fill');
+      return $r('app.media.file_doc');
     }
     if (ext === 'pdf') {
-      return $r('sys.symbol.doc_text_fill');
+      return $r('app.media.file_pdf');
     }
     if (sheet.includes(ext)) {
-      return $r('sys.symbol.list_bullet');
+      return $r('app.media.file_xls');
     }
     if (slides.includes(ext)) {
-      return $r('sys.symbol.square_and_square');
+      return $r('app.media.file_ppt');
     }
     if (code.includes(ext)) {
-      return $r('sys.symbol.gearshape_fill');
+      return $r('app.media.file_code');
     }
     if (font.includes(ext)) {
-      return $r('sys.symbol.a_square_fill');
+      return $r('app.media.file_font');
     }
     if (disk.includes(ext)) {
-      return $r('sys.symbol.archivebox_fill');
+      return $r('app.media.file_disk');
     }
     if (ext === 'torrent') {
-      return $r('sys.symbol.link');
+      return $r('app.media.file_torrent');
     }
     if (ext === 'srt' || ext === 'ass' || ext === 'vtt') {
-      return $r('sys.symbol.AI_subtitles');
+      return $r('app.media.file_subtitle');
     }
-    return $r('sys.symbol.doc_plaintext_fill');
+    return $r('app.media.file_other'); // r875 其他文件
   }
 
   /** 文件名扩展名（小写不含点，无扩展名/隐藏文件返回 ''） */

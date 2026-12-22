@@ -103,7 +103,7 @@
  * （buildMsBarContent）传 fullHost=false、保持 r441 窄带形态逐字不
  * 变（弹窗内百分比尺寸无确定基准，全屏形态只限页内）。
  */
-import { HdsTabs, HdsTabsFloatingStyle } from '@kit.UIDesignKit';
+// r820 多选条改 ArkUI Tabs 真材质宿主（同浏览器底栏）
 import { Theme } from '../services/Theme';
 
 /** r446：进多选时操作条宿主的挂载延时（ms）——等 MainTabs 页签栏的
@@ -204,12 +204,18 @@ export struct MultiSelectBarHost {
    * 改容器 onClick，门控照旧（0 选时不触发 fire、opacity 0.35）。 */
   @Builder
   private barButton(icon: Resource, tint: string, action: string) {
+    // r833：48 圆钮装在约 55 高的胶囊里，钮边与胶囊边框上下只剩约
+    // 4vp、删除钮右缘约 6vp，真机读成贴边（用户：「弹出按钮和边框
+    // 贴一起了」）。视觉圆直径 48→40（内层 Stack 描边圆），外层仍
+    // 48×48 承接点按——触摸区、排布间距、字形大小全不变，钮边与胶囊
+    // 四边各多让出 4vp。
     Stack() {
-      SymbolGlyph(icon).fontSize(20).fontColor([tint])
-    }.width(48).height(48).borderRadius(24).clip(true)
-    .border({ width: 1, color: Theme.controlBorder() })
-    .backgroundColor(Theme.glass())
-    .backgroundBlurStyle(BlurStyle.Thin)
+      Stack() {
+        SymbolGlyph(icon).fontSize(20).fontColor([tint])
+      }.width(40).height(40).borderRadius(20).clip(true)
+      .border({ width: 1, color: Theme.controlBorder() })
+      .backgroundColor(Color.Transparent) // r820 坐在真材质胶囊上，不再叠自绘玻璃
+    }.width(48).height(48)
     .opacity(this.selNow() > 0 ? 1 : 0.35)
     .onClick(() => {
       if (this.selNow() > 0) {
@@ -223,7 +229,10 @@ export struct MultiSelectBarHost {
    * 壳（圆角 / 描边 / 底面）不再自绘，由 HdsTabs 悬浮栏的系统材质承担 */
   @Builder
   private msBarContent() {
-    Row({ space: 24 }) {
+    // r828：间隙 24→16——原内容总宽 304 几乎贴满 306 胶囊，框架再加
+    // 任何内嵌就把删除钮挤出胶囊；现总宽 280、居中。r833 胶囊放宽
+    // 到 318（见 build），两端余量再各多 6。
+    Row({ space: 16 }) {
       // 计数区（选中 ≥1 蓝勾、未选 muted 空心圆）
       Row({ space: 6 }) {
         if (this.selNow() > 0) {
@@ -236,7 +245,13 @@ export struct MultiSelectBarHost {
       this.barButton($r('sys.symbol.share'), Theme.text(), 'share')
       this.barButton($r('sys.symbol.square_and_arrow_down'), Theme.text(), 'save')
       this.barButton($r('sys.symbol.trash'), '#FF0000', 'delete')
-    }.width('100%').height(58).padding({ left: 0, right: 12, bottom: 10 })
+    }.width('100%').height(64).padding({ left: 12, right: 12 }).translate({ y: -9 })
+    // r834：垂直居中补偿 -5→-9。r833 真机截图实测胶囊高约 60vp、
+    // 三钮圆心比胶囊中心低约 4vp（用户：「还是靠下没有居中」）——
+    // 单页签自定义 tabBar 内容在悬浮栏里的落位比主/浏览器底栏的页签
+    // 项更靠下，照抄的 -5 不够；整排（计数 + 三钮）再上移 4vp 对齐
+    // 胶囊中心，胶囊几何、钮尺寸与间距全不动。
+    .justifyContent(FlexAlign.Center)
     .alignItems(VerticalAlign.Center)
     // r437：底部内距 10 是居中补偿——r435 截图像素实测：材质胶囊高约
     // 55.4vp、其中心比 58 高的内容盒中心高约 5.1vp（悬浮栏把胶囊偏上
@@ -290,41 +305,20 @@ export struct MultiSelectBarHost {
    * r485：页内路 lightColor 改走 Theme.lightEffectColor() 主题分色（浅蓝
    * 深白，与主底栏同口径）；build 里 floatingStyle() 本就挂在 themeTick
    * 表达式上（见 build 注），切外观即时跟变。其余逐字不动。 */
-  private floatingStyle(): HdsTabsFloatingStyle {
-    if (this.fullHost) {
-      return {
-        barWidth: { smallWidth: 306, mediumWidth: 400, largeWidth: 500 },
-        barBottomMargin: this.bottomMargin,
-        gradientMask: { maskColor: Theme.gradientMaskColor(), maskHeight: 92 },
-        lightColor: Theme.lightEffectColor(),
-        systemMaterialEffect: Theme.hdsBarMaterialParams()
-      };
-    }
-    return {
-      barWidth: { smallWidth: 306, mediumWidth: 400, largeWidth: 500 },
-      barBottomMargin: this.bottomMargin,
-      systemMaterialEffect: Theme.hdsBarMaterialParams()
-    };
-  }
-
   build() {
-    // r433 自含宿主（r435 恢复，见头注）：HdsTabs 纯宿主（demo 形态）
-    // 直接在本组件内渲染胶囊——单个空 TabContent 撑条带、tabBar 用本
-    // 组件的 msBarContent；scrollable(false) 不抢下层手势。本体高 =
-    // 条高 58 + 距底 margin，由宿主页根 Stack 贴底居中（外层 Row），
-    // 覆盖面不越出胶囊及其正下方距底带，列表其余区域照常交互。
-    // r440：本体宽 306→346——胶囊仍 306（barSideMargin 20 定），多出
-    // 的左右各 20vp 是给胶囊投影留的羽化余地（定案见头注 r440 段）；
-    // 该带与原距底带一样正对列表底部预留空白，无行内容需要交互。
-    // r441：本体宽恢复 306（r440 的 346 撤除，真机证伪见头注）。
-    // r442：页内形态（fullHost）改全屏覆盖宿主（宽高 100%），与
-    // MainTabs 主栏同构——悬浮栏停在全屏宿主底部、胶囊靠
-    // barSideMargin 30 定宽 306（见 floatingStyle 的 r442 注）。
-    // 触摸穿透：本体 Transparent（自身与子节点响应、不阻塞兄弟节
-    // 点命中）+ TabContent 空 Column 设 None（不响应、不阻塞），
-    // 胶囊外区域的点按 / 滑动全部落回页面；弹窗形态（!fullHost）
-    // 保持 r441 窄带几何与 Default 命中，逐字不变。
-    HdsTabs({ barPosition: BarPosition.End, index: 0 }) {
+    // r820：与浏览器底栏/主底栏逐项同款 ArkUI Tabs 悬浮宿主（真材质生效位）：
+    // systemMaterial=Theme.barMaterial()、maskColor 透明、距底 bottomMargin。
+    // r828：胶囊宽必须 barWidth 钉死（306/400/500，字段名 smallBarWidth
+    // 等，与 HDS 的 smallWidth 不同）——r820 只给 barSideMargin 30 时，
+    // 单页签悬浮栏不按边距撑宽，真机胶囊被压到约 166vp，计数+分享钮
+    // 之外保存/删除钮全被挤出胶囊外（主/浏览器底栏是四页签、靠页签项
+    // 撑宽，sideMargin 才成立，不能类推到单页签自定义内容，同 r441 教训）。
+    // barSideMargin 撤除，避免与 barWidth 冲突时谁生效不确定。
+    // r833：小档胶囊宽 306→318——本机屏宽 366，左右边距 30→24 与
+    // 主底栏 barSideMargin 24 同口径，胶囊内两端各多 6vp 余量；配合
+    // barButton 视觉圆 48→40，钮边与胶囊边框四边都有可见间距。弹窗
+    // 回退宿主宽同步 306→318 防胶囊溢出宿主。
+    Tabs({ barPosition: BarPosition.End, index: 0 }) {
       TabContent() {
         Column().width('100%').height('100%')
           .hitTestBehavior(HitTestMode.None)
@@ -333,9 +327,15 @@ export struct MultiSelectBarHost {
     .barOverlap(true)
     .vertical(false)
     .scrollable(false)
-    .barFloatingStyle(this.themeTick >= 0 ? this.floatingStyle() : this.floatingStyle())
+    .barFloatingStyle({
+      systemMaterial: this.themeTick >= 0 ? Theme.barMaterial() : Theme.barMaterial(),
+      barWidth: { smallBarWidth: 318, mediumBarWidth: 400, largeBarWidth: 500 },
+      barBottomMargin: this.bottomMargin,
+      maskColor: Color.Transparent
+    })
     .hitTestBehavior(this.fullHost ? HitTestMode.Transparent : HitTestMode.Default)
-    .width(this.fullHost ? '100%' : 306)
-    .height(this.fullHost ? '100%' : 58 + this.bottomMargin)
+    .priorityGesture(PanGesture({ fingers: 1, direction: PanDirection.Horizontal, distance: 8 })) // r825 横滑不带动下方卡片
+    .width(this.fullHost ? '100%' : 318)
+    .height(this.fullHost ? '100%' : 76 + this.bottomMargin)
   }
 }

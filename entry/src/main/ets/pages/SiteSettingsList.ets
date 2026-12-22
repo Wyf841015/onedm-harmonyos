@@ -65,12 +65,8 @@ export struct SiteSettingsList {
       cornerRadius: 24,
       width: '92%',
       maskColor: 'rgba(0, 0, 0, 0.22)',
-      systemMaterial: new uiMaterial.ImmersiveMaterial({
-        style: uiMaterial.ImmersiveStyle.THICK,
-        interactive: true,
-        lightEffect: { color: Theme.lightEffectColor() },
-        applyShadow: false
-      })
+      backgroundBlurStyle: Theme.dialogBlurStyle(), // r822 所有弹窗统一模糊背景
+      systemMaterial: Theme.materialOrFallback() // r819 统一弹窗档位/阴影跟设置
     });
     this.editDialogController.open();
   }
@@ -89,6 +85,9 @@ export struct SiteSettingsList {
             .fontSize(13)
             .fontColor(Theme.muted())
             .padding({ top: 12, bottom: 8 })
+        }.width('100%')
+        ListItem() {
+          Text('已设置站点').fontSize(16).fontWeight(FontWeight.Bold).fontColor(Theme.text()).padding({ top: 8, bottom: 4 })
         }.width('100%')
         ForEach(this.sites, (s: SiteSettings) => {
           ListItem() {
@@ -114,10 +113,10 @@ export struct SiteSettingsList {
                   .onClick(() => {
                     this.openEditDialog(s);
                   })
-                  .systemMaterial(Theme.material())
+                  /* r819 内容区假挂载删，统一玻璃回落 */
                   .backgroundColor(Theme.glass())
                   .fontColor(Theme.text())
-                  .backgroundBlurStyle(BlurStyle.Thin)
+                   /* r859 去实时模糊，保留半透明玻璃色 */
                 Button('删除')
                   .layoutWeight(1)
                   .height(36)
@@ -150,7 +149,7 @@ export struct SiteSettingsList {
           .padding(16)
       }
     }
-    .padding({ bottom: Immersive.navBarHeightVp + 24 })
+    .padding({ bottom: 8 }) // r864 去底部灰色遮挡带
     .width('100%')
     .height('100%')
     .backgroundColor(Theme.background())
@@ -298,6 +297,7 @@ struct SiteSettingsEditDialog {
         .fontColor(Theme.muted())
       Scroll() {
         Column({ space: 8 }) {
+          Text('内容与拦截').fontSize(16).fontWeight(FontWeight.Bold).fontColor(Theme.text()).width('100%').padding({ top: 12, bottom: 4 }) // r873
           Row({ space: 12 }) {
             Text('广告拦截').layoutWeight(1).fontSize(15).fontColor(Theme.text())
             Button(this.adblock === null ? '跟随全局' : (this.adblock ? '开' : '关'))
@@ -309,9 +309,9 @@ struct SiteSettingsEditDialog {
               .onClick(() => {
                 this.adblock = this.nextTriState(this.adblock);
               })
-              .systemMaterial(Theme.material())
+              /* r819 内容区假挂载删，统一玻璃回落 */
               .backgroundColor(Theme.glass())
-              .backgroundBlurStyle(BlurStyle.Thin)
+               /* r859 去实时模糊，保留半透明玻璃色 */
               .fontColor(Theme.text())
           }.width('100%').padding({ left: 12, right: 12, top: 6, bottom: 6 }).borderRadius(16).backgroundColor(Theme.rowBg())
           Row({ space: 12 }) {
@@ -325,9 +325,9 @@ struct SiteSettingsEditDialog {
               .onClick(() => {
                 this.desktopMode = this.nextTriState(this.desktopMode);
               })
-              .systemMaterial(Theme.material())
+              /* r819 内容区假挂载删，统一玻璃回落 */
               .backgroundColor(Theme.glass())
-              .backgroundBlurStyle(BlurStyle.Thin)
+               /* r859 去实时模糊，保留半透明玻璃色 */
               .fontColor(Theme.text())
           }.width('100%').padding({ left: 12, right: 12, top: 6, bottom: 6 }).borderRadius(16).backgroundColor(Theme.rowBg())
           Row({ space: 12 }) {
@@ -341,9 +341,9 @@ struct SiteSettingsEditDialog {
               .onClick(() => {
                 this.javascript = this.nextTriState(this.javascript);
               })
-              .systemMaterial(Theme.material())
+              /* r819 内容区假挂载删，统一玻璃回落 */
               .backgroundColor(Theme.glass())
-              .backgroundBlurStyle(BlurStyle.Thin)
+               /* r859 去实时模糊，保留半透明玻璃色 */
               .fontColor(Theme.text())
           }.width('100%').padding({ left: 12, right: 12, top: 6, bottom: 6 }).borderRadius(16).backgroundColor(Theme.rowBg())
           Row({ space: 12 }) {
@@ -357,9 +357,9 @@ struct SiteSettingsEditDialog {
               .onClick(() => {
                 this.popupBlock = this.nextTriState(this.popupBlock);
               })
-              .systemMaterial(Theme.material())
+              /* r819 内容区假挂载删，统一玻璃回落 */
               .backgroundColor(Theme.glass())
-              .backgroundBlurStyle(BlurStyle.Thin)
+               /* r859 去实时模糊，保留半透明玻璃色 */
               .fontColor(Theme.text())
           }.width('100%').padding({ left: 12, right: 12, top: 6, bottom: 6 }).borderRadius(16).backgroundColor(Theme.rowBg())
           Row({ space: 12 }) {
@@ -373,27 +373,12 @@ struct SiteSettingsEditDialog {
               .onClick(() => {
                 this.captureAudioVideo = this.nextTriState(this.captureAudioVideo);
               })
-              .systemMaterial(Theme.material())
+              /* r819 内容区假挂载删，统一玻璃回落 */
               .backgroundColor(Theme.glass())
-              .backgroundBlurStyle(BlurStyle.Thin)
+               /* r859 去实时模糊，保留半透明玻璃色 */
               .fontColor(Theme.text())
           }.width('100%').padding({ left: 12, right: 12, top: 6, bottom: 6 }).borderRadius(16).backgroundColor(Theme.rowBg())
-          Row({ space: 12 }) {
-            Text('屏蔽整个网站').layoutWeight(1).fontSize(15).fontColor(Theme.text())
-            Button(this.blockWebsite === null ? '跟随全局' : (this.blockWebsite ? '开' : '关'))
-              .type(ButtonType.Capsule)
-              .height(32)
-              .padding({ left: 14, right: 14 })
-              .borderRadius(16)
-              .border({ width: 1, color: Theme.controlBorder() })
-              .onClick(() => {
-                this.blockWebsite = this.nextTriState(this.blockWebsite);
-              })
-              .systemMaterial(Theme.material())
-              .backgroundColor(Theme.glass())
-              .backgroundBlurStyle(BlurStyle.Thin)
-              .fontColor(Theme.text())
-          }.width('100%').padding({ left: 12, right: 12, top: 6, bottom: 6 }).borderRadius(16).backgroundColor(Theme.rowBg())
+          Text('显示与操作').fontSize(16).fontWeight(FontWeight.Bold).fontColor(Theme.text()).width('100%').padding({ top: 12, bottom: 4 }) // r873
           Row({ space: 12 }) {
             Text('强制允许缩放').layoutWeight(1).fontSize(15).fontColor(Theme.text())
             Button(this.forceZoom === null ? '跟随全局' : (this.forceZoom ? '开' : '关'))
@@ -405,9 +390,9 @@ struct SiteSettingsEditDialog {
               .onClick(() => {
                 this.forceZoom = this.nextTriState(this.forceZoom);
               })
-              .systemMaterial(Theme.material())
+              /* r819 内容区假挂载删，统一玻璃回落 */
               .backgroundColor(Theme.glass())
-              .backgroundBlurStyle(BlurStyle.Thin)
+               /* r859 去实时模糊，保留半透明玻璃色 */
               .fontColor(Theme.text())
           }.width('100%').padding({ left: 12, right: 12, top: 6, bottom: 6 }).borderRadius(16).backgroundColor(Theme.rowBg())
           Row({ space: 12 }) {
@@ -421,9 +406,9 @@ struct SiteSettingsEditDialog {
               .onClick(() => {
                 this.forceTextSelection = this.nextTriState(this.forceTextSelection);
               })
-              .systemMaterial(Theme.material())
+              /* r819 内容区假挂载删，统一玻璃回落 */
               .backgroundColor(Theme.glass())
-              .backgroundBlurStyle(BlurStyle.Thin)
+               /* r859 去实时模糊，保留半透明玻璃色 */
               .fontColor(Theme.text())
           }.width('100%').padding({ left: 12, right: 12, top: 6, bottom: 6 }).borderRadius(16).backgroundColor(Theme.rowBg())
           Row({ space: 12 }) {
@@ -437,9 +422,9 @@ struct SiteSettingsEditDialog {
               .onClick(() => {
                 this.forceContextMenu = this.nextTriState(this.forceContextMenu);
               })
-              .systemMaterial(Theme.material())
+              /* r819 内容区假挂载删，统一玻璃回落 */
               .backgroundColor(Theme.glass())
-              .backgroundBlurStyle(BlurStyle.Thin)
+               /* r859 去实时模糊，保留半透明玻璃色 */
               .fontColor(Theme.text())
           }.width('100%').padding({ left: 12, right: 12, top: 6, bottom: 6 }).borderRadius(16).backgroundColor(Theme.rowBg())
           Row({ space: 12 }) {
@@ -453,27 +438,12 @@ struct SiteSettingsEditDialog {
               .onClick(() => {
                 this.saveData = this.nextTriState(this.saveData);
               })
-              .systemMaterial(Theme.material())
+              /* r819 内容区假挂载删，统一玻璃回落 */
               .backgroundColor(Theme.glass())
-              .backgroundBlurStyle(BlurStyle.Thin)
+               /* r859 去实时模糊，保留半透明玻璃色 */
               .fontColor(Theme.text())
           }.width('100%').padding({ left: 12, right: 12, top: 6, bottom: 6 }).borderRadius(16).backgroundColor(Theme.rowBg())
-          Row({ space: 12 }) {
-            Text('忽略 SSL 错误（鸿蒙不支持，仅记录）').layoutWeight(1).fontSize(15).fontColor(Theme.text())
-            Button(this.ignoreSslErrors === null ? '跟随全局' : (this.ignoreSslErrors ? '开' : '关'))
-              .type(ButtonType.Capsule)
-              .height(32)
-              .padding({ left: 14, right: 14 })
-              .borderRadius(16)
-              .border({ width: 1, color: Theme.controlBorder() })
-              .onClick(() => {
-                this.ignoreSslErrors = this.nextTriState(this.ignoreSslErrors);
-              })
-              .systemMaterial(Theme.material())
-              .backgroundColor(Theme.glass())
-              .backgroundBlurStyle(BlurStyle.Thin)
-              .fontColor(Theme.text())
-          }.width('100%').padding({ left: 12, right: 12, top: 6, bottom: 6 }).borderRadius(16).backgroundColor(Theme.rowBg())
+          Text('隐私与网络').fontSize(16).fontWeight(FontWeight.Bold).fontColor(Theme.text()).width('100%').padding({ top: 12, bottom: 4 }) // r873
           Row({ space: 12 }) {
             Text('发送 Do Not Track').layoutWeight(1).fontSize(15).fontColor(Theme.text())
             Button(this.doNotTrack === null ? '跟随全局' : (this.doNotTrack ? '开' : '关'))
@@ -485,9 +455,9 @@ struct SiteSettingsEditDialog {
               .onClick(() => {
                 this.doNotTrack = this.nextTriState(this.doNotTrack);
               })
-              .systemMaterial(Theme.material())
+              /* r819 内容区假挂载删，统一玻璃回落 */
               .backgroundColor(Theme.glass())
-              .backgroundBlurStyle(BlurStyle.Thin)
+               /* r859 去实时模糊，保留半透明玻璃色 */
               .fontColor(Theme.text())
           }.width('100%').padding({ left: 12, right: 12, top: 6, bottom: 6 }).borderRadius(16).backgroundColor(Theme.rowBg())
           Row({ space: 12 }) {
@@ -501,9 +471,9 @@ struct SiteSettingsEditDialog {
               .onClick(() => {
                 this.removeIdentifyingHeaders = this.nextTriState(this.removeIdentifyingHeaders);
               })
-              .systemMaterial(Theme.material())
+              /* r819 内容区假挂载删，统一玻璃回落 */
               .backgroundColor(Theme.glass())
-              .backgroundBlurStyle(BlurStyle.Thin)
+               /* r859 去实时模糊，保留半透明玻璃色 */
               .fontColor(Theme.text())
           }.width('100%').padding({ left: 12, right: 12, top: 6, bottom: 6 }).borderRadius(16).backgroundColor(Theme.rowBg())
           Row({ space: 12 }) {
@@ -517,9 +487,42 @@ struct SiteSettingsEditDialog {
               .onClick(() => {
                 this.thirdPartyCookies = this.nextTriState(this.thirdPartyCookies);
               })
-              .systemMaterial(Theme.material())
+              /* r819 内容区假挂载删，统一玻璃回落 */
               .backgroundColor(Theme.glass())
-              .backgroundBlurStyle(BlurStyle.Thin)
+               /* r859 去实时模糊，保留半透明玻璃色 */
+              .fontColor(Theme.text())
+          }.width('100%').padding({ left: 12, right: 12, top: 6, bottom: 6 }).borderRadius(16).backgroundColor(Theme.rowBg())
+          Text('危险').fontSize(16).fontWeight(FontWeight.Bold).fontColor(Theme.text()).width('100%').padding({ top: 12, bottom: 4 })
+          Row({ space: 12 }) {
+            Text('屏蔽整个网站').layoutWeight(1).fontSize(15).fontColor(Theme.text())
+            Button(this.blockWebsite === null ? '跟随全局' : (this.blockWebsite ? '开' : '关'))
+              .type(ButtonType.Capsule)
+              .height(32)
+              .padding({ left: 14, right: 14 })
+              .borderRadius(16)
+              .border({ width: 1, color: Theme.controlBorder() })
+              .onClick(() => {
+                this.blockWebsite = this.nextTriState(this.blockWebsite);
+              })
+              /* r819 内容区假挂载删，统一玻璃回落 */
+              .backgroundColor(Theme.glass())
+               /* r859 去实时模糊，保留半透明玻璃色 */
+              .fontColor(Theme.text())
+          }.width('100%').padding({ left: 12, right: 12, top: 6, bottom: 6 }).borderRadius(16).backgroundColor(Theme.rowBg())
+          Row({ space: 12 }) {
+            Text('忽略 SSL 错误（鸿蒙不支持，仅记录）').layoutWeight(1).fontSize(15).fontColor(Theme.text())
+            Button(this.ignoreSslErrors === null ? '跟随全局' : (this.ignoreSslErrors ? '开' : '关'))
+              .type(ButtonType.Capsule)
+              .height(32)
+              .padding({ left: 14, right: 14 })
+              .borderRadius(16)
+              .border({ width: 1, color: Theme.controlBorder() })
+              .onClick(() => {
+                this.ignoreSslErrors = this.nextTriState(this.ignoreSslErrors);
+              })
+              /* r819 内容区假挂载删，统一玻璃回落 */
+              .backgroundColor(Theme.glass())
+               /* r859 去实时模糊，保留半透明玻璃色 */
               .fontColor(Theme.text())
           }.width('100%').padding({ left: 12, right: 12, top: 6, bottom: 6 }).borderRadius(16).backgroundColor(Theme.rowBg())
           Text('自定义 UA（空 = 跟随全局）')
@@ -527,7 +530,7 @@ struct SiteSettingsEditDialog {
             .fontSize(15)
             .fontColor(Theme.text())
             .margin({ top: 8 })
-          TextInput({ text: this.userAgent, placeholder: '留空跟随全局' })
+          TextInput({ text: this.userAgent, placeholder: '留空跟随全局' }).backgroundColor(Theme.inputBg())
             .width('100%')
             .height(40)
             .fontSize(14)
@@ -536,7 +539,7 @@ struct SiteSettingsEditDialog {
             .borderRadius(20)
             .border({ width: 1, color: Theme.controlBorder() })
             .backgroundColor(Theme.glass())
-            .backgroundBlurStyle(BlurStyle.Thin)
+             /* r859 去实时模糊，保留半透明玻璃色 */
             .onChange((v: string) => {
               this.userAgent = v;
             })
@@ -556,9 +559,8 @@ struct SiteSettingsEditDialog {
           .height(48)
           .borderRadius(20)
           .border({ width: 1, color: Theme.controlBorder() })
-          .systemMaterial(Theme.material())
-          .backgroundColor(Theme.glass())
-          .backgroundBlurStyle(BlurStyle.Thin)
+          /* r819 内容区假挂载删，统一玻璃回落 */
+          .backgroundColor(Theme.dialogBtnBg()) /* r821 弹窗按钮白底 */
           .fontColor(Theme.text())
           .fontSize(16)
           .fontWeight(FontWeight.Medium)

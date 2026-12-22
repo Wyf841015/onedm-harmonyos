@@ -34,6 +34,7 @@ export struct TextViewer {
   @State loadFailed: boolean = false;
   @State truncated: boolean = false;
   @State query: string = '';
+  @State searchToggleOn: boolean = false; // r825 Toggle 真材质宿主
   @State fontSizeIdx: number = 1;
   @State wrap: boolean = true;
   /** 当前定位到的匹配序号（0 起） */
@@ -250,16 +251,23 @@ export struct TextViewer {
         Text(this.fileName).fontSize(16).fontWeight(FontWeight.Bold).fontColor(Theme.text()).layoutWeight(1).maxLines(1)
         Button('另存为').border({ width: 1, color: Theme.controlBorder() }).padding({ left: 18, right: 18 }).onClick(() => {
           this.saveAsHtml();
-        }).systemMaterial(Theme.material()).backgroundColor(Theme.glass()).fontColor(Theme.text()).backgroundBlurStyle(BlurStyle.Thin)}.padding({ left: 16, right: 16, top: 12, bottom: 12 }).width('100%')
+        })/* r819 内容区假挂载删，统一玻璃回落 */.backgroundColor(Theme.glass()).fontColor(Theme.text()).backgroundEffect(Theme.glassEffect())}.padding({ left: 16, right: 16, top: 12, bottom: 12 }).width('100%')
 
       // 搜索 + 匹配计数 + 上一个/下一个
       Row({ space: 8 }) {
-        TextInput({ placeholder: '全文搜索', text: this.query })
-          .layoutWeight(1)
-          .onChange((v: string) => {
-            this.query = v;
-            this.rebuildMatches();
-          })
+        Toggle({ type: ToggleType.Button, isOn: $$this.searchToggleOn }) {
+          TextInput({ placeholder: '全文搜索', text: this.query }).height(40).width('100%')
+            .backgroundColor(Color.Transparent).border({ width: 0 })
+            .fontColor(Theme.text()).placeholderColor(Theme.muted())
+            .onChange((v: string) => {
+              this.query = v;
+              this.rebuildMatches();
+            })
+        }.layoutWeight(1).height(40).borderRadius(20)
+        .selectedColor(Color.Transparent).backgroundColor(Color.Transparent)
+        .systemMaterial(Theme.barMaterial())
+        .onChange(() => { this.searchToggleOn = false; })
+        .priorityGesture(PanGesture({ fingers: 1, direction: PanDirection.Horizontal, distance: 12 }))
         Text(this.query.trim().length > 0 ? `${this.matchCount()} 处` : '')
           .fontSize(12).fontColor(Theme.muted())
         Button('上一个').border({ width: 1, color: Theme.controlBorder() }).padding({ left: 18, right: 18 }).onClick(() => {
@@ -268,14 +276,14 @@ export struct TextViewer {
             this.currentMatch = (this.currentMatch - 1 + n) % n;
             this.locateMatch();
           }
-        }).systemMaterial(Theme.material()).backgroundColor(Theme.glass()).fontColor(Theme.text()).backgroundBlurStyle(BlurStyle.Thin)
+        })/* r819 内容区假挂载删，统一玻璃回落 */.backgroundColor(Theme.glass()).fontColor(Theme.text()).backgroundEffect(Theme.glassEffect())
         Button('下一个').border({ width: 1, color: Theme.controlBorder() }).padding({ left: 18, right: 18 }).onClick(() => {
           const n: number = this.matchCount();
           if (n > 0) {
             this.currentMatch = (this.currentMatch + 1) % n;
             this.locateMatch();
           }
-        }).systemMaterial(Theme.material()).backgroundColor(Theme.glass()).fontColor(Theme.text()).backgroundBlurStyle(BlurStyle.Thin)}.padding({ left: 16, right: 16, bottom: 8 })
+        })/* r819 内容区假挂载删，统一玻璃回落 */.backgroundColor(Theme.glass()).fontColor(Theme.text()).backgroundEffect(Theme.glassEffect())}.padding({ left: 16, right: 16, bottom: 8 })
 
       Row({ space: 8 }) {
         Text(`字号 ${this.fontSize()}sp`).fontSize(14).fontColor(Theme.text())
@@ -283,16 +291,16 @@ export struct TextViewer {
           if (this.fontSizeIdx > 0) {
             this.fontSizeIdx--;
           }
-        }).systemMaterial(Theme.material()).backgroundColor(Theme.glass()).fontColor(Theme.text()).backgroundBlurStyle(BlurStyle.Thin)
+        })/* r819 内容区假挂载删，统一玻璃回落 */.backgroundColor(Theme.glass()).fontColor(Theme.text()).backgroundEffect(Theme.glassEffect())
         Button('A+').border({ width: 1, color: Theme.controlBorder() }).padding({ left: 18, right: 18 }).onClick(() => {
           if (this.fontSizeIdx < FONT_SIZES.length - 1) {
             this.fontSizeIdx++;
           }
-        }).systemMaterial(Theme.material()).backgroundColor(Theme.glass()).fontColor(Theme.text()).backgroundBlurStyle(BlurStyle.Thin)
+        })/* r819 内容区假挂载删，统一玻璃回落 */.backgroundColor(Theme.glass()).fontColor(Theme.text()).backgroundEffect(Theme.glassEffect())
         Blank()
         Button(this.wrap ? '换行：开' : '换行：关').border({ width: 1, color: this.wrap ? Theme.accent() : Theme.controlBorder() }).fontColor(this.wrap ? Theme.accent() : Theme.muted()).padding({ left: 18, right: 18 }).onClick(() => {
           this.wrap = !this.wrap;
-        }).systemMaterial(Theme.material())
+        })/* r819 内容区假挂载删，统一玻璃回落 */
       }.padding({ left: 16, right: 16, bottom: 8 })
 
       if (this.loading) {

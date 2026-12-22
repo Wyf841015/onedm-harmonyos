@@ -61,17 +61,10 @@ export struct About {
           Text('目标：HarmonyOS 7.0（API 26）').fontSize(14).fontColor(Theme.muted())
           Text('原版：1DM+ 18.2（除 BitTorrent 外，核心功能 1:1 还原）').fontSize(14).fontColor(Theme.text()).margin({ top: 12 })
 
-          Text('检查更新').fontSize(16).fontWeight(FontWeight.Bold).fontColor(Theme.text()).margin({ top: 16 })
+          Text('版本与更新').fontSize(16).fontWeight(FontWeight.Bold).fontColor(Theme.text()).margin({ top: 16 })
           Text(`本移植版没有内置更新服务器。当前版本 ${this.versionText}。新版本由助手提供，拿到新 .hap 后覆盖安装即可升级（数据不丢）。`).fontSize(14).fontColor(Theme.text())
 
-          Text('沉浸式诊断').fontSize(16).fontWeight(FontWeight.Bold).fontColor(Theme.text()).margin({ top: 16 })
-          Text(`开关：${SettingsStore.getInstance().immersive ? '开' : '关'}；状态栏 ${Math.round(Immersive.statusBarHeightVp)}vp`).fontSize(14).fontColor(Theme.text())
-          Text(`材质状态：${this.materialStateText()}；设备支持沉浸材质：${uiMaterial.isImmersiveMaterialSupported() ? '是' : '否'}`).fontSize(14).fontColor(Theme.text())
-          Text(`手势条实测：三键栏 ${Math.round(Immersive.navSystemVp)}vp；导航指示 ${Math.round(Immersive.navIndicatorVp)}vp`).fontSize(14).fontColor(Theme.text())
-          Text(`实际采用：${Math.round(Immersive.navBarHeightVp)}vp（来源：${Immersive.navSource}）`).fontSize(14).fontColor(Theme.text())
-          Text('白底网页（比如谷歌首页）本来就是白的，沉浸开和关看起来差不多；去 YouTube 这类带颜色顶栏的页面看，网页会从状态栏下面透出来。').fontSize(14).fontColor(Theme.muted())
-
-          Text('鸿蒙上确实做不了的功能').fontSize(16).fontWeight(FontWeight.Bold).fontColor(Theme.text()).margin({ top: 16 })
+          Text('平台限制').fontSize(16).fontWeight(FontWeight.Bold).fontColor(Theme.text()).margin({ top: 16 })
           Text('· 快捷设置磁贴 ×4：鸿蒙没有 QS Tile API').fontSize(14).fontColor(Theme.text())
           Text('· 开机自启：鸿蒙不给第三方应用开机广播，用“启动自动续传”代替').fontSize(14).fontColor(Theme.text())
           Text('· Firebase 推送：没有谷歌服务，改 Push Kit 需华为开发者账号与上架审核').fontSize(14).fontColor(Theme.text())
@@ -82,15 +75,22 @@ export struct About {
           Text('· 退出应用后继续下载：应用被杀后进程内下载即停；后台任务保活正在完善').fontSize(14).fontColor(Theme.text())
           Text('· 语言：本移植版只有中文，原版多语种未做').fontSize(14).fontColor(Theme.text())
 
-          Text('说明').fontSize(16).fontWeight(FontWeight.Bold).fontColor(Theme.text()).margin({ top: 16 })
+          Text('说明与许可').fontSize(16).fontWeight(FontWeight.Bold).fontColor(Theme.text()).margin({ top: 16 })
           Text('本应用是学习与个人使用目的的原创重实现，包名、图标均为原创，未复制原应用代码、名称、图标与资源。原 APK 疑似二次打包，传播前请自行确认来源与权利。').fontSize(14).fontColor(Theme.muted())
+
+          Text('显示诊断').fontSize(16).fontWeight(FontWeight.Bold).fontColor(Theme.text()).margin({ top: 16 })
+          Text(`开关：${SettingsStore.getInstance().immersive ? '开' : '关'}；状态栏 ${Math.round(Immersive.statusBarHeightVp)}vp`).fontSize(14).fontColor(Theme.text())
+          Text(`材质状态：${this.materialStateText()}；设备支持沉浸材质：${uiMaterial.isImmersiveMaterialSupported() ? '是' : '否'}`).fontSize(14).fontColor(Theme.text())
+          Text(`手势条实测：三键栏 ${Math.round(Immersive.navSystemVp)}vp；导航指示 ${Math.round(Immersive.navIndicatorVp)}vp`).fontSize(14).fontColor(Theme.text())
+          Text(`实际采用：${Math.round(Immersive.navBarHeightVp)}vp（来源：${Immersive.navSource}）`).fontSize(14).fontColor(Theme.text())
+          Text('白底网页（比如谷歌首页）本来就是白的，沉浸开和关看起来差不多；去 YouTube 这类带颜色顶栏的页面看，网页会从状态栏下面透出来。').fontSize(14).fontColor(Theme.muted())
 
           Button('开源许可').border({ width: 1, color: Theme.controlBorder() }).height(40).borderRadius(20).padding({ left: 18, right: 18 }).fontSize(13).onClick(() => {
             NavStore.push('Licenses');
-          }).systemMaterial(Theme.material()).backgroundColor(Theme.glass()).fontColor(Theme.text()).backgroundBlurStyle(BlurStyle.Thin)
+          })/* r819 内容区假挂载删，统一玻璃回落 */.backgroundColor(Theme.glass()).fontColor(Theme.text()).backgroundEffect(Theme.glassEffect())
             .margin({ top: 20 })
         }.padding(16).alignItems(HorizontalAlign.Start).width('100%')
       }.layoutWeight(1).width('100%')
-    }.padding({ bottom: Immersive.navBarHeightVp + 24 }).width('100%').height('100%').backgroundColor(Theme.background())
+    }.padding({ bottom: 8 }) // r864 去底部灰色遮挡带.width('100%').height('100%').backgroundColor(Theme.background())
   }
 }

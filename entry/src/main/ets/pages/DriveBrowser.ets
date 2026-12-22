@@ -58,17 +58,17 @@ export struct DriveBrowser {
       if (this.folderPath.length > 0) {
         Button('上级').border({ width: 1, color: Theme.controlBorder() }).padding({ left: 12, right: 12 }).flexShrink(0).onClick(() => {
           this.goUp();
-        }).systemMaterial(Theme.material()).backgroundColor(Theme.glass()).fontColor(Theme.text()).backgroundBlurStyle(BlurStyle.Thin)}
+        })/* r819 内容区假挂载删，统一玻璃回落 */.backgroundColor(Theme.glass()).fontColor(Theme.text()) /* r859 去实时模糊，保留半透明玻璃色 */}
       Text(this.folderNames.length > 0 ? this.folderNames.join(' / ') : '根目录')
         .layoutWeight(1)
         .maxLines(1)
         .textOverflow({ overflow: TextOverflow.Ellipsis })
       Button('刷新').border({ width: 1, color: Theme.controlBorder() }).padding({ left: 12, right: 12 }).flexShrink(0).onClick(() => {
         this.loadFolder(this.currentFolderId);
-      }).systemMaterial(Theme.material()).backgroundColor(Theme.glass()).fontColor(Theme.text()).backgroundBlurStyle(BlurStyle.Thin)
+      })/* r819 内容区假挂载删，统一玻璃回落 */.backgroundColor(Theme.glass()).fontColor(Theme.text()) /* r859 去实时模糊，保留半透明玻璃色 */
     Button('退出登录').border({ width: 1, color: Theme.controlBorder() }).padding({ left: 12, right: 12 }).flexShrink(0).onClick(() => {
         this.logout();
-      }).systemMaterial(Theme.material()).backgroundColor(Theme.glass()).fontColor(Theme.text()).backgroundBlurStyle(BlurStyle.Thin)}.width('100%').padding({ left: 16, right: 16, bottom: 8 })
+      })/* r819 内容区假挂载删，统一玻璃回落 */.backgroundColor(Theme.glass()).fontColor(Theme.text()) /* r859 去实时模糊，保留半透明玻璃色 */}.width('100%').padding({ left: 16, right: 16, bottom: 8 })
   }
 
   build(): void {
@@ -83,17 +83,17 @@ export struct DriveBrowser {
       if (!this.authorized) {
         // 授权区（子项统一 12vp 间距，输入框与按钮不再紧贴挤在一起）
         Column({ space: 12 }) {
-          Text('先授权 Google Drive').width('100%').textAlign(TextAlign.Start).fontSize(16).fontWeight(FontWeight.Bold)
+          Text('账号与授权').width('100%').textAlign(TextAlign.Start).fontSize(16).fontWeight(FontWeight.Bold)
           Text('在 Google Cloud Console 建一个“桌面应用”类型的 OAuth 客户端，把 Client ID 填进来。')
             .fontSize(13)
             .width('100%').textAlign(TextAlign.Start).fontColor(Theme.muted())
-          TextInput({ placeholder: 'OAuth Client ID', text: this.clientId }).width('100%').height(44)
+          TextInput({ placeholder: 'OAuth Client ID', text: this.clientId }).backgroundColor(Theme.inputBg()).width('100%').height(44)
             .onChange((value: string) => {
               this.clientId = value;
             })
           Button('生成授权链接').width('100%').height(44).borderRadius(22).border({ width: 1, color: Theme.controlBorder() }).padding({ left: 18, right: 18 }).onClick(() => {
             this.generateAuthUrl();
-          }).systemMaterial(Theme.material()).backgroundColor(Theme.glass()).fontColor(Theme.text()).backgroundBlurStyle(BlurStyle.Thin)
+          })/* r819 内容区假挂载删，统一玻璃回落 */.backgroundColor(Theme.glass()).fontColor(Theme.text()) /* r859 去实时模糊，保留半透明玻璃色 */
         if (this.authUrl.length > 0) {
             Text('在系统浏览器里打开下面的链接登录 Google，授权后地址栏里的 code 参数就是授权码，复制回来：')
               .width('100%').textAlign(TextAlign.Start)
@@ -122,14 +122,14 @@ export struct DriveBrowser {
               } catch (e) {
                 showOpenFailed();
               }
-            }).systemMaterial(Theme.material()).backgroundColor(Theme.glass()).fontColor(Theme.text()).backgroundBlurStyle(BlurStyle.Thin)
-        TextInput({ placeholder: '粘贴授权码（code）', text: this.authCode }).width('100%').height(44)
+            })/* r819 内容区假挂载删，统一玻璃回落 */.backgroundColor(Theme.glass()).fontColor(Theme.text()) /* r859 去实时模糊，保留半透明玻璃色 */
+        TextInput({ placeholder: '粘贴授权码（code）', text: this.authCode }).backgroundColor(Theme.inputBg()).width('100%').height(44)
               .onChange((value: string) => {
                 this.authCode = value;
               })
             Button('完成授权').width('100%').height(44).borderRadius(22).border({ width: 1, color: Theme.controlBorder() }).padding({ left: 18, right: 18 }).onClick(() => {
               this.finishAuth();
-            }).systemMaterial(Theme.material()).backgroundColor(Theme.glass()).fontColor(Theme.text()).backgroundBlurStyle(BlurStyle.Thin)}
+            })/* r819 内容区假挂载删，统一玻璃回落 */.backgroundColor(Theme.glass()).fontColor(Theme.text()) /* r859 去实时模糊，保留半透明玻璃色 */}
         }.width('100%').padding({ left: 16, right: 16, top: 12, bottom: 12 }).alignItems(HorizontalAlign.Start)
       } else {
         // 文件浏览区：有列表时路径行在 List 首部（随滚动），根列只在
@@ -169,17 +169,17 @@ export struct DriveBrowser {
                   if (file.isFolder) {
                     Button('进入').border({ width: 1, color: Theme.controlBorder() }).padding({ left: 18, right: 18 }).onClick(() => {
                       this.enterFolder(file);
-                    }).systemMaterial(Theme.material()).backgroundColor(Theme.glass()).fontColor(Theme.text()).backgroundBlurStyle(BlurStyle.Thin)} else {
+                    })/* r819 内容区假挂载删，统一玻璃回落 */.backgroundColor(Theme.glass()).fontColor(Theme.text()) /* r859 去实时模糊，保留半透明玻璃色 */} else {
                     Button('下载').border({ width: 1, color: Theme.controlBorder() }).padding({ left: 18, right: 18 }).onClick(() => {
                       this.downloadFile(file);
-                    }).systemMaterial(Theme.material()).backgroundColor(Theme.glass()).fontColor(Theme.text()).backgroundBlurStyle(BlurStyle.Thin)}
+                    })/* r819 内容区假挂载删，统一玻璃回落 */.backgroundColor(Theme.glass()).fontColor(Theme.text()) /* r859 去实时模糊，保留半透明玻璃色 */}
                 }.width('100%').padding({ left: 16, right: 16, top: 12, bottom: 12 })
               }
             })
           }.layoutWeight(1).padding({ left: 16, right: 16 })
         }
       }
-    }.width('100%').height('100%').padding({ bottom: Immersive.navBarHeightVp + 24 })
+    }.width('100%').height('100%').padding({ bottom: 8 }) // r864 去底部灰色遮挡带
   }
 
   /** 生成授权链接（PKCE）。r751：全程局部变量 + 序号守卫，成功后一次性

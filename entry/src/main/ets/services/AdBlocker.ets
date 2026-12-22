@@ -7,6 +7,7 @@
  * 用户可在设置里加自定义规则和白名单。
  */
 import preferences from '@ohos.data.preferences';
+import { yieldToFrame } from '../utils/YieldFrame';
 import fs from '@ohos.file.fs';
 import util from '@ohos.util';
 import { SettingsStore } from './SettingsStore';
@@ -113,6 +114,8 @@ export class AdBlocker {
   private cacheLoadPromise: Promise<void> | null = null;
   /** 编译缓存空闲加载到点时在后台：挂起标记，回前台重新排程 */
   private cacheIdlePendingBackground: boolean = false;
+  /** r868：全量规则未就绪时首次拦截留痕（不静默漏判，内置91条先行） */
+  private notReadyLogged: boolean = false;
   /** save 串行尾：并发 save 依次落盘，不互相覆盖 */
   private saveTail: Promise<void> = Promise.resolve();
   /** 编译缓存格式版本（FilterEngineSnapshot 行格式变更时递增） */
@@ -260,7 +263,7 @@ export class AdBlocker {
         }
         const sliceStart: number = Date.now();
         const batch: string[] = [];
-        while (i < segment.length && Date.now() - sliceStart < 2) {
+        while (i < segment.length && Date.now() - sliceStart < 6) {
           const line: string = segment[i];
           i++;
           if (!seen.has(line)) {
@@ -272,9 +275,7 @@ export class AdBlocker {
           engine.addText(batch.join('\n'));
         }
         if (i < segment.length) {
-          await new Promise<void>((resolve: () => void) => {
-            setTimeout(resolve, 0);
-          });
+          await yieldToFrame(); // r869 等下一帧再下一片，防 setTimeout(0) 饿死帧回调
         }
       }
     }
@@ -296,7 +297,7 @@ export class AdBlocker {
           return '';
         }
         const sliceStart: number = Date.now();
-        while (i < segment.length && Date.now() - sliceStart < 2) {
+        while (i < segment.length && Date.now() - sliceStart < 6) {
           const line: string = segment[i];
           i++;
           total++;
@@ -306,9 +307,7 @@ export class AdBlocker {
           hash = Math.imul(hash ^ 10, 0x01000193);
         }
         if (i < segment.length) {
-          await new Promise<void>((resolve: () => void) => {
-            setTimeout(resolve, 0);
-          });
+          await yieldToFrame(); // r869 等下一帧再下一片，防 setTimeout(0) 饿死帧回调
         }
       }
     }
@@ -356,9 +355,7 @@ export class AdBlocker {
         }
         await writeBatch(batch.join('\n') + (i < rules.length ? '\n' : ''));
         if (i < rules.length) {
-          await new Promise<void>((resolve: () => void) => {
-            setTimeout(resolve, 0);
-          });
+          await yieldToFrame(); // r869 等下一帧再下一片，防 setTimeout(0) 饿死帧回调
         }
       }
     } finally {
@@ -397,7 +394,7 @@ export class AdBlocker {
     return this.cacheLoadPromise;
   }
 
-  /** 加载编译缓存：校验头/指纹/完整性，分片解析，引擎已重编则不覆盖 */
+  /** 加载编译缓存：流式解码+增量拆行+边读边分片解析（r865，不再全行驻留），校验头/指纹/完整性，引擎已重编则不覆盖 */
   private async loadEngineCache(): Promise<void> {
     const path: string = this.cachePath();
     if (path.length === 0) {
@@ -405,12 +402,35 @@ export class AdBlocker {
       return;
     }
     const startedAt: number = Date.now();
-    // Batch 优化第一轮：分片流式解码+增量拆行。旧口径整文件读完后
-    // decodeToString(24MB)+split('\n') 是两段连在一起的同步长活，
-    // 与滑动重合即掉帧（Batch 0 实测）；现每 512KB 解码拆行后让出
-    // 主线程，单段同步活压到帧预算内。stream:true 保证多字节字符
-    // 跨片不截断（华为 @ohos.util TextDecoder 官方流式解码口径）。
-    const lines: string[] = [];
+    const versionAtStart: number = this.buildVersion;
+    const engine: FilterEngine = new FilterEngine();
+    let headerSeen: boolean = false;
+    let fp: string = '';
+    let expectCount: number = 0;
+    let headerBad: boolean = false;
+    // 一批规则行分片解析入引擎，每片后让出一帧
+    const parseBatch = async (batchLines: string[]): Promise<void> => {
+      let i: number = 0;
+      while (i < batchLines.length) {
+        const sliceStart: number = Date.now();
+        const batch: NetworkFilter[] = [];
+        while (i < batchLines.length && Date.now() - sliceStart < 6) {
+          const f: NetworkFilter | null = FilterEngineSnapshot.parseLine(batchLines[i]);
+          i++;
+          if (f) {
+            batch.push(f);
+          }
+        }
+        if (batch.length > 0) {
+          engine.addRules(batch);
+        }
+        if (i < batchLines.length) {
+          await new Promise<void>((resolve: () => void) => {
+            setTimeout(resolve, 0);
+          });
+        }
+      }
+    };
     try {
       const st: fs.Stat = await fs.stat(path);
       if (!st.isFile() || st.size <= 0 || st.size > 64 * 1024 * 1024) {
@@ -422,8 +442,8 @@ export class AdBlocker {
         const decoder: util.TextDecoder = new util.TextDecoder();
         let pending: string = '';
         let read: number = 0;
-        while (read < st.size) {
-          const chunkSize: number = Math.min(512 * 1024, st.size - read);
+        while (read < st.size && !headerBad) {
+          const chunkSize: number = Math.min(64 * 1024, st.size - read) // r868 小片读，单片解码+拆行不超一帧;
           const chunk: ArrayBuffer = new ArrayBuffer(chunkSize);
           const n: number = await fs.read(file.fd, chunk, { offset: read });
           if (n <= 0) {
@@ -434,17 +454,43 @@ export class AdBlocker {
             { stream: read < st.size });
           const parts: string[] = pending.split('\n');
           pending = parts.pop() ?? '';
-          for (const part of parts) {
-            lines.push(part);
+          if (!headerSeen) {
+            if (parts.length === 0) {
+              continue;
+            }
+            const headLine: string = parts.shift() ?? '';
+            try {
+              const header: Record<string, Object> =
+                JSON.parse(headLine) as Record<string, Object>;
+              const fpObj: Object = header['fp'];
+              const cntObj: Object = header['ruleCount'];
+              if (header['v'] !== AdBlocker.CACHE_VERSION ||
+                typeof fpObj !== 'string' || typeof cntObj !== 'number' ||
+                (cntObj as number) < 1) {
+                headerBad = true;
+              } else {
+                fp = fpObj as string;
+                expectCount = cntObj as number;
+                headerSeen = true;
+              }
+            } catch (e) {
+              headerBad = true;
+            }
+            if (headerBad) {
+              break;
+            }
+          }
+          if (parts.length > 0) {
+            await parseBatch(parts);
           }
           if (read < st.size) {
             await new Promise<void>((resolve: () => void) => {
-              setTimeout(resolve, 0);
+              setTimeout(resolve, 0); // r868
             });
           }
         }
-        if (pending.length > 0) {
-          lines.push(pending);
+        if (!headerBad && headerSeen && pending.length > 0) {
+          await parseBatch([pending]);
         }
       } finally {
         await fs.close(file);
@@ -455,53 +501,13 @@ export class AdBlocker {
         `(${(e as Error).message})，走正常编译后落盘`);
       return;
     }
-    if (lines.length === 0 || lines[0].length === 0) {
-      logWarn('AdBlocker 编译缓存未命中：文件头缺失，弃用重编');
+    if (headerBad || !headerSeen) {
+      logWarn('AdBlocker 编译缓存未命中：文件头缺失或版本不符，弃用重编');
       return;
-    }
-    let header: Record<string, Object>;
-    try {
-      header = JSON.parse(lines[0]) as Record<string, Object>;
-    } catch (e) {
-      logWarn('AdBlocker 编译缓存未命中：文件头缺失，弃用重编');
-      return;
-    }
-    const fp: Object = header['fp'];
-    if (header['v'] !== AdBlocker.CACHE_VERSION || typeof fp !== 'string') {
-      logWarn('AdBlocker 编译缓存版本不符，弃用重编');
-      return;
-    }
-    const expectCount: Object = header['ruleCount'];
-    if (typeof expectCount !== 'number' || (expectCount as number) < 1) {
-      logWarn('AdBlocker 编译缓存头损坏，弃用重编');
-      return;
-    }
-    const versionAtStart: number = this.buildVersion;
-    const engine: FilterEngine = new FilterEngine();
-    // lines[0] 是头行 JSON，规则行从 1 起（增量拆行时已含头行）
-    let i: number = 1;
-    while (i < lines.length) {
-      const sliceStart: number = Date.now();
-      const batch: NetworkFilter[] = [];
-      while (i < lines.length && Date.now() - sliceStart < 2) {
-        const f: NetworkFilter | null = FilterEngineSnapshot.parseLine(lines[i]);
-        i++;
-        if (f) {
-          batch.push(f);
-        }
-      }
-      if (batch.length > 0) {
-        engine.addRules(batch);
-      }
-      if (i < lines.length) {
-        await new Promise<void>((resolve: () => void) => {
-          setTimeout(resolve, 0);
-        });
-      }
     }
     if (engine.ruleCount <= 10000 ||
-      ((expectCount as number) > 0 && engine.ruleCount !== (expectCount as number))) {
-      logWarn(`AdBlocker 编译缓存不完整 expect=${expectCount as number} ` +
+      (expectCount > 0 && engine.ruleCount !== expectCount)) {
+      logWarn(`AdBlocker 编译缓存不完整 expect=${expectCount} ` +
         `got=${engine.ruleCount}，弃用重编`);
       return;
     }
@@ -511,9 +517,9 @@ export class AdBlocker {
     }
     this.engine = engine;
     this.engineBuilt = true;
-    this.cacheFingerprint = fp as string;
+    this.cacheFingerprint = fp;
     logInfo(`[启动耗时] AdBlocker 编译缓存加载完成 rules=${engine.ruleCount} ` +
-      `elapsedMs=${Date.now() - startedAt} fp=${fp as string}`);
+      `elapsedMs=${Date.now() - startedAt} fp=${fp}`);
   }
 
   private ensureEngine(): void {
@@ -620,6 +626,14 @@ export class AdBlocker {
     }
     // 过滤引擎（内置+自定义+手动+订阅规则，例外优先）
     this.ensureEngine();
+    if (this.engine.ruleCount <= 10000) {
+      // r868 P0：全量未就绪不静默——立即触发规则源+编译缓存加载，内置规则先行拦截
+      if (!this.notReadyLogged) {
+        this.notReadyLogged = true;
+        logWarn(`[启动耗时] AdBlocker 全量规则未就绪（现 ${this.engine.ruleCount} 条），内置先行并立即加载全量`);
+      }
+      this.ensureCacheLoad().catch((): void => {});
+    }
     const m: FilterMatch | null = this.engine.match(requestUrl, pageUrl, resourceType);
     if (m) {
       if (m.action === 'block' || m.action === 'redirect') {

@@ -890,8 +890,8 @@ export struct VideoPlayer {
           .padding({ left: 14, right: 14, top: 8, bottom: 8 })
           // r299：沉浸光感三件套（材质 + 深色玻璃底 + 磨砂兜底）；r300 顶/底栏已全透明，本片不是栏、保留
           .backgroundColor('rgba(0, 0, 0, 0.55)')
-          .systemMaterial(Theme.material())
-          .backgroundBlurStyle(BlurStyle.Thin)
+          /* r819 内容区假挂载删，统一玻璃回落 */
+          .backgroundEffect(Theme.glassEffect())
           .borderRadius(8)
       }
 

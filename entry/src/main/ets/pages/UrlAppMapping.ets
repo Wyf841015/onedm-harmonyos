@@ -40,14 +40,14 @@ export struct UrlAppMappingPage {
   @Builder
   private urlMappingFormCard() {
     Column({ space: 12 }) {
-      Text('新增映射').fontSize(15).fontColor(Theme.text())
-      TextInput({ placeholder: '域名，如 *.youtube.com 或 example.com', text: this.domainInput })
-        .width('100%')
+      Text('新增映射').fontSize(16).fontWeight(FontWeight.Bold).fontColor(Theme.text())
+      TextInput({ placeholder: '域名，如 *.youtube.com 或 example.com', text: this.domainInput }).backgroundColor(Theme.glass()).border({ width: 1, color: Theme.controlBorder() })
+        .height(44).borderRadius(22).padding({ left: 16, right: 16 }).width('100%') // r860 输入框恢复可见底（半透明白+描边）
         .onChange((v: string) => {
           this.domainInput = v;
         })
-      TextInput({ placeholder: '应用包名，如 com.google.android.youtube', text: this.mappingInput })
-        .width('100%')
+      TextInput({ placeholder: '应用包名，如 com.google.android.youtube', text: this.mappingInput }).backgroundColor(Theme.glass()).border({ width: 1, color: Theme.controlBorder() })
+        .height(44).borderRadius(22).padding({ left: 16, right: 16 }).width('100%') // r860 输入框恢复可见底（半透明白+描边）
         .onChange((v: string) => {
           this.mappingInput = v;
         })
@@ -61,7 +61,7 @@ export struct UrlAppMappingPage {
         } else {
           promptAction.showToast({ message: '域名或包名不对（域名栏不能填 intent）' });
         }
-      }).systemMaterial(Theme.material())
+      }).backgroundColor(Color.White).fontColor(Color.Black) // r861 添加更新白底黑字
     }.width('100%').padding(12).backgroundColor(Theme.surface()).borderRadius(8)
   }
 
@@ -81,27 +81,31 @@ export struct UrlAppMappingPage {
         ListItem() {
           this.urlMappingFormCard()
         }
+        ListItem() {
+          Text('已有映射').fontSize(16).fontWeight(FontWeight.Bold).fontColor(Theme.text()).padding({ top: 12, bottom: 4 })
+        }
         ForEach(this.mappings, (m: UrlAppMapping) => {
           ListItem() {
             // ListItem 子卡不给宽会按内容收缩：长包名卡满宽、短卡只占半屏（截图实证）
             // 域名左、编辑/删除右同行；不再显示包名行，长域名省略不挤按钮
             Row({ space: 8 }) {
-              Text(m.domain).fontSize(15).fontColor(Theme.text())
-                .layoutWeight(1)
-                .maxLines(1).textOverflow({ overflow: TextOverflow.Ellipsis })
+              Column() {
+                Text(m.domain).fontSize(15).fontColor(Theme.text()).maxLines(1).textOverflow({ overflow: TextOverflow.Ellipsis })
+                Text(m.mapping).fontSize(12).fontColor(Theme.muted()).maxLines(1).textOverflow({ overflow: TextOverflow.Ellipsis })
+              }.layoutWeight(1).alignItems(HorizontalAlign.Start)
               Button('编辑').border({ width: 1, color: Theme.controlBorder() }).padding({ left: 18, right: 18 }).flexShrink(0).onClick(() => {
                 this.domainInput = m.domain;
                 this.mappingInput = m.mapping;
-              }).systemMaterial(Theme.material()).backgroundColor(Theme.glass()).fontColor(Theme.text()).backgroundBlurStyle(BlurStyle.Thin)
+              }).backgroundColor(Theme.glass()).fontColor(Theme.text())
               Button('删除').border({ width: 1, color: Theme.controlBorder() }).padding({ left: 18, right: 18 }).flexShrink(0).onClick(async () => {
                 await UrlAppMappingStore.getInstance().remove(m.domain);
                 await this.reload();
-              }).systemMaterial(Theme.material())
+              }).backgroundColor(Color.White).fontColor('#FF3B30') // r861 删除白底红字
             }.width('100%').padding(12).backgroundColor(Theme.surface()).borderRadius(8)
           }
         })
       }.layoutWeight(1).width('100%').padding({ left: 16, right: 16, top: 8 })
 
-    }.padding({ bottom: Immersive.navBarHeightVp + 24 }).width('100%').height('100%').backgroundColor(Theme.background())
+    }.padding({ bottom: 8 }) // r864 去底部灰色遮挡带.width('100%').height('100%').backgroundColor(Theme.background())
   }
 }

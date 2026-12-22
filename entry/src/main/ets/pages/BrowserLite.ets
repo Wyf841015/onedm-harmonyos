@@ -44,6 +44,7 @@ import { ShareParser, ShareParseResult } from '../services/ShareParser';
 import { ShareParseSession, getHostYtExtractor } from '../services/ShareParseSession';
 import { ShareCandidateDispatcher } from '../services/ShareCandidateDispatcher';
 import { ShareParseDialog, ShareResultDialog } from '../components/TaskDialogs';
+import { GlassConfirmDialog } from '../components/GlassDialog';
 import { StrongSniffStore } from '../services/StrongSniff';
 import { DouyuLive, DouyuRateCandidate } from '../services/DouyuLive';
 import { HuyaLive, HuyaRateInfo } from '../services/HuyaLive';
@@ -2060,7 +2061,7 @@ struct MoreMenuDialog {
     Column({ space: 6 }) {
       SymbolGlyph(icon).fontSize(26).fontColor([active ? '#007AFF' : $r('sys.color.font_primary')])
       Text(label).fontSize(12).fontColor(active ? '#007AFF' : $r('sys.color.font_primary'))
-    }.layoutWeight(1).padding({ top: 10, bottom: 10 }).margin({ left: 4, right: 4 }).borderRadius(16).backgroundColor(Theme.rowBg())
+    }.layoutWeight(1).padding({ top: 10, bottom: 10 }).margin({ left: 4, right: 4 }).borderRadius(16).backgroundColor(Theme.glass()) // r861 按钮底色按菜单面板背景
     .onClick(() => {
       this.controller?.close();
       action();
@@ -2082,7 +2083,7 @@ struct MoreMenuDialog {
         Image(icon).width(26).height(26)
       }
       Text(label).fontSize(12).fontColor(active ? '#007AFF' : $r('sys.color.font_primary'))
-    }.layoutWeight(1).padding({ top: 10, bottom: 10 }).margin({ left: 4, right: 4 }).borderRadius(16).backgroundColor(Theme.rowBg())
+    }.layoutWeight(1).padding({ top: 10, bottom: 10 }).margin({ left: 4, right: 4 }).borderRadius(16).backgroundColor(Theme.glass()) // r861 按钮底色按菜单面板背景
     .onClick(() => {
       this.controller?.close();
       action();
@@ -2292,7 +2293,7 @@ struct GrabListDialog {
             .border({ width: 1, color: Theme.controlBorder() })
             .systemMaterial(Theme.material()).padding({ left: 16, right: 16 })
             .height(36).borderRadius(18).fontSize(14)
-            .backgroundColor(Theme.glass()).backgroundBlurStyle(BlurStyle.Thin)
+            .backgroundColor(Theme.glass()).backgroundEffect(Theme.glassEffect())
             .fontColor(Theme.text()).focusable(false)
             .onClick(() => {
               this.setAll(!(this.localItems.length > 0 && this.selectedUrls().length >= this.localItems.length));
@@ -2318,16 +2319,16 @@ struct GrabListDialog {
         ForEach(this.localItems, (item: GrabItem, index: number) => {
           ListItem() {
             Row({ space: 8 }) {
-              // r773：统一 44x44 缩略图槽对齐标题（图片真图，其余官方图标占位）
+              // r773：统一 56x56 缩略图槽 r878 与文件页一致对齐标题（图片真图，其余官方图标占位）
               Stack() {
                 if (/\.(jpe?g|png|webp|gif|bmp|avif)(\?|#|$)/i.test(item.link.url)) {
-                  Image(item.link.url).width(44).height(44).borderRadius(8)
+                  Image(item.link.url).width(56).height(56).borderRadius(12)
                     .objectFit(ImageFit.Cover)
                 } else {
-                  SymbolGlyph(MediaHelper.fileTileSymbol(item.link.fileName, '', item.link.url))
-                    .fontSize(24).fontColor(['#007AFF'])
+                  Image(MediaHelper.fileTileIcon(item.link.fileName, '', item.link.url))
+                    .width(56).height(56).objectFit(ImageFit.Cover)
                 }
-              }.width(44).height(44).borderRadius(8).flexShrink(0)
+              }.width(56).height(56).borderRadius(12).clip(true).flexShrink(0)
               .backgroundColor('rgba(128,128,128,0.12)')
               .alignContent(Alignment.Center)
               Column() {
@@ -2367,7 +2368,7 @@ struct GrabListDialog {
               // r253：主视频那行不显示（星标已经说明它是主视频，“预览”按钮会让人以为它是预览片），广告/预览照旧
               if (this.previewEnabled && isVideoLink(item.link) && !this.isPrimary(item, index)) {
                 Button('预览').border({ width: 1, color: Theme.controlBorder() }).systemMaterial(Theme.material()).padding({ left: 12, right: 12 }).height(32).fontSize(13)
-                  .backgroundColor('rgba(128, 128, 128, 0.18)').fontColor($r('sys.color.font_primary')).borderRadius(16)
+                  .backgroundColor(Theme.glass()).fontColor($r('sys.color.font_primary')).borderRadius(16)
                   .onClick(() => {
                     this.previewTapAt = Date.now();
                     this.controller?.close();
@@ -2393,8 +2394,8 @@ struct GrabListDialog {
       Row({ space: 12 }) {
         Button(this.showDiagnostics ? '收起诊断' : '展开诊断')
           .border({ width: 1, color: Theme.controlBorder() })
-          .systemMaterial(Theme.material()).layoutWeight(1).height(48).borderRadius(24).fontSize(15)
-          .backgroundColor(Theme.glass()).backgroundBlurStyle(BlurStyle.Thin)
+          .layoutWeight(1).height(48).borderRadius(24).fontSize(15)
+          .backgroundColor(Theme.dialogBtnBg()) /* r821 弹窗按钮白底 */
           .fontColor(Theme.text()).focusable(false)
           .onClick(() => {
             this.showDiagnostics = !this.showDiagnostics;
@@ -2404,8 +2405,8 @@ struct GrabListDialog {
           })
         Button('下载')
           .border({ width: 1, color: Theme.controlBorder() })
-          .systemMaterial(Theme.material()).layoutWeight(1).height(48).borderRadius(24).fontSize(15)
-          .backgroundColor(Theme.glass()).backgroundBlurStyle(BlurStyle.Thin)
+          .layoutWeight(1).height(48).borderRadius(24).fontSize(15)
+          .backgroundColor(Theme.dialogBtnBg()) /* r821 弹窗按钮白底 */
           // r771：取消勾选也不变灰；未选点按提示先勾选
           .fontColor(Theme.text()).focusable(false)
           .onClick(() => {
@@ -2444,7 +2445,7 @@ struct SavePasswordDialog {
       Text(`账号：${this.username}`).fontSize(14).fontColor($r('sys.color.font_primary'))
       Row({ space: 12 }) {
         Button('保存').border({ width: 1, color: Theme.controlBorder() }).layoutWeight(1).height(48).borderRadius(24).fontSize(15)
-          .systemMaterial(Theme.material()).backgroundColor(Theme.glass()).backgroundBlurStyle(BlurStyle.Thin)
+          .backgroundColor(Theme.dialogBtnBg()) /* r821 弹窗按钮白底 */ // r820 真材质不叠自绘
           .fontColor(Theme.text()).focusable(false)
           .onClick(() => {
             this.onSave();
@@ -2539,7 +2540,7 @@ struct TabsManagerDialog {
                   })
               }.layoutWeight(1)
               Button('×').border({ width: 1, color: Theme.controlBorder() }).width(32).height(32).fontSize(16).padding(0).margin({ left: 4 })
-                .backgroundColor('rgba(128, 128, 128, 0.18)').fontColor($r('sys.color.font_primary')).borderRadius(16).onClick(() => {
+                .backgroundColor(Theme.glass()).fontColor($r('sys.color.font_primary')).borderRadius(16).onClick(() => {
                   this.onCloseTab(index);
                 }).systemMaterial(Theme.material())
             }.padding(8)
@@ -2565,12 +2566,12 @@ struct TabsManagerDialog {
       })
       Row({ space: 8 }) {
         Button('新标签').border({ width: 1, color: Theme.controlBorder() }).padding({ left: 18, right: 18 }).height(48).borderRadius(24).fontSize(15)
-          .backgroundColor('rgba(128, 128, 128, 0.18)').fontColor($r('sys.color.font_primary')).borderRadius(20)
+          .backgroundColor(Theme.dialogBtnBg()) /* r821 弹窗按钮白底 */.fontColor($r('sys.color.font_primary')).borderRadius(20)
           .onClick(() => {
             this.onNew();
           }).systemMaterial(Theme.material())
         Button('复制全部标签链接').border({ width: 1, color: Theme.controlBorder() }).padding({ left: 18, right: 18 }).height(48).borderRadius(24).fontSize(15)
-          .backgroundColor('rgba(128, 128, 128, 0.18)').fontColor($r('sys.color.font_primary')).borderRadius(20)
+          .backgroundColor(Theme.dialogBtnBg()) /* r821 弹窗按钮白底 */.fontColor($r('sys.color.font_primary')).borderRadius(20)
           .onClick(() => {
             this.onCopyAll();
           }).systemMaterial(Theme.material())
@@ -2607,13 +2608,13 @@ struct UrlMappingDialog {
       Row({ space: 8 }) {
         Button('用其他应用打开').border({ width: 1, color: Theme.controlBorder() }).padding({ left: 6, right: 6 }).height(48).borderRadius(24).fontSize(15)
           .layoutWeight(1).labelStyle({ maxLines: 1, overflow: TextOverflow.Ellipsis })
-          .backgroundColor('rgba(128, 128, 128, 0.18)').fontColor($r('sys.color.font_primary')).borderRadius(20)
+          .backgroundColor(Theme.dialogBtnBg()) /* r821 弹窗按钮白底 */.fontColor($r('sys.color.font_primary')).borderRadius(20)
           .onClick(() => {
             this.onOpenInApp();
           }).systemMaterial(Theme.material())
         Button('继续在浏览器打开').border({ width: 1, color: Theme.controlBorder() }).padding({ left: 6, right: 6 }).height(48).borderRadius(24).fontSize(15)
           .layoutWeight(1).labelStyle({ maxLines: 1, overflow: TextOverflow.Ellipsis })
-          .backgroundColor('rgba(128, 128, 128, 0.18)').fontColor($r('sys.color.font_primary')).borderRadius(20)
+          .backgroundColor(Theme.dialogBtnBg()) /* r821 弹窗按钮白底 */.fontColor($r('sys.color.font_primary')).borderRadius(20)
           .onClick(() => {
             this.onCancel();
           }).systemMaterial(Theme.material())
@@ -2695,7 +2696,7 @@ struct SiteSettingsDialog {
         .height(40)
         .fontSize(14)
         .width(104).flexShrink(0)
-        .backgroundColor('rgba(128, 128, 128, 0.18)')
+        .backgroundColor(Theme.glass()) // r818 平灰填充→通透玻璃
         .fontColor($r('sys.color.font_primary'))
         .borderRadius(20)
         .onClick(() => {
@@ -2738,7 +2739,7 @@ struct SiteSettingsDialog {
           .height(40)
           .fontSize(14)
           .width(104).flexShrink(0)
-          .backgroundColor('rgba(128, 128, 128, 0.18)')
+          .backgroundColor(Theme.glass()) // r818 平灰填充→通透玻璃
           .fontColor($r('sys.color.font_primary'))
           .borderRadius(20)
           .onClick(() => {
@@ -2761,7 +2762,7 @@ struct SiteSettingsDialog {
           .height(40)
           .fontSize(14)
           .width(104).flexShrink(0)
-          .backgroundColor('rgba(128, 128, 128, 0.18)')
+          .backgroundColor(Theme.glass()) // r818 平灰填充→通透玻璃
           .fontColor($r('sys.color.font_primary'))
           .borderRadius(20)
           .onClick(() => {
@@ -2784,7 +2785,7 @@ struct SiteSettingsDialog {
           .height(40)
           .fontSize(14)
           .width(104).flexShrink(0)
-          .backgroundColor('rgba(128, 128, 128, 0.18)')
+          .backgroundColor(Theme.glass()) // r818 平灰填充→通透玻璃
           .fontColor($r('sys.color.font_primary'))
           .borderRadius(20)
           .onClick(() => {
@@ -2807,7 +2808,7 @@ struct SiteSettingsDialog {
           .height(40)
           .fontSize(14)
           .width(104).flexShrink(0)
-          .backgroundColor('rgba(128, 128, 128, 0.18)')
+          .backgroundColor(Theme.glass()) // r818 平灰填充→通透玻璃
           .fontColor($r('sys.color.font_primary'))
           .borderRadius(20)
           .onClick(() => {
@@ -2830,7 +2831,7 @@ struct SiteSettingsDialog {
           .height(40)
           .fontSize(14)
           .width(104).flexShrink(0)
-          .backgroundColor('rgba(128, 128, 128, 0.18)')
+          .backgroundColor(Theme.glass()) // r818 平灰填充→通透玻璃
           .fontColor($r('sys.color.font_primary'))
           .borderRadius(20)
           .onClick(() => {
@@ -2853,7 +2854,7 @@ struct SiteSettingsDialog {
           .height(40)
           .fontSize(14)
           .width(104).flexShrink(0)
-          .backgroundColor('rgba(128, 128, 128, 0.18)')
+          .backgroundColor(Theme.glass()) // r818 平灰填充→通透玻璃
           .fontColor($r('sys.color.font_primary'))
           .borderRadius(20)
           .onClick(() => {
@@ -2891,7 +2892,7 @@ struct SiteSettingsDialog {
           .fontColor($r('sys.color.font_primary'))
           .layoutWeight(1)
           .margin({ right: 8 })
-        TextInput({ text: this.localUserAgent, placeholder: '留空 = 跟随全局' })
+        TextInput({ text: this.localUserAgent, placeholder: '留空 = 跟随全局' }).backgroundColor(Theme.inputBg())
           .height(40)
           .fontSize(13)
           .layoutWeight(2)
@@ -2913,11 +2914,11 @@ struct SiteSettingsDialog {
       .layoutWeight(1)
       .scrollBar(BarState.Auto)
       Row({ space: 12 }) {
-        Button('保存').border({ width: 1, color: Theme.controlBorder() }).systemMaterial(Theme.material()).padding({ left: 18, right: 18 })
+        Button('保存').border({ width: 1, color: Theme.controlBorder() }).padding({ left: 18, right: 18 })
           .layoutWeight(1)
           .height(48)
           .fontSize(15)
-          .backgroundColor('rgba(128, 128, 128, 0.18)')
+          .backgroundColor(Theme.dialogBtnBg()) /* r821 弹窗按钮白底 */ // r818 平灰填充→通透玻璃
           .fontColor($r('sys.color.font_primary'))
           .borderRadius(20)
           .onClick(() => {
@@ -2969,6 +2970,8 @@ export struct BrowserLite {
   private hasRestoredTabs: boolean = false;
   @State currentTabId: number = 1;
   @State addressText: string = 'about:blank';
+  @State addressToggleOn: boolean = false; // r825 地址栏 Toggle 真材质宿主
+  @State findBarToggleOn: boolean = false;
   /** 当前搜索引擎（顶部按钮显示它的图标，点开可切换） */
   @State searchEngineName: string = 'Google';
   /** 当前引擎的本地图标（切换引擎时同步换掉，不用退出重进） */
@@ -3314,6 +3317,7 @@ export struct BrowserLite {
 
   /** “更多”菜单控制器：每次打开新建一个，把当下的隐私/桌面/标签数传进去（状态会变，不能只建一次复用）。 */
   private moreMenuController: CustomDialogController | null = null;
+  private mseHintController: CustomDialogController | null = null; // r824 真材质确认窗
 
   private openMoreMenu(): void {
     this.moreMenuController = new CustomDialogController({
@@ -3335,12 +3339,16 @@ export struct BrowserLite {
         onRefresh: () => { this.showMoreMenu = false; this.webController.refresh(); },
         onDismiss: () => { this.showMoreMenu = false; }
       }),
-      alignment: DialogAlignment.Center, // 全部窗口居中
-      // 弹窗位置固定：不随键盘起落避让位移（开始嗅探收键盘后不跳变）
+      alignment: DialogAlignment.Bottom, // r819 用户定：更多菜单改到底部悬浮卡（同加号底表）
+      // r823 间距减小（r822 真机间距过大）：系统弹窗 Bottom 对齐已自带
+      // 安全区上抬，再叠 max(bottomInsetVp,28) 是双算避让。只补胶囊本体：
+      // 底边距 8 + 胶囊高 64 + 间距 8，inset 不足 28 时补差；地址栏在
+      // 底部时整组多一行 56 同步上移。
+      offset: { dx: 0, dy: -(Math.max(28 - this.bottomInsetVp, 0) + 8 + 64 + 8 + (this.addressBarAtBottom ? 56 : 0)) },
       keyboardAvoidMode: KeyboardAvoidMode.NONE,
       openAnimation: { duration: 0 },
       closeAnimation: { duration: 0 },
-      autoCancel: true, // r778：纯菜单/单选无取消钮，点空白关闭
+      autoCancel: true, // 点空白关闭
       customStyle: false, // 关键：必须设为 false，系统背板才会渲染出整块圆角玻璃材质！
       // 与首页弹窗同宽悬浮卡（左右各约16vp、底部上抬16vp），不贴屏幕边框
       width: '92%',
@@ -3348,12 +3356,8 @@ export struct BrowserLite {
       backgroundColor: Color.Transparent, // 防止系统默认实心白/黑背景盖住光感
       maskColor: 'rgba(0, 0, 0, 0.22)',
       // 核心：系统弹窗的沉浸光感必须配在 Controller 的 systemMaterial 字段上！
-      systemMaterial: new uiMaterial.ImmersiveMaterial({
-        style: uiMaterial.ImmersiveStyle.THICK,
-        interactive: true,
-        lightEffect: { color: Theme.lightEffectColor() },
-        applyShadow: false
-      })
+      backgroundBlurStyle: Theme.dialogBlurStyle(), // r822 所有弹窗统一模糊背景
+      systemMaterial: Theme.materialOrFallback() // r819 统一弹窗档位/阴影跟设置
     });
     this.showMoreMenu = true;
     this.moreMenuController.open();
@@ -3434,6 +3438,7 @@ export struct BrowserLite {
       cornerRadius: 16,
       width: menuW, // r781：按文字自适应宽
       maskColor: 'rgba(0, 0, 0, 0.25)',
+      backgroundBlurStyle: Theme.dialogBlurStyle(), // r822 所有弹窗统一模糊背景
       systemMaterial: Theme.materialOrFallback()
     });
     this.engineDialogController.open();
@@ -3461,12 +3466,8 @@ export struct BrowserLite {
       cornerRadius: 24,
       width: '92%',
       maskColor: 'rgba(0, 0, 0, 0.22)',
-      systemMaterial: new uiMaterial.ImmersiveMaterial({
-        style: uiMaterial.ImmersiveStyle.THICK,
-        interactive: true,
-        lightEffect: { color: Theme.lightEffectColor() },
-        applyShadow: false
-      })
+      backgroundBlurStyle: Theme.dialogBlurStyle(), // r822 所有弹窗统一模糊背景
+      systemMaterial: Theme.materialOrFallback() // r819 统一弹窗档位/阴影跟设置
     });
     this.showPasswordPrompt = true;
     this.passwordDialogController.open();
@@ -3526,12 +3527,8 @@ export struct BrowserLite {
       cornerRadius: 24,
       width: '92%',
       maskColor: 'rgba(0, 0, 0, 0.22)',
-      systemMaterial: new uiMaterial.ImmersiveMaterial({
-        style: uiMaterial.ImmersiveStyle.THICK,
-        interactive: true,
-        lightEffect: { color: Theme.lightEffectColor() },
-        applyShadow: false
-      })
+      backgroundBlurStyle: Theme.dialogBlurStyle(), // r822 所有弹窗统一模糊背景
+      systemMaterial: Theme.materialOrFallback() // r819 统一弹窗档位/阴影跟设置
     });
     this.showTabsDialog = true;
     this.tabsDialogController.open();
@@ -3559,12 +3556,8 @@ export struct BrowserLite {
       cornerRadius: 24,
       width: '92%',
       maskColor: 'rgba(0, 0, 0, 0.22)',
-      systemMaterial: new uiMaterial.ImmersiveMaterial({
-        style: uiMaterial.ImmersiveStyle.THICK,
-        interactive: true,
-        lightEffect: { color: Theme.lightEffectColor() },
-        applyShadow: false
-      })
+      backgroundBlurStyle: Theme.dialogBlurStyle(), // r822 所有弹窗统一模糊背景
+      systemMaterial: Theme.materialOrFallback() // r819 统一弹窗档位/阴影跟设置
     });
     this.showUrlMappingPrompt = true;
     this.urlMappingDialogController.open();
@@ -3621,12 +3614,8 @@ export struct BrowserLite {
       cornerRadius: 24,
       width: '92%',
       maskColor: 'rgba(0, 0, 0, 0.22)',
-      systemMaterial: new uiMaterial.ImmersiveMaterial({
-        style: uiMaterial.ImmersiveStyle.THICK,
-        interactive: true,
-        lightEffect: { color: Theme.lightEffectColor() },
-        applyShadow: false
-      })
+      backgroundBlurStyle: Theme.dialogBlurStyle(), // r822 所有弹窗统一模糊背景
+      systemMaterial: Theme.materialOrFallback() // r819 统一弹窗档位/阴影跟设置
     });
     this.showSiteSettings = true;
     this.siteSettingsDialogController.open();
@@ -4044,21 +4033,26 @@ export struct BrowserLite {
   private addressBarRow(atBottom: boolean) {
     Row({ space: 8 }) {
       // 搜索框（r45）：输网址直达，输词按当前搜索引擎搜索；空白页时显示占位
-      TextInput({ placeholder: '搜索或输入网址', text: this.addressText === 'about:blank' ? '' : this.addressText, controller: this.inputController })
-        .placeholderColor('#8E8E93')
-        .fontSize(15)
-        .fontColor(this.isPageDark ? '#007AFF' : '#18181B')
-        .backgroundColor(this.isPageDark ? 'rgba(255,255,255,0.14)' : 'rgba(0,0,0,0.07)')
-        .borderRadius(20)
-        .height(40)
-        .layoutWeight(1)
-        .selectAll(true)
-        .onChange((value: string) => {
-          this.addressText = value;
-        })
-        .onSubmit(() => {
-          this.goToAddress(this.addressText);
-        })
+      Toggle({ type: ToggleType.Button, isOn: $$this.addressToggleOn }) {
+        TextInput({ placeholder: '搜索或输入网址', text: this.addressText === 'about:blank' ? '' : this.addressText, controller: this.inputController })
+          .placeholderColor('#8E8E93')
+          .fontSize(15)
+          .fontColor(this.isPageDark ? '#007AFF' : '#18181B')
+          .backgroundColor(Color.Transparent).border({ width: 0 })
+          .borderRadius(20)
+          .height(40)
+          .width('100%')
+          .selectAll(true)
+          .onChange((value: string) => {
+            this.addressText = value;
+          })
+          .onSubmit(() => {
+            this.goToAddress(this.addressText);
+          })
+      }.layoutWeight(1).height(40).borderRadius(20)
+      .selectedColor(Color.Transparent).backgroundColor(Color.Transparent)
+      .systemMaterial(Theme.barMaterial())
+      .onChange(() => { this.addressToggleOn = false; })
       // 搜索引擎按钮（r115）：从设置页挪过来，点一下就切；显示当前引擎的前两个字符
       Row() {
         // 本地打包的图标：不联网、首帧就有、也不会因为 favicon 只有 16px 而发虚
@@ -4145,8 +4139,11 @@ export struct BrowserLite {
           // 只有切桌面 UA 时才临时把两个都开成 true。之前这里是 overviewModeAccess(true)，
           // 相当于一直开着“宽视口 + 缩放适配”，meta 里的 width=device-width 被顶掉，布局视口卡在 1024。
           // r151 只加 metaViewport(true) 不够——总览模式还开着，视口照样 1024。
+          // r845：r837 overview(true)+r838 initialScale(76) 真机证伪且把视频画面
+          // 纵向压扁（用户确认画面变窄），改回 r152 原口径 overview 关、initialScale
+          // 100；真正起作用的是 meta 改写（iw 480→366）+广告位塌陷+控件常驻。
           .overviewModeAccess(false)
-          .initialScale(100) // r578：显式 100%，布局视口按 meta width=device-width（真机 iw=480 CSS px）
+          .initialScale(100)
           .layoutMode(WebLayoutMode.NONE)
           // r151：强制解析页面的 viewport meta（华为官方文档 web.d.ts metaViewport：
           // UA 不含 Mobile 时 meta 里的 viewport 默认不解析、走 1024 默认布局，显式设 true 可覆盖）。
@@ -4926,12 +4923,13 @@ export struct BrowserLite {
               SymbolGlyph($r('sys.symbol.plus')).fontSize(20).fontColor([Theme.text()])
             }.border({ width: 1, color: Theme.controlBorder() }).width(36).height(32).onClick(() => {
               this.addCurrentPageShortcut();
-            }).systemMaterial(Theme.material()).backgroundColor(Theme.glass()).fontColor(Theme.text()).backgroundBlurStyle(BlurStyle.Thin)
+            }).backgroundColor(Color.Transparent).fontColor(Theme.text()).systemMaterial(Theme.material()) // r820 真材质不叠自绘
         Button() {
               SymbolGlyph($r('sys.symbol.gearshape')).fontSize(20).fontColor([Theme.text()])
             }.border({ width: 1, color: Theme.controlBorder() }).height(32).onClick(() => {
               NavStore.push('Shortcuts');
-            }).systemMaterial(Theme.material()).backgroundColor(Theme.glass()).fontColor(Theme.text()).backgroundBlurStyle(BlurStyle.Thin)}
+            }).backgroundColor(Color.Transparent).fontColor(Theme.text()).systemMaterial(Theme.material())
+          }
         }.scrollable(ScrollDirection.Horizontal).scrollBar(BarState.Off).width('100%')
           .padding({ top: 8, bottom: 8, left: 16, right: 16 })
           // 这一条要吃掉点击：它是 Stack 的直接子节点，Default 会挡住下面的 Web，
@@ -4999,6 +4997,7 @@ export struct BrowserLite {
         .width('100%')
         // 固定高：76（胶囊/底栏本身）+ max(底部避让, 28)（底部安全区），紧贴屏幕物理底边，不被挤出屏幕
         .height(76 + Math.max(this.bottomInsetVp, 28))
+        .priorityGesture(PanGesture({ fingers: 1, direction: PanDirection.Horizontal, distance: 8 })) // r825 底栏横滑不带动网页
         }
         .width('100%')
         // 滚动隐藏：下移滑出屏幕 + 淡出；恢复时平滑回来（挂在外层 Column 上，进度线跟底栏一起动）
@@ -5019,7 +5018,7 @@ export struct BrowserLite {
             .fontColor($r('sys.color.font_primary'))
             .layoutWeight(1)
           Button('撤销').border({ width: 1, color: Theme.controlBorder() }).padding({ left: 18, right: 18 }).height(32).fontSize(14)
-            .backgroundColor('rgba(128, 128, 128, 0.18)').fontColor($r('sys.color.font_primary')).borderRadius(16)
+            .backgroundColor(Theme.glass()).fontColor($r('sys.color.font_primary')).borderRadius(16)
             .onClick(() => {
               this.undoCloseTab();
             }).systemMaterial(Theme.material())
@@ -5037,6 +5036,7 @@ export struct BrowserLite {
 
       // r179 M-14：页内查找条（贴在底栏上方，与撤销条同一位置）
       if (this.showFindBar) {
+        Toggle({ type: ToggleType.Button, isOn: $$this.findBarToggleOn }) {
         Row({ space: 8 }) {
           TextInput({ placeholder: '查找页内', text: this.findQuery })
             .layoutWeight(1)
@@ -5057,30 +5057,26 @@ export struct BrowserLite {
           // 原 ↑/↓ 字形在 40vp 宽 + Button 默认横向内边距下被挤成小点、几乎不可见；
           // 改文字按钮（深浅色都跟随 font_primary），不再依赖箭头字形渲染
           Button('上一个').border({ width: 1, color: Theme.controlBorder() }).systemMaterial(Theme.material()).padding({ left: 10, right: 10 }).height(36).fontSize(14)
-            .backgroundColor('rgba(128, 128, 128, 0.18)').fontColor($r('sys.color.font_primary')).borderRadius(18)
+            .backgroundColor(Theme.glass()).fontColor($r('sys.color.font_primary')).borderRadius(18)
             .flexShrink(0)
             .onClick(() => {
               this.findNav(-1);
             })
           Button('下一个').border({ width: 1, color: Theme.controlBorder() }).systemMaterial(Theme.material()).padding({ left: 10, right: 10 }).height(36).fontSize(14)
-            .backgroundColor('rgba(128, 128, 128, 0.18)').fontColor($r('sys.color.font_primary')).borderRadius(18)
+            .backgroundColor(Theme.glass()).fontColor($r('sys.color.font_primary')).borderRadius(18)
             .flexShrink(0)
             .onClick(() => {
               this.findNav(1);
             })
           // r290：查找条 ✕ 已按用户要求删除；关闭走侧滑返回（closeTopDialog 已接同一回调 closeFindBar）
         }
-        .width('92%')
+        .width('100%')
         .height(48)
         .padding({ left: 12, right: 12 })
-        // 沉浸光感：与底栏/按钮同配方（systemMaterial + glass 半透明底 +
-        // backgroundBlurStyle 磨砂），不再铺 Theme.background() 不透明纯色——
-        // 内容区真材质不渲染时靠 glass+磨砂出毛玻璃，深浅色由 Theme 分色
-        .systemMaterial(Theme.material())
-        .backgroundColor(Theme.glass())
-        .backgroundBlurStyle(BlurStyle.Thin)
-        .border({ width: 0.8, color: Theme.glassBorder() })
-        .borderRadius(24)
+        }.width('92%').height(48).borderRadius(24)
+        .selectedColor(Color.Transparent).backgroundColor(Color.Transparent)
+        .systemMaterial(Theme.barMaterial()) // r825 Toggle 真材质宿主，同底栏实例
+        .onChange(() => { this.findBarToggleOn = false; })
         .align(Alignment.Bottom)
         // r373：同撤销条——地址栏放底部时上移 56vp 避让底部地址行
         .margin({ bottom: 76 + Math.max(this.bottomInsetVp, 28) + 12 + (this.addressBarAtBottom ? 56 : 0) })
@@ -5120,7 +5116,7 @@ export struct BrowserLite {
             Text('阅读模式').fontSize(18).fontWeight(FontWeight.Bold)
             Blank()
             Button('关闭').border({ width: 1, color: Theme.controlBorder() }).padding({ left: 18, right: 18 }).height(32).fontSize(13)
-              .backgroundColor('rgba(128, 128, 128, 0.18)').fontColor($r('sys.color.font_primary')).borderRadius(20)
+              .backgroundColor(Theme.glass()).fontColor($r('sys.color.font_primary')).borderRadius(20)
               .onClick(() => {
               this.readingMode = false;
             }).systemMaterial(Theme.material())
@@ -5229,13 +5225,34 @@ export struct BrowserLite {
   }
   private showMseHint(mime: string): void {
     logInfo(`MSE 加密流检测: mime=${mime}，未嗅到明文清单，提示会话旁听`);
-    promptAction.showDialog({
-      title: '检测到加密播放流',
-      message: '本页用 MSE 加密流播放，没嗅到明文 m3u8/mpd 清单。保持播放，点“会话旁听下载”打开抓取列表，借浏览器会话旁听分片下载。',
-      buttons: [{ text: '知道了', color: '#666666' }, { text: '会话旁听下载', color: '#0A59F7' }]
-    }).then((result: promptAction.ShowDialogSuccessResponse) => {
-      if (result.index === 1) { this.startGrab(); }
-    }).catch(() => {});
+    // r824：改真材质确认窗（系统 showDialog 实底无沉浸光感）
+    this.mseHintController?.close();
+    this.mseHintController = new CustomDialogController({
+      builder: GlassConfirmDialog({
+        title: '检测到加密播放流',
+        message: '本页用 MSE 加密流播放，没嗅到明文 m3u8/mpd 清单。保持播放，点“会话旁听下载”打开抓取列表，借浏览器会话旁听分片下载。',
+        cancelText: '知道了',
+        confirmText: '会话旁听下载',
+        confirmColor: '#0A59F7',
+        onConfirm: () => {
+          this.startGrab();
+        }
+      }),
+      alignment: DialogAlignment.Center,
+      keyboardAvoidMode: KeyboardAvoidMode.NONE,
+      openAnimation: { duration: 0 },
+      closeAnimation: { duration: 0 },
+      autoCancel: true,
+      onWillDismiss: (action: DismissDialogAction) => { if (action.reason === DismissReason.PRESS_BACK) { action.dismiss(); } },
+      customStyle: false,
+      backgroundColor: Color.Transparent,
+      cornerRadius: 24,
+      width: '92%',
+      maskColor: 'rgba(0, 0, 0, 0.22)',
+      backgroundBlurStyle: Theme.dialogBlurStyle(),
+      systemMaterial: Theme.materialOrFallback()
+    });
+    this.mseHintController.open();
   }
   private acceptDomImage(url: string): boolean {
     const u: string = normalizeTwitterImageUrl(url);
@@ -5359,6 +5376,7 @@ export struct BrowserLite {
       openAnimation: { duration: 0 },
       closeAnimation: { duration: 0 },
       backgroundColor: Color.Transparent, cornerRadius: 24, maskColor: 'rgba(0, 0, 0, 0.35)',
+      backgroundBlurStyle: Theme.dialogBlurStyle(), // r822 所有弹窗统一模糊背景
       systemMaterial: Theme.materialOrFallback()
     });
     this.shareParseController = controller;
@@ -5415,6 +5433,7 @@ export struct BrowserLite {
       openAnimation: { duration: 0 },
       closeAnimation: { duration: 0 },
       backgroundColor: Color.Transparent, cornerRadius: 24, maskColor: 'rgba(0, 0, 0, 0.35)',
+      backgroundBlurStyle: Theme.dialogBlurStyle(), // r822 所有弹窗统一模糊背景
       systemMaterial: Theme.materialOrFallback()
     });
     this.shareResultController = controller;
@@ -5695,6 +5714,8 @@ export struct BrowserLite {
         `(function(){` +
         `var TOP=${this.topInsetVp};` +
         `window.__onedmTopPx=TOP;` +
+        `window.__onedmDesktop=${this.effectiveDesktopMode() ? 'true' : 'false'};` + // r836：桌面模式不改写视口宽度
+
         // r578：地址栏悬浮覆盖后，页面顶部 56vp 会被盖住；给 body 补等高 padding
         // （CSS px 按 innerWidth/screen.width 换算，真机 480/366≈1.31，56vp≈73px），
         // 初始内容在地址栏下方，滚动时流过其下；地址栏放底部时不补。
@@ -5747,9 +5768,14 @@ export struct BrowserLite {
         // 不管 meta 写没写对都重写一遍；只在内容真的变了才 set，避免反复触发监听器。
         `var scrW=(window.visualViewport&&window.visualViewport.width)||0;if(scrW<=0){scrW=iw;}` + // r578：screen.width 在 ArkWeb 是 vp(366)，innerWidth 是 CSS px(480)，混比 wideVp 恒真、夹宽扫描每页误触发；改用 visualViewport.width 同单位比
         `var wideVp=scrW>0&&iw>scrW*1.1;` +
-        `if((badMeta&&tooWide)||wideVp){` +
+        // r836：真机 iw=480 CSS px、可视宽 366，页面按 480 排版右边约 1/4 在屏外
+        // （播放器右上角分辨率选择看不见、黑块占位按 480 等比撑高）。移动模式下把
+        // viewport 改写为按可视宽度排版；桌面模式不动。改写后 iw≈scrW，wideVp 转假，
+        // 且目标值相同不再 set，不会与 badMeta 分支来回翻。
+        `var __vpTarget=(wideVp&&!window.__onedmDesktop)?('width='+Math.round(scrW)+', initial-scale=1'):((badMeta&&tooWide&&c.indexOf('width='+Math.round(scrW))<0)?'width=device-width, initial-scale=1':'');` +
+        `if(__vpTarget){` +
         `if(!m){m=document.createElement('meta');m.setAttribute('name','viewport');(document.head||document.documentElement).appendChild(m);}` +
-        `if((m.getAttribute('content')||'')!=='width=device-width, initial-scale=1'){m.setAttribute('content','width=device-width, initial-scale=1');}` +
+        `if((m.getAttribute('content')||'')!==__vpTarget){m.setAttribute('content',__vpTarget);}` +
         `}` +
         // meta 没问题但页面还是超宽（有元素定宽溢出，pornhub 就是这种）：直接禁掉横向滚动。
         // 站点自己常写 `html{overflow-x:visible}`，普通赋值压不住，必须 setProperty(...,'important')；
@@ -5784,8 +5810,14 @@ export struct BrowserLite {
         `try{` +
         `var vw=document.documentElement.clientWidth||window.innerWidth||0;if(vw<=0||!document.body){return;}` +
         `if(document.documentElement.scrollWidth<=vw+4&&document.body.scrollWidth<=vw+4){return;}` + // r578：未溢出不扫全页
+        // r835：播放器保护——含 video 的容器被夹宽+overflow-x:hidden 会把站点 JS 按原宽排的
+        // 右上角控件（分辨率选择/设置）裁掉、播放器变窄（pornhub 真机）。video 本体、向上 6 层
+        // 祖先容器及其内部元素一律不夹；整页防横滑仍靠 html/body 的 overflow-x:hidden 兜底。
+        `var __prot=[];try{var __vids=document.body.querySelectorAll('video');for(var vi=0;vi<__vids.length;vi++){var __p=__vids[vi];var __d=0;while(__p&&__p!==document.body&&__p!==document.documentElement&&__d<6){__prot.push(__p);__p=__p.parentElement;__d++;}}}catch(e){}` +
+        `function __isProt(el){for(var pi=0;pi<__prot.length;pi++){var pp=__prot[pi];if(pp===el){return true;}try{if(pp.contains&&pp.contains(el)){return true;}}catch(e){}}return false;}` +
         `var nodes=document.body.querySelectorAll('*');var lim=nodes.length<1200?nodes.length:1200;` +
         `for(var i=0;i<lim;i++){var el=nodes[i];if(!el||!el.getBoundingClientRect){continue;}` +
+        `if(__prot.length>0&&__isProt(el)){continue;}` +
         `var r=el.getBoundingClientRect();if(r.width<=vw+4&&el.scrollWidth<=vw+4){continue;}` +
         `var cs=window.getComputedStyle(el);if(!cs){continue;}` +
         `if(cs.position==='fixed'){el.style.setProperty('max-width','100vw','important');continue;}` +
@@ -5845,6 +5877,14 @@ export struct BrowserLite {
         `try{if(document.documentElement){obs.observe(document.documentElement,{childList:true,subtree:true});}}catch(e){}` +
         `window.__onedmObserver=obs;` +
         `}` +
+        // r840：黑块=.watchpageAd 空广告位（h=154 不塌陷），注入 CSS 塌陷。
+        // r847：探针已清理（用户真机确认正常），只留生效修复。
+        // r841：控件区闪一下就被自动隐藏淡掉（用户真机确认），强制顶部/底部
+        // 控件不透明且无淡出过渡，分辨率胶囊补半透明黑底白字；黑块广告位
+        // class 随机化，改按结构塌陷（mobileContainer 内 videoShow 之前的高容器）。
+        `try{var __adSt=document.getElementById('onedm-ad-collapse');if(!__adSt){__adSt=document.createElement('style');__adSt.id='onedm-ad-collapse';(document.head||document.documentElement).appendChild(__adSt);}__adSt.textContent='.watchpageAd{display:none !important;}.mgp_top-controls,.mgp_bottom-controls{opacity:1 !important;visibility:visible !important;transition:none !important;}.mgp_quality-btn-pill{background:rgba(0,0,0,0.55) !important;color:#fff !important;}.mgp_top-controls{z-index:9999 !important;}.playerWrapper{margin-top:84px !important;}.mgp_btn-quality,.mgp_btn-settings{opacity:1 !important;visibility:visible !important;z-index:9999 !important;}';}catch(e){}` +
+        `function __onedmCollapseAd(){try{var mc=document.getElementById('mobileContainer');var vs=document.getElementById('videoShow');if(!mc||!vs){return;}var kids=mc.children;for(var i=0;i<kids.length;i++){var k=kids[i];if(k===vs){break;}var r=k.getBoundingClientRect();if(r.height>=100&&r.width>=280&&!k.querySelector('video')){k.style.display='none';}}}catch(e){}}` +
+        `setTimeout(__onedmCollapseAd,1200);setTimeout(__onedmCollapseAd,3500);` +
         `})();`;
       this.webController.runJavaScript(script).catch(() => {
         // 忽略
@@ -6601,6 +6641,7 @@ export struct BrowserLite {
       width: '92%',
       maskColor: 'rgba(0, 0, 0, 0.35)',
       // 材质挂在 Controller 上：这是“弹窗类组件”的官方接入方式（内容区设 systemMaterial 不生效）
+      backgroundBlurStyle: Theme.dialogBlurStyle(), // r822 所有弹窗统一模糊背景
       systemMaterial: Theme.materialOrFallback()
     });
     this.grabController = controller;

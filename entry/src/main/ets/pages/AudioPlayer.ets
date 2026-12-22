@@ -12,6 +12,7 @@ import { AudioPlayerService, AudioPlayerSnapshot, AudioQueueItem } from '../serv
 import { MediaHelper } from '../services/MediaHelper';
 import { PlayerQueue, PlayerQueueItem } from '../services/PlayerQueue';
 import { Theme } from '../services/Theme';
+import { GlassConfirmDialog } from '../components/GlassDialog';
 import { logInfo } from '../utils/Logger';
 
 @Component
@@ -32,6 +33,7 @@ export struct AudioPlayer {
   @StorageProp('topInsetVp') topInsetVp: number = 48;
   /** 拖进度条中：冻结服务的位置刷新，松手才 seek */
   private scrubbing: boolean = false;
+  private externalOpenController: CustomDialogController | null = null; // r824 真材质确认窗
 
   private stateListener: (snapshot: AudioPlayerSnapshot) => void =
     (snapshot: AudioPlayerSnapshot) => {
@@ -86,24 +88,40 @@ export struct AudioPlayer {
 
   /** 播放出错时询问是否用其他应用打开。 */
   private offerExternalOpen(): void {
-    promptAction.showDialog({
-      title: '无法播放此音频',
-      message: '当前文件格式可能不受支持或文件已损坏，是否使用其他应用打开？',
-      buttons: [
-        { text: '取消', color: '#007AFF' },
-        { text: '使用其他应用打开', color: '#007AFF' }
-      ]
-    }).then((result: promptAction.ShowDialogSuccessResponse) => {
-      if (result.index === 1) {
-        MediaHelper.openPublicFile(
-          getContext(this) as common.UIAbilityContext, this.filePath, this.fileName)
-          .then((ok: boolean) => {
-            if (!ok) {
-              promptAction.showToast({ message: '打不开这个文件（没有能打开它的应用）' });
-            }
-          });
-      }
-    }).catch(() => {});
+    // r824：改真材质确认窗（系统 showDialog 实底无沉浸光感）
+    this.externalOpenController?.close();
+    this.externalOpenController = new CustomDialogController({
+      builder: GlassConfirmDialog({
+        title: '无法播放此音频',
+        message: '当前文件格式可能不受支持或文件已损坏，是否使用其他应用打开？',
+        cancelText: '取消',
+        confirmText: '使用其他应用打开',
+        confirmColor: '#007AFF',
+        onConfirm: () => {
+          MediaHelper.openPublicFile(
+            getContext(this) as common.UIAbilityContext, this.filePath, this.fileName)
+            .then((ok: boolean) => {
+              if (!ok) {
+                promptAction.showToast({ message: '打不开这个文件（没有能打开它的应用）' });
+              }
+            });
+        }
+      }),
+      alignment: DialogAlignment.Center,
+      keyboardAvoidMode: KeyboardAvoidMode.NONE,
+      openAnimation: { duration: 0 },
+      closeAnimation: { duration: 0 },
+      autoCancel: true,
+      onWillDismiss: (action: DismissDialogAction) => { if (action.reason === DismissReason.PRESS_BACK) { action.dismiss(); } },
+      customStyle: false,
+      backgroundColor: Color.Transparent,
+      cornerRadius: 24,
+      width: '92%',
+      maskColor: 'rgba(0, 0, 0, 0.22)',
+      backgroundBlurStyle: Theme.dialogBlurStyle(),
+      systemMaterial: Theme.materialOrFallback()
+    });
+    this.externalOpenController.open();
   }
 
   /** 毫秒格式化为 m:ss / h:mm:ss。 */
@@ -158,8 +176,8 @@ export struct AudioPlayer {
         .height(200)
         .borderRadius(24)
         .backgroundColor(Theme.surface())
-        .systemMaterial(Theme.material())
-        .backgroundBlurStyle(BlurStyle.Thin)
+        /* r819 内容区假挂载删，统一玻璃回落 */
+        .backgroundEffect(Theme.glassEffect())
         .justifyContent(FlexAlign.Center)
       }
       .width(200)

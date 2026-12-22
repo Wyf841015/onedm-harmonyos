@@ -16,6 +16,7 @@ import {
   ParsedFilterSource, FilterSourceParseResult, parseFilterSourcesText
 } from './FilterSourceCodec';
 import { parseFilterSourcesTask } from './FilterSourceWorker';
+import { yieldToFrame } from '../utils/YieldFrame';
 import { logInfo, logWarn } from '../utils/Logger';
 import { UiActivity } from '../utils/UiActivity';
 
@@ -180,6 +181,33 @@ export class FilterSourceStore {
     return values as string[];
   }
 
+
+  /** r869：整串分片拆回数组——192KB 块原生 split（JS 逐行 indexOf 太慢），
+   * 块间等下一帧（setTimeout(0) 连环切片饿死帧回调出 666ms 大帧）。 */
+  private static async splitJoinedChunked(text: string): Promise<string[]> {
+    let out: string[] = [];
+    if (text.length === 0) {
+      return out;
+    }
+    let start: number = 0;
+    while (start < text.length) {
+      let end: number = Math.min(start + 192 * 1024, text.length);
+      if (end < text.length) {
+        const nl: number = text.lastIndexOf('\n', end);
+        if (nl > start) {
+          end = nl;
+        }
+      }
+      const part: string[] = text.substring(start, end).split('\n');
+      out = out.concat(part);
+      start = end < text.length ? end + 1 : end;
+      if (start < text.length) {
+        await yieldToFrame();
+      }
+    }
+    return out;
+  }
+
   // r751：四键并行读，sources 大文本交 TaskPool worker 解析（异常
   // 回落主线程同口径解析）；全部校验成功后再补种和提交
   private async load(context: Context): Promise<void> {
@@ -220,21 +248,21 @@ export class FilterSourceStore {
         // Batch 优化第一轮：worker 结果回传（20 万条规则字符串跨线程
         // 反序列化）刚占完主线程，先让出一帧再做映射/提交/引擎重建，
         // 避免几段同步活连成一帧长卡。
-        await new Promise<void>((resolve: () => void) => {
-          setTimeout(resolve, 0);
-        });
+        // r865：映射+domains 派生分片进行，每片后让出一帧（16ms），
+        // 不再整段同步占主线程；worker 已省回传可派生 domains。
         this.slimUrls = new Set<string>(
           parsed.sources.filter((x) => x.domainsDerivable).map((x) => x.url));
-        sources = parsed.sources.map((x: ParsedFilterSource): FilterSource => {
+        sources = [];
+        for (const x of parsed.sources) {
           const f: FilterSource = new FilterSource(x.url, x.name);
           f.enabled = x.enabled;
           f.lastUpdated = x.lastUpdated;
           f.ruleCount = x.ruleCount;
-          f.domains = x.domains;
-          f.rules = x.rules;
-          f.cosmetic = x.cosmetic;
-          return f;
-        });
+          f.rules = await FilterSourceStore.splitJoinedChunked(x.rulesText);
+          f.cosmetic = await FilterSourceStore.splitJoinedChunked(x.cosmeticText);
+          f.domains = await FilterSourceStore.splitJoinedChunked(x.domainsText);
+          sources.push(f);
+        }
       }
       const manualRules: Set<string> = new Set<string>(
         FilterSourceStore.checkStrings(JSON.parse(manualText as string) as Array<string | null>));

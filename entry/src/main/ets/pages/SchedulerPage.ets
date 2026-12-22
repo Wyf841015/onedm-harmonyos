@@ -60,13 +60,10 @@ export struct SchedulerPage {
   @Builder
   private schedulerFormCard(inList: boolean) {
     Column({ space: 12 }) {
-      TextInput({ placeholder: '下载链接（http/https 开头）', text: this.url }).width('100%').enabled(!this.submitting)
+      Text('新建定时任务').fontSize(16).fontWeight(FontWeight.Bold).fontColor(Theme.text()) // r873
+      TextInput({ placeholder: '下载链接（http/https 开头）', text: this.url }).backgroundColor(Theme.inputBg()).width('100%').enabled(!this.submitting)
         .onChange((value: string) => {
           this.url = value;
-        })
-      TextInput({ placeholder: '文件名（空 = 自动）', text: this.fileName }).width('100%').enabled(!this.submitting)
-        .onChange((value: string) => {
-          this.fileName = value;
         })
       // 原三件挤一行：两个按钮各占约 110vp，时间框只剩约 90vp，
       // 占位文字被截成「时…」。改为时间+重复一行、添加按钮独占一行
@@ -79,16 +76,20 @@ export struct SchedulerPage {
           .onClick(() => {
             this.openTimePicker();
           })
-          .systemMaterial(Theme.material()).backgroundColor(Theme.glass())
+          /* r819 内容区假挂载删，统一玻璃回落 */.backgroundColor(Theme.glass())
           .fontColor(this.selectedAt > 0 ? Theme.text() : Theme.muted())
-          .backgroundBlurStyle(BlurStyle.Thin)
+          .backgroundEffect(Theme.glassEffect())
         Button(this.repeatDaily ? '每天重复' : '仅一次').enabled(!this.submitting).border({ width: 1, color: Theme.controlBorder() }).padding({ left: 18, right: 18 }).height(40).flexShrink(0).onClick(() => {
           this.repeatDaily = !this.repeatDaily;
-        }).systemMaterial(Theme.material()).backgroundColor(Theme.glass()).fontColor(Theme.text()).backgroundBlurStyle(BlurStyle.Thin)
+        })/* r819 内容区假挂载删，统一玻璃回落 */.backgroundColor(Theme.glass()).fontColor(Theme.text()).backgroundEffect(Theme.glassEffect())
       }.width('100%')
+      TextInput({ placeholder: '文件名（空 = 自动）', text: this.fileName }).backgroundColor(Theme.inputBg()).width('100%').enabled(!this.submitting)
+        .onChange((value: string) => {
+          this.fileName = value;
+        })
       Button('添加定时任务').enabled(!this.submitting).border({ width: 1, color: Theme.controlBorder() }).padding({ left: 18, right: 18 }).width('100%').height(40).onClick(() => {
         this.addTask();
-      }).systemMaterial(Theme.material())
+      })/* r819 内容区假挂载删，统一玻璃回落 */
       Text('到点自动开始下载；选的时间已过会自动顺延到明天并提示。应用在前台时每分钟检查一次；被杀掉后不会自动执行，打开应用后补执行。')
         .width('100%')
         .fontSize(12)
@@ -122,6 +123,9 @@ export struct SchedulerPage {
             }
             ListItem() {
               this.schedulerFormCard(true)
+            }
+            ListItem() {
+              Text('已安排任务').fontSize(16).fontWeight(FontWeight.Bold).fontColor(Theme.text()).padding({ top: 8, bottom: 4 })
             }
             ForEach(this.tasks, (task: ScheduledTask) => {
               ListItem() {
@@ -158,7 +162,7 @@ export struct SchedulerPage {
           }.layoutWeight(1).padding({ left: 16, right: 16 })
         }
       }
-    }.padding({ bottom: Immersive.navBarHeightVp + 24 }).backgroundColor(Theme.background())
+    }.padding({ bottom: 8 }) // r864 去底部灰色遮挡带.backgroundColor(Theme.background())
   }
 
   /** 点「选择时间」弹系统日期时间选择器（与任务定时开始同口径）；

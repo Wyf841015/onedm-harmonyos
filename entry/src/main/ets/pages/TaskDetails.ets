@@ -1028,6 +1028,7 @@ export struct TaskDetails {
       cornerRadius: 24,
       width: '92%',
       maskColor: 'rgba(0, 0, 0, 0.22)',
+      backgroundBlurStyle: Theme.dialogBlurStyle(), // r822 所有弹窗统一模糊背景
       systemMaterial: Theme.materialOrFallback()
     });
     this.deleteConfirmController.open();
@@ -1105,6 +1106,7 @@ export struct TaskDetails {
       cornerRadius: 24,
       width: '92%',
       maskColor: 'rgba(0, 0, 0, 0.22)',
+      backgroundBlurStyle: Theme.dialogBlurStyle(), // r822 所有弹窗统一模糊背景
       systemMaterial: Theme.materialOrFallback()
     });
     this.speedLimitController.open();
@@ -1199,8 +1201,8 @@ export struct TaskDetails {
   @Builder
   private actionButton(label: string, isDanger: boolean, action: () => void) {
     Button(label).border({ width: 1, color: Theme.controlBorder() }).padding({ left: 16, right: 16 }).height(36).borderRadius(18).fontSize(13)
-      .systemMaterial(Theme.material()).backgroundColor(Theme.glass())
-      .fontColor(isDanger ? Color.Red : Theme.text()).backgroundBlurStyle(BlurStyle.Thin)
+      /* r819 内容区假挂载删，统一玻璃回落 */.backgroundColor(Theme.glass())
+      .fontColor(isDanger ? Color.Red : Theme.text()).backgroundEffect(Theme.glassEffect())
       .onClick(action)
   }
 
@@ -1395,7 +1397,7 @@ export struct TaskDetails {
                   Row({ space: 8 }) {
                     TextInput({ placeholder: '粘贴期望的 MD5 值', text: this.md5Expected })
                       .height(36).borderRadius(18).padding({ left: 14, right: 14 }).layoutWeight(1)
-                      .backgroundColor(Theme.isDark() ? '#262629' : '#F2F3F5')
+                      .backgroundColor(Theme.inputBg())
                       .placeholderColor('#8E8E93').fontColor(Theme.text()).fontSize(13)
                       .onChange((v: string) => {
                         this.md5Expected = v;

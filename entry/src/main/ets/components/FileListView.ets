@@ -8,6 +8,8 @@ import promptAction from '@ohos.promptAction';
 import fs from '@ohos.file.fs';
 import pasteboard from '@ohos.pasteboard';
 import display from '@ohos.display';
+import displaySync from '@ohos.graphics.displaySync';
+import { FrameProbe } from '../utils/FrameProbe';
 import common from '@ohos.app.ability.common';
 import { systemShare } from '@kit.ShareKit';
 import { filePreview } from '@kit.PreviewKit';
@@ -78,33 +80,49 @@ export struct FileListView {
   /** r406：多选态变化驱动操作条弹窗开/关（见 onMsMultiSelectChanged） */
   @Watch('onMsMultiSelectChanged') @Link multiSelect: boolean;
   @Link selectedPaths: string[];
-  /** r447：滑动多选会话态（与 HomeTab 同构；驱动见 List 上的
-   * PanGesture 与 dragSel* 方法）——active：本次拖动是否在行上起手；
-   * select：方向由起手行定（未选→全程选、已选→全程取消）；startPath：
-   * 起手行（收尾守卫用）；lastY：上次事件全局 Y（区段扫掠防跳行）；
-   * visited：本次拖动已处理过的行（回拖不重复应用） */
+  /** r832：滑动多选会话态（与 HomeTab 同构，系统文件管理同款）——
+   * 只有右侧勾选列条带（右缘 64vp）负责刷选，列表主体上下滑永远是
+   * 原生滚动。select：方向由起手行定（未选→整段选、已选→整段
+   * 取消）；startPath/anchorIdx：起手行即锚点；base：拖前选中集
+   * 快照，应用时以 base 为底只改锚点到当前手指行的范围，往回滑
+   * 退出范围的行自动恢复拖前状态 */
   private dragSelActive: boolean = false;
+  // r858 多选卡顿：可见列表与选中集缓存，避免刷选每行全量过滤/线性查找
+  private visibleCache: ListedFile[] = [];
+  private visibleCacheFiles: ListedFile[] = [];
+  private visibleCacheFilter: string = '';
+  private visibleCacheKeyword: string = '';
+  private selectedCacheRef: string[] = [];
+  private selectedCache: Set<string> = new Set<string>();
   private dragSelSelect: boolean = true;
   private dragSelStartPath: string = '';
-  private dragSelLastY: number = 0;
-  private dragSelVisited: Set<string> = new Set<string>();
+  private dragSelAnchorIdx: number = -1;
+  private dragSelBase: string[] = [];
+  // r859 刷选增量：base 集 + 上次已应用范围，跨行只改差集
+  private dragSelBaseSet: Set<string> = new Set<string>();
+  private dragSelLastLo: number = -1;
+  private dragSelLastHi: number = -1;
+  private dragSelLastAnchor: number = -1;
   /** r447：滑动多选收尾的起手行 click 守卫（与 HomeTab 同款）——防
    * 手势收尾后派来的 click 把起手行刚应用的方向翻回去；下一次 List
    * 触摸 Down 无条件清除，不误伤后续真实点按 */
   private dragSelClickGuard: string = '';
   /** r448：滑动多选边缘自动滚动会话态（与 HomeTab 同构）——fingerY：
-   * 最近一次手势事件的手指全局 Y；lastIdx：最近应用行在当前可见序
-   * 中的下标（自动滚动下标补齐用）；listTop / listBottom：List 本体
+   * 最近一次手势事件的手指全局 Y；listTop / listBottom：List 本体
    * 全局纵区段（List.onAreaChange 实测，0 = 未知、自动滚动不启用）；
    * autoTimer：边缘滚动定时器 id（-1 = 未跑）；autoPrevOffset /
    * autoStuckArm：到头检测（上一拍滚动前偏移 + 已发过滚动的武装位） */
   private dragSelFingerY: number = 0;
-  private dragSelLastIdx: number = -1;
   private dragSelListTop: number = 0;
   private dragSelListBottom: number = 0;
-  private dragSelAutoTimer: number = -1;
+  private dragSelAutoDs: displaySync.DisplaySync | null = null; // r859 按帧驱动
+  private dragSelAutoLastTs: number = 0;
+  private dragSelAutoStuckSince: number = 0;
   private dragSelAutoPrevOffset: number = 0;
   private dragSelAutoStuckArm: boolean = false;
+  /** r831：到头判定连续不变拍数（照首页 r807，文件页此前漏同步——
+   * 单拍偏移未变即停表，手指停在尾部边缘区时滚动一拍就死） */
+  private dragSelAutoStuckCount: number = 0;
   /** r254：父页面（文件页/详细信息页）发来的全选信号：selectAllSignal 自增触发 */
   @Prop @Watch('onSelectAllSignal') selectAllSignal: number = 0;
   /** r254：父页面发来的删除信号：自增触发删除确认弹窗 */
@@ -126,12 +144,15 @@ export struct FileListView {
     buttons: [{ text: '全部(0)' }, { text: '视频(0)' }, { text: '照片(0)' }, { text: '音频(0)' }, { text: '其他(0)' }],
     fontSize: 14,
     selectedFontSize: 14,
-    selectedBackgroundColor: '#000000',
+    selectedBackgroundColor: '#000000', // r826 恢复纯黑选中块（用户定）
     selectedFontColor: '#FFFFFF',
     buttonPadding: { top: 8, bottom: 8, left: 8, right: 8 },
-    backgroundSystemMaterial: Theme.immersive(uiMaterial.ImmersiveStyle.ULTRA_THIN)
+    backgroundColor: Color.Transparent // r825 轨道透明，材质由 Toggle 宿主 barMaterial 承担
   });
   @State filterSegmentIndexes: number[] = [0];
+  @State filterSegmentToggleOn: boolean = false; // r825 Toggle 真材质宿主
+  @State searchToggleOn: boolean = false;
+  @State searchClearToggleOn: boolean = false;
   /** r406：多选操作条弹窗（驱动与桥见 onMsMultiSelectChanged 一带） */
   private msBarContent: ComponentContent<MsBarParams> | null = null;
   private msBarShown: boolean = false;
@@ -207,13 +228,15 @@ export struct FileListView {
   @State configUrl: string = '';
   /** r751：下拉刷新态（Refresh 组件绑定，刷新落定后复位） */
   @State pulling: boolean = false;
-  /** r791 官方 Swiper 真分页：5 档独立页/独立 Scroller */
-  @State segPageW: number = 0;
-  private segSwiper: SwiperController = new SwiperController();
+  /** r823 单列表（照首页 r808）：原 Swiper 5 档全挂载、每档一份完整
+   * List+ForEach，文件页滑动要合成 5 份列表（已完成页单列表故顺滑，
+   * 缩略图相同不是图的问题）。改只挂当前档一页，Scroller 仍按档保留
+   * （切档滚动位置不丢）；内容本就不左右滑切页（r801 定版）。 */
   private segScrollers: Scroller[] = [new Scroller(), new Scroller(), new Scroller(),
     new Scroller(), new Scroller()];
 
   aboutToAppear(): void {
+    // r825 分段材质在 Toggle 宿主随 build 取 barMaterial，选项不再钉实例
     this.filter = this.initialFilter;
     // r406：分段选中下标与初始筛选对齐（点按时 $$ 绑定先行本地对齐、
     // onFilterSegmentClicked 再落 filter，两向不打架、无反馈环）
@@ -320,12 +343,9 @@ export struct FileListView {
   /** r406：点按分段 → 落 filter（筛选行为与原 chip 逐字一致：只改 this.filter；
    * 可见集变化后把弹窗计数桥的总量刷新一遍） */
   private onFilterSegmentClicked(index: number): void {
-    if (!this.multiSelect && index !== FileListView.filterIndexOf(this.filter)) {
-      this.segSwiper.changeIndex(index);
-      return;
-    }
-    this.applyFilterIndex(index);
+    this.applyFilterIndex(index); // r823 单列表直接落档，不再经 Swiper changeIndex
   }
+
 
   private applyFilterIndex(index: number): void {
     this.filter = FileListView.filterKeyAt(index);
@@ -334,18 +354,6 @@ export struct FileListView {
     if (this.barTopInset > 0) {
       AppStorage.setOrCreate<string>('filesFilterKind', this.filter);
     }
-  }
-
-  private onSegGestureSwipe(event: SwiperAnimationEvent): void {
-    const w: number = this.segPageW > 0 ? this.segPageW : 360;
-    AppStorage.setOrCreate<boolean>('filesSegmentDragActive', true);
-    AppStorage.setOrCreate<number>('filesSegmentDragDx',
-      Math.max(-1, Math.min(1, -event.currentOffset / w)));
-  }
-
-  private onSegSwiperSettled(): void {
-    AppStorage.setOrCreate<boolean>('filesSegmentDragActive', false);
-    AppStorage.setOrCreate<number>('filesSegmentDragDx', 0);
   }
 
   /** r751：可见集变化（筛选/搜索）后收尾——选中集裁剪到可见集（被筛掉的
@@ -400,18 +408,10 @@ export struct FileListView {
     }
     if (this.barFilterKind !== this.filter) {
       const idx: number = FileListView.filterIndexOf(this.barFilterKind);
-      if (!this.multiSelect) {
-        // r798 先落 filter 再 changeIndex：Swiper 受控 index 与目标
-        // 一致，动画不被旧 index 拉回、onChange 不达也不丢切页
-        // （文件页分段拖动松手不切页真机实证）
-        this.filter = this.barFilterKind;
-        this.filterSegmentIndexes = [idx];
-        this.onVisibleSetChanged();
-        this.segSwiper.changeIndex(idx);
-      } else {
-        this.filter = this.barFilterKind;
-        this.onVisibleSetChanged();
-      }
+      // r823 单列表：直接落 filter 即切页（原 Swiper changeIndex 已删）
+      this.filter = this.barFilterKind;
+      this.filterSegmentIndexes = [idx];
+      this.onVisibleSetChanged();
     }
   }
 
@@ -454,8 +454,18 @@ export struct FileListView {
    * suppressed 传入 */
   private onBarScrollFeed(): void {
     if (this.barTopInset > 0) {
-      this.barScrollHide.feed(TabScrollers.files.currentOffset().yOffset, this.multiSelect, TabScrollers.files.isAtEnd());
+      // r823 喂当前档 Scroller（原恒读 TabScrollers.files，非全部档时读的是
+      // 全部档的静止 offset，底栏隐藏判定失真）
+      const sc: Scroller = this.paneScroller();
+      this.barScrollHide.feed((sc.currentOffset()?.yOffset ?? 0), this.multiSelect, sc.isAtEnd());
     }
+  }
+
+  /** r823 当前档 Scroller：全部档走 currentScroller（页签 TabScrollers.files/
+   * 详细信息 localScroller），其余档各用 segScrollers 保滚动位置 */
+  private paneScroller(): Scroller {
+    const idx: number = FileListView.filterIndexOf(this.filter);
+    return idx === 0 ? this.currentScroller() : this.segScrollers[idx];
   }
 
   private onMsMultiSelectChanged(): void {
@@ -487,10 +497,10 @@ export struct FileListView {
     // r447：退多选时作废可能残留的滑动多选会话（与 HomeTab 同款）
     this.dragSelActive = false;
     this.dragSelStartPath = '';
-    this.dragSelVisited.clear();
-    // r448：退多选同时停边缘自动滚动并复位下标
+    this.dragSelAnchorIdx = -1;
+    this.dragSelBase = [];
+    // r448：退多选同时停边缘自动滚动
     this.dragSelAutoStop();
-    this.dragSelLastIdx = -1;
     this.closeMsBarDialog();
   }
 
@@ -521,11 +531,7 @@ export struct FileListView {
       // r485：用户点名弹窗也要带滑动光效——「现造独立实例」不变（r409 的
       // 真修复点），仅补 interactive + lightEffect 主题分色（浅蓝深白，
       // Theme.lightEffectColor）；打开处现造，取色即打开时当前主题
-      systemMaterial: new uiMaterial.ImmersiveMaterial({
-        style: uiMaterial.ImmersiveStyle.THIN,
-        interactive: true,
-        lightEffect: { color: Theme.lightEffectColor() }
-      }),
+      systemMaterial: Theme.barMaterial(), // r825 多选弹窗与底栏同一实例
       // 交互关闭请求一律转调本页既有退出语义（关多选 + 清选中集，与父页面
       // 退出信号的落点一致），由多选态 Watch 统一关弹窗，不让弹窗自己关掉
       // 造成脱节；已不在多选态时才放行弹窗自行关闭
@@ -589,7 +595,7 @@ export struct FileListView {
     }
   }
 
-  async refresh(): Promise<void> {
+  async refresh(force: boolean = false): Promise<void> {
     // r751：代次守卫——并发 refresh 只认最后一次的结果，旧请求晚回来
     // 不覆盖；失败提示且保留现有列表（不再静默停在旧数据无感知）
     const generation: number = ++this.refreshGeneration;
@@ -604,7 +610,8 @@ export struct FileListView {
     }
     let list: ListedFile[];
     try {
-      list = await FileLister.listDownloadDir(ctx);
+      // r831：force 透传——删除后/下拉刷新必须真扫，不吃内存缓存
+      list = await FileLister.listDownloadDir(ctx, force);
     } catch (e) {
       if (generation === this.refreshGeneration) {
         this.loading = false;
@@ -641,11 +648,23 @@ export struct FileListView {
   }
 
   private visibleFiles(): ListedFile[] {
-    return FileLister.filter(this.files, this.filter, this.keyword);
+    if (this.visibleCacheFiles === this.files && this.visibleCacheFilter === this.filter
+      && this.visibleCacheKeyword === this.keyword) {
+      return this.visibleCache;
+    }
+    this.visibleCache = FileLister.filter(this.files, this.filter, this.keyword);
+    this.visibleCacheFiles = this.files;
+    this.visibleCacheFilter = this.filter;
+    this.visibleCacheKeyword = this.keyword;
+    return this.visibleCache;
   }
 
   private isSelected(path: string): boolean {
-    return this.selectedPaths.includes(path);
+    if (this.selectedCacheRef !== this.selectedPaths) {
+      this.selectedCacheRef = this.selectedPaths;
+      this.selectedCache = new Set<string>(this.selectedPaths);
+    }
+    return this.selectedCache.has(path);
   }
 
   private toggleSelect(path: string): void {
@@ -653,23 +672,6 @@ export struct FileListView {
       this.selectedPaths = this.selectedPaths.filter((p: string) => p !== path);
     } else {
       this.selectedPaths = [...this.selectedPaths, path];
-    }
-    this.allSelected = this.isAllSelected();
-    this.publishMsBarCounts();
-  }
-
-  /** r447：滑动多选——把一行设到目标选中态（与点按 toggleSelect 同一
-   * 状态字段与收尾口径：整表赋值 + allSelected 回写 + 计数桥发布，
-   * 拖动过程中操作条计数实时刷新） */
-  private setFileSelected(path: string, select: boolean): void {
-    const has: boolean = this.isSelected(path);
-    if (select === has) {
-      return;
-    }
-    if (select) {
-      this.selectedPaths = [...this.selectedPaths, path];
-    } else {
-      this.selectedPaths = this.selectedPaths.filter((p: string) => p !== path);
     }
     this.allSelected = this.isAllSelected();
     this.publishMsBarCounts();
@@ -690,28 +692,6 @@ export struct FileListView {
     return '';
   }
 
-  /** r447：滑动多选——把 [y0, y1] 区段扫过的每一行应用当前方向
-   * （区段扫掠防快速拖动跳行；visited 保证一次拖动每行只处理
-   * 一次、回拖不翻转） */
-  private dragSelSweep(y0: number, y1: number): void {
-    const lo: number = Math.min(y0, y1);
-    const hi: number = Math.max(y0, y1);
-    const visible: ListedFile[] = this.visibleFiles();
-    for (const f of visible) {
-      if (this.dragSelVisited.has(f.path)) {
-        continue;
-      }
-      const area: ItemArea | undefined = this.fileItemAreas.get(f.path);
-      if (area === undefined || area.h <= 0) {
-        continue;
-      }
-      if (area.y + area.h / 2 >= lo && area.y + area.h / 2 <= hi) { // r802 行中心扫过才选
-        this.dragSelVisited.add(f.path);
-        this.setFileSelected(f.path, this.dragSelSelect);
-      }
-    }
-  }
-
   /** r448：滑动多选——全局 Y 命中行的可见序下标（dragSelRowAt 的
    * 下标版；自动滚动时内容在静止手指下移动，靠下标定位当前行） */
   private dragSelIndexAt(globalY: number): number {
@@ -725,27 +705,83 @@ export struct FileListView {
     return -1;
   }
 
-  /** r448：滑动多选——把可见序下标 [lastIdx, hitIdx] 区间内的每一行
-   * 应用当前方向（自动滚动专用补齐：内容在静止手指下位移，单靠当前
-   * 点命中会漏掉被位移带过的行；visited 仍保证每行只处理一次） */
-  private dragSelFillTo(hitIdx: number): void {
+  /** r831：全局 Y 的最近行下标（钳制版 dragSelIndexAt）——手指落在
+   * 尾部最后一行下方（行间隙/多选胶囊带）或顶缘占位区时精确命中
+   * 为 -1，原 dragSelBegin 整段惰性、边缘自动滚动根本不启动，尾部
+   * 下滑既不选也不滚（条带 priorityGesture 还吃掉原生滚动）。
+   * 回退口径：取区段顶缘在手指上方（含）的最后一行；手指在首行
+   * 上方则取首行。无任何行区段时回 -1 */
+  private dragSelNearestIndexAt(globalY: number): number {
     const visible: ListedFile[] = this.visibleFiles();
-    if (hitIdx < 0 || hitIdx >= visible.length) {
-      return;
-    }
-    if (this.dragSelLastIdx < 0) {
-      this.dragSelLastIdx = hitIdx;
-    }
-    const lo: number = Math.min(this.dragSelLastIdx, hitIdx);
-    const hi: number = Math.max(this.dragSelLastIdx, hitIdx);
-    for (let i = lo; i <= hi; i++) {
-      const f: ListedFile = visible[i];
-      if (!this.dragSelVisited.has(f.path)) {
-        this.dragSelVisited.add(f.path);
-        this.setFileSelected(f.path, this.dragSelSelect);
+    let best: number = -1;
+    for (let i = 0; i < visible.length; i++) {
+      const area: ItemArea | undefined = this.fileItemAreas.get(visible[i].path);
+      if (area === undefined || area.h <= 0) {
+        continue;
+      }
+      if (globalY >= area.y && globalY < area.y + area.h) {
+        return i;
+      }
+      if (area.y <= globalY) {
+        best = i;
+      } else if (best < 0) {
+        return i;
       }
     }
-    this.dragSelLastIdx = hitIdx;
+    return best;
+  }
+
+  /** r832：锚点范围应用（系统文件管理同款，与 HomeTab 同构）——以
+   * 拖前快照 base 为底，只把锚点行到当前手指行之间的范围统一设为
+   * 目标状态，整表一次赋值并同步 allSelected/计数桥。往回滑范围
+   * 收缩，退出范围的行自动恢复 base 的拖前状态；快速拖动跨多行由
+   * 范围整段覆盖，不跳行。base 中不在当前可见集的选中（其他分类/
+   * 被搜索过滤）原样保留 */
+  private dragSelApplyTo(curIdx: number): void {
+    const visible: ListedFile[] = this.visibleFiles();
+    if (curIdx < 0 || curIdx >= visible.length || visible.length === 0) {
+      return;
+    }
+    let anchor: number = visible.findIndex((f: ListedFile) => f.path === this.dragSelStartPath);
+    if (anchor < 0) {
+      anchor = Math.min(Math.max(this.dragSelAnchorIdx, 0), visible.length - 1);
+    }
+    const lo: number = Math.min(anchor, curIdx);
+    const hi: number = Math.max(anchor, curIdx);
+    // r859 同范围不重算（手势事件频率远高于跨行频率）
+    if (lo === this.dragSelLastLo && hi === this.dragSelLastHi && anchor === this.dragSelLastAnchor) {
+      return;
+    }
+    const next: Set<string> = new Set<string>(this.selectedPaths);
+    // 退出上次范围的行恢复拖前状态
+    if (this.dragSelLastLo >= 0) {
+      for (let i = this.dragSelLastLo; i <= this.dragSelLastHi && i < visible.length; i++) {
+        if (i < lo || i > hi) {
+          if (this.dragSelBaseSet.has(visible[i].path)) { next.add(visible[i].path); }
+          else { next.delete(visible[i].path); }
+        }
+      }
+    }
+    for (let i = lo; i <= hi; i++) {
+      if (this.dragSelSelect) { next.add(visible[i].path); } else { next.delete(visible[i].path); }
+    }
+    this.dragSelLastLo = lo; this.dragSelLastHi = hi; this.dragSelLastAnchor = anchor;
+    // 顺序：base 原序在前、范围新增按可见序补尾（Set 判重，消 indexOf O(n²)）
+    const out: string[] = [];
+    const seen: Set<string> = new Set<string>();
+    for (const path of this.dragSelBase) {
+      if (next.has(path) && !seen.has(path)) { seen.add(path); out.push(path); }
+    }
+    for (let i = lo; i <= hi; i++) {
+      if (next.has(visible[i].path) && !seen.has(visible[i].path)) { seen.add(visible[i].path); out.push(visible[i].path); }
+    }
+    // base 外的既有选中（其他分类/被过滤）保留
+    for (const path of this.selectedPaths) {
+      if (next.has(path) && !seen.has(path)) { seen.add(path); out.push(path); }
+    }
+    this.selectedPaths = out;
+    this.allSelected = this.isAllSelected();
+    this.publishMsBarCounts();
   }
 
   /** r448：多选操作条栏带高（胶囊 58 + 距底 bottomOffset，两形态
@@ -775,39 +811,49 @@ export struct FileListView {
     return [0, 0];
   }
 
-  /** r448：停边缘自动滚动定时器（并复位到头检测） */
+  /** r859：停边缘自动滚动（DisplaySync 按帧驱动，停即注销） */
   private dragSelAutoStop(): void {
-    if (this.dragSelAutoTimer >= 0) {
-      clearInterval(this.dragSelAutoTimer);
-      this.dragSelAutoTimer = -1;
+    if (this.dragSelAutoDs !== null) {
+      try { this.dragSelAutoDs.stop(); } catch (e) { }
+      this.dragSelAutoDs = null;
     }
+    this.dragSelAutoLastTs = 0;
+    this.dragSelAutoStuckSince = 0;
     this.dragSelAutoPrevOffset = 0;
     this.dragSelAutoStuckArm = false;
+    this.dragSelAutoStuckCount = 0;
   }
 
-  /** r448：按当前手指 Y 启停边缘自动滚动（拖选起手/拖动事件时调用；
-   * 手指停在边缘区时手势事件停发，靠定时器接管滚动与应用） */
   private dragSelAutoUpdate(): void {
     if (!this.dragSelActive) {
       this.dragSelAutoStop();
       return;
     }
     if (this.dragSelEdge(this.dragSelFingerY)[0] !== 0) {
-      if (this.dragSelAutoTimer < 0) {
-        this.dragSelAutoTimer = setInterval(() => {
-          this.dragSelAutoTick();
-        }, 40);
+      if (this.dragSelAutoDs === null) {
+        try {
+          const ds: displaySync.DisplaySync = displaySync.create();
+          ds.setExpectedFrameRateRange({ min: 0, max: 120, expected: 120 });
+          ds.on('frame', (info: displaySync.IntervalInfo) => {
+            const ts: number = info.timestamp / 1000000;
+            const dt: number = this.dragSelAutoLastTs > 0 ? Math.min(50, ts - this.dragSelAutoLastTs) : 16;
+            this.dragSelAutoLastTs = ts;
+            this.dragSelAutoTick(dt);
+          });
+          this.dragSelAutoDs = ds;
+          ds.start();
+        } catch (e) {
+          this.dragSelAutoDs = null;
+        }
       }
     } else {
       this.dragSelAutoStop();
     }
   }
 
-  /** r448：边缘自动滚动一拍——先按当前区段表把静止手指下的行应用
-   * （含下标补齐），再滚动一步：区段表随滚动经 onAreaChange 在下一
-   * 拍前更新，一拍的滞后由下标补齐兜住；每拍步长 ≤14vp 小于一行
-   * 高，不会整行跳过。到头（偏移纹丝不动）即停表 */
-  private dragSelAutoTick(): void {
+  /** r859：按帧匀速滚动——原 40ms 步长 edge[1] 换算为速度，dt 缩放；
+   * 到头判定改时间窗（偏移 150ms 不变停），防按帧误停/停手后仍滚 */
+  private dragSelAutoTick(dtMs: number): void {
     if (!this.dragSelActive || !this.multiSelect) {
       this.dragSelAutoStop();
       return;
@@ -817,13 +863,19 @@ export struct FileListView {
       this.dragSelAutoStop();
       return;
     }
-    const offset: number = this.currentScroller().currentOffset().yOffset;
+    const offset: number = (this.paneScroller().currentOffset()?.yOffset ?? 0);
+    const now: number = Date.now();
     if (this.dragSelAutoStuckArm && offset === this.dragSelAutoPrevOffset) {
-      this.dragSelAutoStop();
-      return;
+      if (this.dragSelAutoStuckSince === 0) { this.dragSelAutoStuckSince = now; }
+      if (now - this.dragSelAutoStuckSince >= 150) {
+        this.dragSelAutoStop();
+        return;
+      }
+    } else {
+      this.dragSelAutoStuckSince = 0;
     }
-    this.dragSelFillTo(this.dragSelIndexAt(this.dragSelFingerY));
-    this.currentScroller().scrollBy(0, edge[0] * edge[1]);
+    this.dragSelApplyTo(this.dragSelNearestIndexAt(this.dragSelFingerY));
+    this.paneScroller().scrollBy(0, edge[0] * edge[1] * dtMs / 40);
     this.dragSelAutoPrevOffset = offset;
     this.dragSelAutoStuckArm = true;
   }
@@ -841,44 +893,43 @@ export struct FileListView {
     this.toggleSelect(path);
   }
 
-  /** r447：滑动多选起手（条带 PanGesture 识别时触发）——起手行
-   * 决定整段方向并立即应用；起手不在任何行上则整段拖动惰性 */
+  /** r832：滑动多选起手（条带 PanGesture 识别时触发）——起手行
+   * （间隙/尾部/顶缘回退最近行，r831 口径扩到条带内恒生效）为锚点
+   * 并决定整段方向，拖前选中集存快照后立即应用单行范围 */
   private dragSelBegin(globalY: number): void {
-    this.dragSelVisited.clear();
     // r448：新拖动先清上一段拖选可能残留的 click 守卫（条带触摸不
     // 经 List，List 触摸 Down 的清守卫够不着它，见 dragSelTapToggle）
     this.dragSelClickGuard = '';
     this.dragSelFingerY = globalY;
-    const path: string = this.dragSelRowAt(globalY);
+    const idx: number = this.dragSelNearestIndexAt(globalY);
+    const visible: ListedFile[] = this.visibleFiles();
+    const path: string = idx >= 0 && idx < visible.length ? visible[idx].path : '';
     if (path.length === 0) {
       this.dragSelActive = false;
-      this.dragSelLastIdx = -1;
+      this.dragSelAnchorIdx = -1;
       this.dragSelAutoStop();
       return;
     }
     this.dragSelActive = true;
     this.dragSelStartPath = path;
+    this.dragSelAnchorIdx = idx;
     this.dragSelSelect = !this.isSelected(path);
-    this.dragSelLastY = globalY;
-    this.dragSelLastIdx = this.dragSelIndexAt(globalY);
-    this.dragSelVisited.add(path);
-    this.setFileSelected(path, this.dragSelSelect);
+    this.dragSelBase = this.selectedPaths.slice();
+    this.dragSelBaseSet = new Set<string>(this.dragSelBase);
+    this.dragSelLastLo = -1; this.dragSelLastHi = -1; this.dragSelLastAnchor = -1;
+    FrameProbe.beginSession('dragsel-file'); // r859 探针切片
+    this.dragSelApplyTo(idx);
     this.dragSelAutoUpdate();
   }
 
-  /** r447：滑动多选拖动中——扫掠上次 Y 到本次 Y 的区段 */
+  /** r832：滑动多选拖动中——当前手指行作范围端点重算（往回滑收缩、
+   * 退出范围的行恢复拖前状态，见 dragSelApplyTo） */
   private dragSelMove(globalY: number): void {
     if (!this.dragSelActive) {
       return;
     }
     this.dragSelFingerY = globalY;
-    this.dragSelSweep(this.dragSelLastY, globalY);
-    this.dragSelLastY = globalY;
-    // r448：同步最近应用行下标（自动滚动下标补齐的起点）
-    const idx: number = this.dragSelIndexAt(globalY);
-    if (idx >= 0) {
-      this.dragSelLastIdx = idx;
-    }
+    this.dragSelApplyTo(this.dragSelNearestIndexAt(globalY));
     this.dragSelAutoUpdate();
   }
 
@@ -892,8 +943,11 @@ export struct FileListView {
     }
     this.dragSelActive = false;
     this.dragSelStartPath = '';
-    this.dragSelLastIdx = -1;
-    this.dragSelVisited.clear();
+    this.dragSelAnchorIdx = -1;
+    this.dragSelBase = [];
+    this.dragSelBaseSet = new Set<string>();
+    this.dragSelLastLo = -1; this.dragSelLastHi = -1; this.dragSelLastAnchor = -1;
+    FrameProbe.endSession('dragsel-file');
   }
 
   private selectAll(): void {
@@ -1189,6 +1243,7 @@ export struct FileListView {
       cornerRadius: 24,
       width: '92%',
       maskColor: 'rgba(0, 0, 0, 0.22)',
+      backgroundBlurStyle: Theme.dialogBlurStyle(), // r822 所有弹窗统一模糊背景
       systemMaterial: Theme.materialOrFallback()
     });
     this.detailsController.open();
@@ -1213,7 +1268,7 @@ export struct FileListView {
         // r751：「复制路径」换「复制链接」，且仅有原始链接时出现
         if (this.sourceUrlOf(this.detailsFile!).length > 0) {
           Button('复制链接').border({ width: 1, color: Theme.controlBorder() }).padding({ left: 18, right: 18 }).height(48).borderRadius(24).fontSize(15)
-            .systemMaterial(Theme.material()).backgroundColor(Theme.glass()).fontColor('#007AFF').backgroundBlurStyle(BlurStyle.Thin)
+            /* r819 内容区假挂载删，统一玻璃回落 */.backgroundColor(Theme.dialogBtnBg()) /* r821 弹窗按钮白底 */.fontColor('#007AFF')
             .onClick(() => {
               this.copyLink(this.detailsFile!);
               this.detailsController?.close();
@@ -1316,6 +1371,7 @@ export struct FileListView {
       backgroundColor: Color.Transparent,
       cornerRadius: 24,
       maskColor: 'rgba(0, 0, 0, 0.22)',
+      backgroundBlurStyle: Theme.dialogBlurStyle(), // r822 所有弹窗统一模糊背景
       systemMaterial: Theme.materialOrFallback()
     });
     this.menuController.open();
@@ -1404,6 +1460,7 @@ export struct FileListView {
       cornerRadius: 24,
       width: '92%',
       maskColor: 'rgba(0, 0, 0, 0.22)',
+      backgroundBlurStyle: Theme.dialogBlurStyle(), // r822 所有弹窗统一模糊背景
       systemMaterial: Theme.materialOrFallback()
     });
     this.configController.open();
@@ -1421,7 +1478,7 @@ export struct FileListView {
         Text('文件信息').fontSize(16).fontWeight(FontWeight.Bold).fontColor(Theme.text())
         Text('文件名').fontSize(14).fontColor(Theme.muted())
         TextInput({ text: this.configFileName }).height(44).borderRadius(12).padding({ left: 12, right: 12 })
-          .backgroundColor(Theme.isDark() ? '#262629' : '#F2F3F5').fontColor(Theme.text())
+          .backgroundColor(Theme.inputBg()).fontColor(Theme.text())
           .onChange((v: string) => {
             this.configFileName = v;
           })
@@ -1558,19 +1615,20 @@ export struct FileListView {
   }
 
   @Builder
-  private deleteSelectedConfirmContent(n: number) {
+  private deleteSelectedConfirmContent(n: number, label: string = '文件') {
     Column({ space: 12 }) {
       Text('删除文件').fontSize(18).fontWeight(FontWeight.Bold).fontColor(Theme.text()).width('100%').textAlign(TextAlign.Start)
-      Text(`确定要删除选中的 ${n} 个文件吗？`).fontSize(15).fontColor(Theme.text())
+      // r830：确认文案按文件类型（全安装包报安装包，不出现图片/视频字样）
+      Text(`确定要删除选中的 ${n} 个${label}吗？`).fontSize(15).fontColor(Theme.text())
       Row({ space: 12 }) {
         // r783：删除/清空确认类恢复取消钮，与删除等宽；点空白不关、侧滑关
         Button('取消').border({ width: 1, color: Theme.controlBorder() }).padding({ left: 18, right: 18 }).layoutWeight(1).height(48).borderRadius(24).fontSize(15)
-          .systemMaterial(Theme.material()).backgroundColor(Theme.glass()).fontColor(Theme.text()).backgroundBlurStyle(BlurStyle.Thin)
+          /* r819 内容区假挂载删，统一玻璃回落 */.backgroundColor(Theme.dialogBtnBg()) /* r821 弹窗按钮白底 */.fontColor(Theme.text())
           .onClick(() => {
             this.confirmController?.close();
           })
         Button('删除').border({ width: 1, color: Theme.controlBorder() }).padding({ left: 18, right: 18 }).layoutWeight(1).height(48).borderRadius(24).fontSize(15)
-          .systemMaterial(Theme.material()).backgroundColor(Theme.glass()).fontColor(Color.Red).backgroundBlurStyle(BlurStyle.Thin)
+          /* r819 内容区假挂载删，统一玻璃回落 */.backgroundColor(Theme.dialogBtnBg()) /* r821 弹窗按钮白底 */.fontColor(Color.Red)
           .onClick(() => {
             const paths: string[] = this.pendingDeletePaths.slice();
             const batch: boolean = this.pendingDeleteBatch;
@@ -1578,7 +1636,7 @@ export struct FileListView {
             this.deleteSelected(paths, batch);
           })
       }.width('100%')
-    }.padding(16).width('100%').backgroundColor(Theme.surface()).borderRadius(24) // r802 不透明底防列表透影
+    }.padding(16).width('100%').backgroundColor(Color.Transparent).borderRadius(24) // r824 撤 r802 实底：控制器材质+模糊背板透出
   }
 
   /**
@@ -1593,12 +1651,13 @@ export struct FileListView {
     this.pendingDeletePaths = target;
     this.pendingDeleteBatch = paths === undefined;
     const n: number = target.length;
+    const label: string = MediaHelper.deleteTypeLabel(target);
     this.confirmController?.close();
     this.confirmController = new CustomDialogController({
       builder: GlassDialog({
         showCancel: false, // 内容自带取消+删除行
         contentBuilder: () => {
-          this.deleteSelectedConfirmContent(n);
+          this.deleteSelectedConfirmContent(n, label);
         },
         onDismiss: () => {
           this.pendingDeletePaths = [];
@@ -1617,6 +1676,7 @@ export struct FileListView {
       cornerRadius: 24,
       width: '92%',
       maskColor: 'rgba(0, 0, 0, 0.22)',
+      backgroundBlurStyle: Theme.dialogBlurStyle(), // r822 所有弹窗统一模糊背景
       systemMaterial: Theme.materialOrFallback()
     });
     this.confirmController.open();
@@ -1645,6 +1705,7 @@ export struct FileListView {
     }
     const deletable: string[] = paths.filter((p: string) => galleryFailed.indexOf(p) < 0);
     let deleted: number = 0;
+    const deletedPaths: string[] = []; // r831 已删路径（乐观摘行+缓存作废用）
     let failed: number = 0;
     let skipped: number = 0;
     for (const p of deletable) {
@@ -1661,6 +1722,7 @@ export struct FileListView {
         try {
           await this.engine.deleteTask(task.id);
           deleted++;
+          deletedPaths.push(p);
         } catch (e) {
           failed++;
           logWarn(`文件页删除任务失败 path=${p}: ${(e as Error).message || ''}`);
@@ -1677,15 +1739,18 @@ export struct FileListView {
         }
         if (!exists) {
           deleted++;
+          deletedPaths.push(p);
           logInfo(`文件页删除目标已不存在，按已删除处理 path=${p}`);
         } else {
           try {
             await fileManagerService.deleteToTrash(MediaHelper.toDocumentUri(p));
             deleted++;
+          deletedPaths.push(p);
           } catch (e) {
             const msg: string = (e as Error).message || '';
             if (msg.toLowerCase().includes('no such file')) {
               deleted++;
+          deletedPaths.push(p);
               logInfo(`文件页移回收站时目标已不存在，按已删除处理 path=${p}`);
             } else {
               failed++;
@@ -1694,6 +1759,19 @@ export struct FileListView {
           }
         }
       }
+    }
+    if (deletedPaths.length > 0 || skipped > 0) {
+      // r831：散文件删走回收站不经引擎脏标记，原 refresh() 命中
+      // FileLister 内存缓存，已删行残影留到重启才消失。先乐观摘行
+      // （同帧消失、不等扫描）+ 作废缓存，再强制真扫对账
+      const gone: Set<string> = new Set<string>(deletedPaths);
+      this.files = this.files.filter((f: ListedFile) => !gone.has(f.path));
+      for (const p of deletedPaths) {
+        this.fileItemAreas.delete(p);
+      }
+      FileLister.invalidateCache();
+      this.syncFilterSegmentTexts();
+      this.publishFilterCounts();
     }
     if (batch) {
       this.clearSelection();
@@ -1704,7 +1782,7 @@ export struct FileListView {
       this.allSelected = this.isAllSelected();
       this.publishMsBarCounts();
     }
-    await this.refresh();
+    await this.refresh(true); // r831 删除后强制真扫，不吃缓存
     let message: string = `已删除 ${deleted} 个文件`;
     if (failed > 0) {
       message += `，${failed} 个失败`;
@@ -1781,12 +1859,10 @@ export struct FileListView {
   /** r342：类型符号砖（照片/视频共用，与首页任务卡的视频砖同款处理）：
    * 浅灰圆角砖 + 居中蓝色填充符号；符号 32 ≈ 砖 56 的六成（同参考图比例） */
   @Builder
-  private kindTile(symbol: Resource) {
+  private kindTile(icon: Resource) {
     Stack() {
-      Row().width(56).height(56).borderRadius(12)
-        .backgroundColor(Theme.isDark() ? '#262629' : '#E9E9EB')
-      SymbolGlyph(symbol).fontSize(32).fontColor(['#007AFF'])
-    }.width(56).height(56)
+      Image(icon).width(56).height(56).objectFit(ImageFit.Cover)
+    }.width(56).height(56).borderRadius(12).clip(true).alignContent(Alignment.Center)
   }
 
   @Builder
@@ -1798,7 +1874,7 @@ export struct FileListView {
         fileSize: file.size,
         mtime: file.mtime,
         kind: ThumbKind.PHOTO,
-        symbol: $r('sys.symbol.picture_fill')
+        icon: $r('app.media.file_image')
       })
     } else if (file.kind === FileKind.VIDEO) {
       // r751：视频显示真缩略图（回退 video_fill 砖，与首页任务卡同款）
@@ -1807,20 +1883,15 @@ export struct FileListView {
         fileSize: file.size,
         mtime: file.mtime,
         kind: ThumbKind.VIDEO,
-        symbol: $r('sys.symbol.video_fill')
+        icon: $r('app.media.file_video')
       })
     } else if (file.kind === FileKind.AUDIO) {
       // r751：音频改官方音乐符号砖（原 '♫' 文字字形退役）
-      this.kindTile($r('sys.symbol.music_note_list'))
+      this.kindTile($r('app.media.file_audio'))
     } else {
       // r787：全格式统一 fileTileSymbol——系统 getFileIcon 对 zip 等返问号
       // 文档图标盖过压缩包符号（截图27571），不再优先系统图标
-      Stack() {
-        Row().width(56).height(56).borderRadius(12)
-          .backgroundColor(Theme.isDark() ? '#262629' : '#E9E9EB')
-        // 其他文件用文档图标（r267：'▤' 与 '▣' 同属几何形字符，系统字体缺字形会显示为空框，改用官方 Symbol doc_plaintext_fill；doc_fill 在 API 26 SDK 里不存在）
-        SymbolGlyph(MediaHelper.fileTileSymbol(file.name)).fontSize(28).fontColor(['#007AFF'])
-      }.width(56).height(56)
+      this.kindTile(MediaHelper.fileTileIcon(file.name)) // r875 全格式新图标
     }
   }
 
@@ -1902,43 +1973,62 @@ export struct FileListView {
     // 搜索框（文件名过滤，带清除 ✕）
     Row({ space: 8 }) {
       if (this.searchReady) {
-        TextInput({ placeholder: '搜索文件名', text: this.keyword }).height(40).borderRadius(20)
-          .id('filesSearchInput')
-          .padding({ left: 16, right: 12 }).layoutWeight(1)
-          .backgroundColor(Theme.isDark() ? '#262629' : '#F2F3F5')
-          .placeholderColor('#8E8E93').fontColor(Theme.text())
-          .onChange((value: string) => {
-            this.keyword = value;
-            // r751：可见集随关键词变，选中集裁剪 + 计数桥同步（onVisibleSetChanged）
-            this.onVisibleSetChanged();
-          })
+        Toggle({ type: ToggleType.Button, isOn: $$this.searchToggleOn }) {
+          TextInput({ placeholder: '搜索文件名', text: this.keyword }).height(40).borderRadius(20)
+            .id('filesSearchInput')
+            .padding({ left: 16, right: 12 }).width('100%')
+            .backgroundColor(Color.Transparent).border({ width: 0 })
+            .placeholderColor('#8E8E93').fontColor(Theme.text())
+            .onChange((value: string) => {
+              this.keyword = value;
+              this.onVisibleSetChanged();
+            })
+        }.layoutWeight(1).height(40).borderRadius(20)
+        .selectedColor(Color.Transparent).backgroundColor(Color.Transparent)
+        .systemMaterial(Theme.barMaterial())
+        .onChange(() => { this.searchToggleOn = false; })
+        .priorityGesture(PanGesture({ fingers: 1, direction: PanDirection.Horizontal, distance: 12 }))
       } else {
         // r417：占位行——与真框同几何、同底色，不可聚焦；点按即激活：
         // 挂真框后约 50ms 显式把焦点给它（focusControl.requestFocus
         // 按组件 id 派发、下一帧生效，50ms 是等真框挂载落位），用户
         // 点按意图明确、此时键盘升起是对的。有关键词时照样显示关键
         // 词与右侧 ✕（✕ 在本 if 之外，不受影响）
-        Row() {
-          Text(this.keyword.length > 0 ? this.keyword : '搜索文件名').fontSize(16)
-            .fontColor(this.keyword.length > 0 ? Theme.text() : '#8E8E93')
-        }.height(40).borderRadius(20).padding({ left: 16, right: 12 }).layoutWeight(1)
-        .alignItems(VerticalAlign.Center)
-        .backgroundColor(Theme.isDark() ? '#262629' : '#F2F3F5')
-        .onClick(() => {
-          this.searchReady = true;
-          setTimeout(() => {
-            focusControl.requestFocus('filesSearchInput');
-          }, 50);
-          logInfo('文件页搜索框已点按激活');
+        Toggle({ type: ToggleType.Button, isOn: $$this.searchToggleOn }) {
+          Row() {
+            Text(this.keyword.length > 0 ? this.keyword : '搜索文件名').fontSize(16)
+              .fontColor(this.keyword.length > 0 ? Theme.text() : '#8E8E93')
+          }.height(40).padding({ left: 16, right: 12 }).width('100%')
+          .alignItems(VerticalAlign.Center)
+        }.layoutWeight(1).height(40).borderRadius(20)
+        .selectedColor(Color.Transparent).backgroundColor(Color.Transparent)
+        .systemMaterial(Theme.barMaterial())
+        .onChange((isOn: boolean) => {
+          this.searchToggleOn = false;
+          if (isOn) {
+            this.searchReady = true;
+            setTimeout(() => {
+              focusControl.requestFocus('filesSearchInput');
+            }, 50);
+            logInfo('文件页搜索框已点按激活（Toggle 宿主）');
+          }
         })
+        .priorityGesture(PanGesture({ fingers: 1, direction: PanDirection.Horizontal, distance: 12 }))
       }
       if (this.keyword.length > 0) {
-        Button('✕').border({ width: 1, color: Theme.controlBorder() }).width(36).height(36).borderRadius(18).fontSize(14)
-          .systemMaterial(Theme.material()).backgroundColor(Theme.glass()).fontColor(Theme.text()).backgroundBlurStyle(BlurStyle.Thin)
-          .onClick(() => {
+        Toggle({ type: ToggleType.Button, isOn: $$this.searchClearToggleOn }) {
+          Text('✕').fontSize(14).fontColor(Theme.text())
+        }.width(36).height(36).borderRadius(18)
+        .selectedColor(Color.Transparent).backgroundColor(Color.Transparent)
+        .border({ width: 1, color: Theme.controlBorder() })
+        .systemMaterial(Theme.barMaterial())
+        .onChange((isOn: boolean) => {
+          this.searchClearToggleOn = false;
+          if (isOn) {
             this.keyword = '';
             this.onVisibleSetChanged();
-          })
+          }
+        })
       }
     }.padding({ left: inList ? 0 : 16, right: inList ? 0 : 16, top: inList ? 0 : 8, bottom: inList ? 0 : 8 }).width('100%')
   }
@@ -1952,13 +2042,19 @@ export struct FileListView {
     // 改字，选中黑底白字——见 filterSegmentOptions 字段注；材质在内容区
     // 的渲染属真机待验）。行 padding 与原 chip 行逐字一致。
     Row() {
-      SegmentButton({
-        options: this.filterSegmentOptions,
-        selectedIndexes: $filterSegmentIndexes,
-        onItemClicked: (index: number) => {
-          this.onFilterSegmentClicked(index);
-        }
-      })
+      Toggle({ type: ToggleType.Button, isOn: $$this.filterSegmentToggleOn }) {
+        SegmentButton({
+          options: this.filterSegmentOptions,
+          selectedIndexes: $filterSegmentIndexes,
+          onItemClicked: (index: number) => {
+            this.onFilterSegmentClicked(index);
+          }
+        }).width('100%').height(36)
+      }.width('100%').height(36).borderRadius(18)
+      .selectedColor(Color.Transparent).backgroundColor(Color.Transparent)
+      .systemMaterial(Theme.barMaterial())
+      .onChange(() => { this.filterSegmentToggleOn = false; })
+      .priorityGesture(PanGesture({ fingers: 1, direction: PanDirection.Horizontal, distance: 12 }))
     }.padding({ left: inList ? 0 : 16, right: inList ? 0 : 16, bottom: inList ? 0 : 8 }).width('100%')
   }
 
@@ -1971,7 +2067,7 @@ export struct FileListView {
   @Builder
   private dragSelStrip() {
     Column()
-      .width('100%') // r804 多选整行区域滑动选择（原右缘64太窄）
+      .width(64) // r832 收回右缘勾选列（推翻 r804 整行刷选）：主体/尾部下滑归原生滚动，照系统文件管理分区
       .height('100%')
       .backgroundColor(Color.Transparent)
       .priorityGesture(
@@ -2003,7 +2099,7 @@ export struct FileListView {
       )
   }
 
-  /** r789 单档内容页（当前/相邻共用） */
+  /** r789 单档内容页（当前/相邻共用）；r853 列表直读 this.filter，Builder 按值传参 kind 不刷新 */
   @Builder
   private filePane(kind: string, paneScroller: Scroller, isCurrent: boolean) {
     Column() {
@@ -2015,7 +2111,7 @@ export struct FileListView {
       Column().width('100%').height(this.barTopInset)
     }
     Text('加载中…').textAlign(TextAlign.Center).layoutWeight(1).fontColor(Theme.text())
-  } else if (FileLister.filter(this.files, kind, this.keyword).length === 0) {
+  } else if (this.visibleFiles().length === 0) {
     if (this.barTopInset > 0) {
       Column().width('100%').height(this.barTopInset)
     }
@@ -2040,7 +2136,7 @@ export struct FileListView {
       // r304：key 必须带上选中态与搜索命中态——ForEach 按 key 缓存条目视图，key 只用 path 时
       // selectedPaths / keyword 变化不会重跑条目构建，全选后卡片的选择圈停在空心（真机录屏证实，
       // 计数条靠 r287 的分支重建才对得上）；key 随状态变，条目即按新状态重建
-      ForEach(FileLister.filter(this.files, kind, this.keyword), (file: ListedFile) => {
+      ForEach(this.visibleFiles(), (file: ListedFile) => {
         ListItem() {
           Row({ space: 12 }) {
             this.fileIcon(file)
@@ -2053,13 +2149,19 @@ export struct FileListView {
                 : formatSize(file.size)).fontSize(13).fontColor(Theme.muted())
             }.layoutWeight(1).alignItems(HorizontalAlign.Start)
             if (this.multiSelect) {
-              this.selectCircle(this.isSelected(file.path))
+              if (this.isSelected(file.path)) {
+                SymbolGlyph($r('sys.symbol.checkmark_circle_fill')).fontSize(24).fontColor(['#007AFF'])
+              } else {
+                SymbolGlyph($r('sys.symbol.circle')).fontSize(24).fontColor([Theme.muted()])
+              }
             } else {
               // 文件夹/打开图标（r267：'▣' 在系统字体里缺字形显示为空框，改用官方 Symbol folder_fill）
               Button() {
                 SymbolGlyph($r('sys.symbol.folder_fill')).fontSize(18).fontColor([Theme.text()])
               }.border({ width: 1, color: Theme.controlBorder() }).width(40).height(40).borderRadius(20)
-                .systemMaterial(Theme.material()).backgroundColor(Theme.glass()).backgroundBlurStyle(BlurStyle.Thin)
+                // r823 去每行 glassEffect 模糊（已完成页行内无此钮故顺滑）：
+                // 改与类型砖同款实底，观感不变、滚动少一层 blur 合成
+                .backgroundColor(Theme.isDark() ? '#262629' : '#E9E9EB')
                 .onClick(() => {
                   // r751：文件夹钮定位所在目录（原误打开文件本身）
                   this.openFolderOf(file);
@@ -2093,7 +2195,7 @@ export struct FileListView {
         // 同款写法），多选时传 {} 不启用
         .swipeAction(this.multiSelect ? {} : { end: { builder: () => { this.fileSwipeEndActions(file); } } })
       }, (file: ListedFile) => file.path + '|' + file.size + '|' + file.mtime + '|' + file.folderLabel + '|' +
-        (this.isSelected(file.path) ? '1' : '0') + '|' + (this.isMatched(file) ? '1' : '0'))
+        (this.isMatched(file) ? '1' : '0')) // r855 key 不带选中态，防刷选重建重影
     }.width('100%').height('100%').padding({ left: 16, right: 16, bottom: 0 }) // r807 撤 r802 多选留白：留白上渐变罩读成灰层，与首页恒 0 一致
     // r404：多选时列表底部留白 = 壳高 58 + 距底 bottomOffset + 间隙 8——
     // 本页操作条是 Stack 悬浮覆盖（非在流布局），不留白则最后一行滚不到
@@ -2147,7 +2249,7 @@ export struct FileListView {
     }.width('100%').height('100%')
     }.width('100%').layoutWeight(1)
     .onRefreshing(() => {
-      this.refresh().then(() => {
+      this.refresh(true).then(() => { // r831 下拉刷新强制真扫（原命中缓存等于没刷）
         this.pulling = false;
       }).catch(() => {
         this.pulling = false;
@@ -2172,44 +2274,10 @@ export struct FileListView {
           this.filterPillsRow(false)
         }
 
-        // r791 官方 Swiper 真分页（5 档独立内容、系统裁剪吸附）
-        Swiper(this.segSwiper) {
-          Column() {
-            this.filePane(FileListView.filterKeyAt(0), this.currentScroller(),
-              FileListView.filterIndexOf(this.filter) === 0);
-          }.width('100%').height('100%').backgroundColor(Theme.background())
-          Column() {
-            this.filePane(FileListView.filterKeyAt(1), this.segScrollers[1],
-              FileListView.filterIndexOf(this.filter) === 1);
-          }.width('100%').height('100%').backgroundColor(Theme.background())
-          Column() {
-            this.filePane(FileListView.filterKeyAt(2), this.segScrollers[2],
-              FileListView.filterIndexOf(this.filter) === 2);
-          }.width('100%').height('100%').backgroundColor(Theme.background())
-          Column() {
-            this.filePane(FileListView.filterKeyAt(3), this.segScrollers[3],
-              FileListView.filterIndexOf(this.filter) === 3);
-          }.width('100%').height('100%').backgroundColor(Theme.background())
-          Column() {
-            this.filePane(FileListView.filterKeyAt(4), this.segScrollers[4],
-              FileListView.filterIndexOf(this.filter) === 4);
-          }.width('100%').height('100%').backgroundColor(Theme.background())
-        }
-        .index(FileListView.filterIndexOf(this.filter))
-        .loop(false).indicator(false).duration(0)
-        .disableSwipe(true) // r801 e6之前：内容不滑动切页，点按分段切换
-        .width('100%').layoutWeight(1)
-        .onChange((index: number) => { this.applyFilterIndex(index); })
-        .onGestureSwipe((index: number, event: SwiperAnimationEvent) => {
-          this.onSegGestureSwipe(event);
-        })
-        .onAnimationEnd(() => { this.onSegSwiperSettled(); })
-        .onAreaChange((oldArea: Area, newArea: Area) => {
-          const w: number = typeof newArea.width === 'number' ? newArea.width : 0;
-          if (w > 0 && Math.abs(w - this.segPageW) > 0.5) {
-            this.segPageW = w;
-          }
-        })
+        // r823 单列表：只挂当前档一页（原 Swiper 5 页全挂载是滑动卡顿主因）
+        Column() {
+          this.filePane(this.filter, this.paneScroller(), true);
+        }.width('100%').layoutWeight(1).backgroundColor(Theme.background())
 
       }.width('100%').height('100%')
 

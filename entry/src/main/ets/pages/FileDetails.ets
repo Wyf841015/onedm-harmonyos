@@ -65,7 +65,7 @@ export struct FileDetails {
           SymbolGlyph($r('sys.symbol.trash')).fontSize(18)
             .fontColor([this.selectedPaths.length > 0 ? Color.Red : Theme.muted()])
         }.border({ width: 1, color: Theme.controlBorder() }).width(40).height(40).borderRadius(20)
-        .systemMaterial(Theme.material()).backgroundColor(Theme.glass()).backgroundBlurStyle(BlurStyle.Thin)
+        /* r819 内容区假挂载删，统一玻璃回落 */.backgroundColor(Theme.glass()).backgroundEffect(Theme.glassEffect())
         .enabled(this.selectedPaths.length > 0)
         .opacity(this.selectedPaths.length > 0 ? 1 : 0.5)
         .onClick(() => {
@@ -74,7 +74,7 @@ export struct FileDetails {
         if (this.multiSelect) {
           Button(this.allSelected ? '取消全选' : '全选').border({ width: 1, color: Theme.controlBorder() }).padding({ left: 18, right: 18 }).height(40)
             .borderRadius(20).fontSize(13)
-            .systemMaterial(Theme.material()).backgroundColor(Theme.glass()).fontColor(Theme.text()).backgroundBlurStyle(BlurStyle.Thin)
+            /* r819 内容区假挂载删，统一玻璃回落 */.backgroundColor(Theme.glass()).fontColor(Theme.text()).backgroundEffect(Theme.glassEffect())
             .onClick(() => {
               this.selectAllSignal++;
             })
@@ -84,7 +84,7 @@ export struct FileDetails {
         } else {
           Button('多选').border({ width: 1, color: Theme.controlBorder() }).padding({ left: 18, right: 18 }).height(40)
             .borderRadius(20).fontSize(13)
-            .systemMaterial(Theme.material()).backgroundColor(Theme.glass()).fontColor(Theme.text()).backgroundBlurStyle(BlurStyle.Thin)
+            /* r819 内容区假挂载删，统一玻璃回落 */.backgroundColor(Theme.glass()).fontColor(Theme.text()).backgroundEffect(Theme.glassEffect())
             .onClick(() => {
               this.multiSelect = true;
               this.allSelected = false;

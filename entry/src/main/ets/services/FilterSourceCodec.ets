@@ -17,6 +17,11 @@ export class ParsedFilterSource {
   domainsDerivable: boolean = true;
   rules: string[] = [];
   cosmetic: string[] = [];
+  /** r868：跨线程回传改整串（\n 连接），避免 20 万条字符串逐条反序列化占主线程出 67ms 峰值；
+   * 主线程分片扫描拆回数组。worker 只填这三串、数组留空。 */
+  rulesText: string = '';
+  domainsText: string = '';
+  cosmeticText: string = '';
 }
 
 /** 解析结果：失败不抛错，err 带原因、sources 为空 */
@@ -101,10 +106,14 @@ export function parseFilterSourcesText(text: string): FilterSourceParseResult {
       s.enabled = o.enabled ?? true;
       s.lastUpdated = o.lastUpdated ?? 0;
       s.ruleCount = o.ruleCount ?? 0;
-      s.domains = domains.length > 0 ? domains : derived;
+      s.domains = [];
       s.domainsDerivable = domainsDerivable;
-      s.rules = rules;
-      s.cosmetic = o.cosmetic === undefined ? [] : checkStrings(o.cosmetic);
+      // r868：domains 在 worker 内已派生好，整串回传，主线程不再重派生
+      s.domainsText = (domainsDerivable ? derived : domains).join('\n');
+      s.rules = [];
+      s.rulesText = rules.join('\n');
+      s.cosmetic = [];
+      s.cosmeticText = (o.cosmetic === undefined ? [] : checkStrings(o.cosmetic)).join('\n');
       sources.push(s);
     }
     result.ok = true;

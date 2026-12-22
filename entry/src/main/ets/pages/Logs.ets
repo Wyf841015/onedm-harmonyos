@@ -24,6 +24,8 @@ const LOG_RENDER_CAP: number = 300;
 @Component
 export struct Logs {
   @State logs: LogEntry[] = [];
+  /** r848：进页转场期间只渲染 40 条，转场完再扩到全量，免首帧堵转场 */
+  private renderCap: number = 40;
   /** r537：缓冲总条数（计数行显示这个，渲染列表只是它的最近一段） */
   @State totalCount: number = 0;
   @State autoRefresh: boolean = true;
@@ -42,6 +44,10 @@ export struct Logs {
     // 这里再兜一次，防止某些启动路径没走 onCreate）
     CrashRecorder.loadIntoMemory();
     this.refresh();
+    setTimeout(() => {
+      this.renderCap = LOG_RENDER_CAP;
+      this.refresh();
+    }, 450);
     // Batch 优化第一轮：自动刷新关着就不起表（旧口径表照转、每拍
     // 只查标志空转唤醒，Batch 0 实测后台段仍在唤醒）
     if (this.autoRefresh) {
@@ -76,7 +82,7 @@ export struct Logs {
     const list: LogEntry[] = getRecentLogs();
     this.totalCount = list.length;
     // 新的在最上面，方便一眼看到刚发生的事；r537：渲染只留最近一段
-    this.logs = list.slice().reverse().slice(0, LOG_RENDER_CAP);
+    this.logs = list.slice().reverse().slice(0, this.renderCap);
   }
 
   private copyAll(): void {
@@ -190,6 +196,7 @@ export struct Logs {
   @Builder
   private logsCountRow(inList: boolean) {
     Row({ space: 8 }) {
+      Text('日志操作').fontSize(16).fontWeight(FontWeight.Bold).fontColor(Theme.text()) // r873
       Blank()
       Text(`${this.totalCount} 条`).fontSize(12).fontColor(Theme.muted())
     }.width('100%').padding({ left: inList ? 0 : 16, right: inList ? 0 : 16, top: 12, bottom: 8 })
@@ -203,14 +210,14 @@ export struct Logs {
         .enabled(!this.exporting)
         .onClick(() => {
           this.exportLogs();
-        }).systemMaterial(Theme.material()).backgroundColor(Theme.glass()).fontColor(Theme.text()).backgroundBlurStyle(BlurStyle.Thin)
+        })/* r819 内容区假挂载删，统一玻璃回落 */.backgroundColor(Theme.glass()).fontColor(Theme.text()) /* r859 去实时模糊，保留半透明玻璃色 */
       Button('打开导出文件').border({ width: 1, color: Theme.controlBorder() }).padding({ left: 8, right: 8 }).height(40).borderRadius(20).fontSize(13).layoutWeight(1)
         .enabled(this.exportPath.length > 0)
         .onClick(() => {
           if (this.exportPath.length > 0) {
             NavStore.push('TextViewer', { filePath: this.exportPath });
           }
-        }).systemMaterial(Theme.material()).backgroundColor(Theme.glass()).fontColor(Theme.text()).backgroundBlurStyle(BlurStyle.Thin)
+        })/* r819 内容区假挂载删，统一玻璃回落 */.backgroundColor(Theme.glass()).fontColor(Theme.text()) /* r859 去实时模糊，保留半透明玻璃色 */
       Button(this.autoRefresh ? '自动刷新：开' : '自动刷新：关').border({ width: 1, color: this.autoRefresh ? Theme.accent() : Theme.controlBorder() }).padding({ left: 8, right: 8 }).height(40).fontSize(13).layoutWeight(1)
         .onClick(() => {
           this.autoRefresh = !this.autoRefresh;
@@ -221,7 +228,7 @@ export struct Logs {
             this.stopTimer();
           }
           this.refresh(true);
-        }).systemMaterial(Theme.material()).backgroundColor(Theme.glass()).fontColor(this.autoRefresh ? Theme.accent() : Theme.muted()).backgroundBlurStyle(BlurStyle.Thin)}.padding({ left: inList ? 0 : 16, right: inList ? 0 : 16, bottom: 6 })
+        })/* r819 内容区假挂载删，统一玻璃回落 */.backgroundColor(Theme.glass()).fontColor(this.autoRefresh ? Theme.accent() : Theme.muted()) /* r859 去实时模糊，保留半透明玻璃色 */}.padding({ left: inList ? 0 : 16, right: inList ? 0 : 16, bottom: 6 })
   }
 
   /** r424：复制/清空按钮行（抽出理由同 logsCountRow） */
@@ -230,14 +237,14 @@ export struct Logs {
     Row({ space: 8 }) {
       Button('复制全部').border({ width: 1, color: Theme.controlBorder() }).padding({ left: 18, right: 18 }).height(40).borderRadius(20).fontSize(14).onClick(() => {
         this.copyAll();
-      }).systemMaterial(Theme.material()).backgroundColor(Theme.glass()).fontColor(Theme.text()).backgroundBlurStyle(BlurStyle.Thin)
+      })/* r819 内容区假挂载删，统一玻璃回落 */.backgroundColor(Theme.glass()).fontColor(Theme.text()) /* r859 去实时模糊，保留半透明玻璃色 */
       Button('清空').border({ width: 1, color: Theme.controlBorder() }).padding({ left: 18, right: 18 }).height(40).borderRadius(20).fontSize(14).onClick(() => {
         clearLogs();
         // 崩溃记录文件也清掉，否则下次启动又会把旧的倒进来看起来没清干净
         CrashRecorder.clearFile();
         this.refresh(true);
         promptAction.showToast({ message: '已清空' });
-      }).systemMaterial(Theme.material()).backgroundColor(Theme.glass()).fontColor(Theme.text()).backgroundBlurStyle(BlurStyle.Thin)
+      })/* r819 内容区假挂载删，统一玻璃回落 */.backgroundColor(Theme.glass()).fontColor(Theme.text()) /* r859 去实时模糊，保留半透明玻璃色 */
     }.padding({ left: inList ? 0 : 16, right: inList ? 0 : 16, bottom: 8 })
   }
 
@@ -297,6 +304,9 @@ export struct Logs {
               this.logsExportPathRow(true)
             }
           }
+          ListItem() {
+            Text('日志内容').fontSize(16).fontWeight(FontWeight.Bold).fontColor(Theme.text()).padding({ top: 8, bottom: 4 })
+          }
           ForEach(this.logs, (e: LogEntry) => {
             ListItem() {
               Text(`${e.time} ${e.level} ${e.msg}`)
@@ -333,6 +343,6 @@ export struct Logs {
     .width('100%')
     .height('100%')
     .backgroundColor(Theme.background())
-    .padding({ bottom: Immersive.navBarHeightVp + 24 })
+    .padding({ bottom: 8 }) // r864 去底部灰色遮挡带
   }
 }

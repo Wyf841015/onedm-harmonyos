@@ -19,8 +19,7 @@ export struct FileThumbnail {
   @Prop thumbWidth: number = 56;
   @Prop thumbHeight: number = 56;
   @Prop radius: number = 12;
-  @Prop symbol: Resource = $r('sys.symbol.video_fill');
-  @Prop symbolSize: number = 32;
+  @Prop icon: Resource = $r('app.media.file_video'); // r875 新文件图标
   @State pixel: image.PixelMap | null = null;
   /** 当前绑定的缓存 key，异步回来时核对防列表复用串图 */
   private boundKey: string = '';
@@ -99,19 +98,17 @@ export struct FileThumbnail {
           .objectFit(ImageFit.Cover)
           .borderRadius(this.radius)
       } else {
-        Row() {
-          SymbolGlyph(this.symbol)
-            .fontSize(this.symbolSize)
-            .fontColor(['#007AFF'])
-        }
-        .width(this.thumbWidth)
-        .height(this.thumbHeight)
-        .borderRadius(this.radius)
-        .backgroundColor(Theme.isDark() ? '#262629' : '#E9E9EB')
-        .justifyContent(FlexAlign.Center)
+        // r877 图标已裁白边，正常尺寸显示
+        Image(this.icon)
+          .width(this.thumbWidth)
+          .height(this.thumbHeight)
+          .objectFit(ImageFit.Cover)
       }
     }
     .width(this.thumbWidth)
     .height(this.thumbHeight)
+    .borderRadius(this.radius)
+    .clip(true)
+    .alignContent(Alignment.Center)
   }
 }

@@ -23,6 +23,7 @@ type HistorySort = 'date_desc' | 'date_asc' | 'title_desc' | 'title_asc';
 export struct History {
   @State entries: HistoryEntry[] = [];
   @State keyword: string = '';
+  @State searchToggleOn: boolean = false; // r825 Toggle 真材质宿主
   @State sortMode: HistorySort = 'date_desc';
   /** 显示上限：100/500/1000/0=全部 */
   @State limit: number = 100;
@@ -146,14 +147,21 @@ export struct History {
           await HistoryStore.getInstance().clear();
           await this.reload();
           promptAction.showToast({ message: '历史已清空' });
-        }).systemMaterial(Theme.material()).backgroundColor(Theme.glass()).fontColor(Theme.text()).backgroundBlurStyle(BlurStyle.Thin)}.padding({ left: 16, right: 16, top: 12, bottom: 12 }).width('100%')
+        })/* r819 内容区假挂载删，统一玻璃回落 */.backgroundColor(Theme.glass()).fontColor(Theme.text()).backgroundEffect(Theme.glassEffect())}.padding({ left: 16, right: 16, top: 12, bottom: 12 }).width('100%')
 
-      TextInput({ placeholder: '搜索历史', text: this.keyword })
-        .onChange((v: string) => {
-          this.keyword = v;
-          this.reload();
-        })
-        .margin({ left: 16, right: 16, bottom: 8 })
+      Toggle({ type: ToggleType.Button, isOn: $$this.searchToggleOn }) {
+        TextInput({ placeholder: '搜索历史', text: this.keyword }).height(40).width('100%')
+          .backgroundColor(Color.Transparent).border({ width: 0 })
+          .fontColor(Theme.text()).placeholderColor(Theme.muted())
+          .onChange((v: string) => {
+            this.keyword = v;
+            this.reload();
+          })
+      }.height(40).borderRadius(20).margin({ left: 16, right: 16, bottom: 8 })
+      .selectedColor(Color.Transparent).backgroundColor(Color.Transparent)
+      .systemMaterial(Theme.barMaterial())
+      .onChange(() => { this.searchToggleOn = false; })
+      .priorityGesture(PanGesture({ fingers: 1, direction: PanDirection.Horizontal, distance: 12 }))
 
       this.buildHistoryContent(this.visibleEntries())
     }.padding({ top: Immersive.statusBarHeightVp, bottom: Immersive.navBarHeightVp }).width('100%').height('100%').backgroundColor(Theme.background())

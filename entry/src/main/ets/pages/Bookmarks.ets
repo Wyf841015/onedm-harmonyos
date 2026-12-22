@@ -38,6 +38,7 @@ export struct Bookmarks {
   @State editFolder: string = '';
   @State newFolderName: string = '';
   @State keyword: string = '';
+  @State searchToggleOn: boolean = false; // r825 Toggle 真材质宿主
 
   async aboutToAppear(): Promise<void> {
     await this.reload();
@@ -163,15 +164,22 @@ export struct Bookmarks {
           promptAction.showToast({
             message: failed > 0 ? `书签删除成功 ${done} 条，失败 ${failed} 条` : '书签已清空'
           });
-        }).systemMaterial(Theme.material()).backgroundColor(Theme.glass()).fontColor(Theme.text()).backgroundBlurStyle(BlurStyle.Thin)
+        })/* r819 内容区假挂载删，统一玻璃回落 */.backgroundColor(Theme.glass()).fontColor(Theme.text()).backgroundEffect(Theme.glassEffect())
       }.padding({ left: 16, right: 16, top: 12, bottom: 12 }).width('100%')
 
       // r309：搜索框（与历史页同款，输入即实时过滤）
-      TextInput({ placeholder: '搜索书签', text: this.keyword })
-        .onChange((v: string) => {
-          this.keyword = v;
-        })
-        .margin({ left: 16, right: 16, bottom: 8 })
+      Toggle({ type: ToggleType.Button, isOn: $$this.searchToggleOn }) {
+        TextInput({ placeholder: '搜索书签', text: this.keyword }).height(40).width('100%')
+          .backgroundColor(Color.Transparent).border({ width: 0 })
+          .fontColor(Theme.text()).placeholderColor(Theme.muted())
+          .onChange((v: string) => {
+            this.keyword = v;
+          })
+      }.height(40).borderRadius(20).margin({ left: 16, right: 16, bottom: 8 })
+      .selectedColor(Color.Transparent).backgroundColor(Color.Transparent)
+      .systemMaterial(Theme.barMaterial())
+      .onChange(() => { this.searchToggleOn = false; })
+      .priorityGesture(PanGesture({ fingers: 1, direction: PanDirection.Horizontal, distance: 12 }))
 
       // 书签列表（r310：HdsListItem，与历史页同构——卡片内容走 bookmarkCard，
       // 左滑走 bookmarkSwipeOptions，原行内打开/编辑/删除按钮行已删）
@@ -200,11 +208,11 @@ export struct Bookmarks {
             Text(item.name).fontSize(14).fontColor(Theme.text()).layoutWeight(1)
             Button('在浏览器运行').border({ width: 1, color: Theme.controlBorder() }).padding({ left: 18, right: 18 }).onClick(() => {
               NavStore.push('BrowserLite', { bookmarklet: item.script });
-            }).systemMaterial(Theme.material()).backgroundColor(Theme.glass()).fontColor(Theme.text()).backgroundBlurStyle(BlurStyle.Thin)
+            })/* r819 内容区假挂载删，统一玻璃回落 */.backgroundColor(Theme.glass()).fontColor(Theme.text()).backgroundEffect(Theme.glassEffect())
         Button('删除').border({ width: 1, color: Theme.controlBorder() }).padding({ left: 18, right: 18 }).onClick(async () => {
               await BookmarkStore.getInstance().removeBookmarklet(item.name);
               await this.reload();
-            }).systemMaterial(Theme.material()).backgroundColor(Theme.glass()).fontColor(Theme.text()).backgroundBlurStyle(BlurStyle.Thin)}.padding({ left: 16, right: 16, bottom: 8 })
+            })/* r819 内容区假挂载删，统一玻璃回落 */.backgroundColor(Theme.glass()).fontColor(Theme.text()).backgroundEffect(Theme.glassEffect())}.padding({ left: 16, right: 16, bottom: 8 })
         })
       }
 
@@ -221,21 +229,21 @@ export struct Bookmarks {
           })
         Column({ space: 12 }) {
           Text('编辑书签').fontSize(18).fontWeight(FontWeight.Bold).fontColor(Theme.text()).width('100%').textAlign(TextAlign.Start)
-          TextInput({ placeholder: '标题', text: this.editTitle })
+          TextInput({ placeholder: '标题', text: this.editTitle }).backgroundColor(Theme.inputBg())
             .onChange((v: string) => {
               this.editTitle = v;
             })
-          TextInput({ placeholder: '地址', text: this.editUrl })
+          TextInput({ placeholder: '地址', text: this.editUrl }).backgroundColor(Theme.inputBg())
             .onChange((v: string) => {
               this.editUrl = v;
             })
-          TextInput({ placeholder: '文件夹（空 = 默认）', text: this.editFolder })
+          TextInput({ placeholder: '文件夹（空 = 默认）', text: this.editFolder }).backgroundColor(Theme.inputBg())
             .onChange((v: string) => {
               this.editFolder = v;
             })
           Row({ space: 8 }) {
             Button('保存').border({ width: 1, color: Theme.controlBorder() }).padding({ left: 18, right: 18 }).height(40).fontSize(15)
-              .backgroundColor('rgba(128, 128, 128, 0.18)').fontColor($r('sys.color.font_primary')).borderRadius(20)
+              .backgroundColor(Theme.glass()).fontColor($r('sys.color.font_primary')).borderRadius(20)
               .onClick(async () => {
               if (this.editing) {
                 await BookmarkStore.getInstance().update(
@@ -243,12 +251,12 @@ export struct Bookmarks {
               }
               this.showEdit = false;
               await this.reload();
-            }).systemMaterial(Theme.material())
+            })/* r819 内容区假挂载删，统一玻璃回落 */
           }
         }.padding(16).backgroundColor(Theme.glass())
       .border({ width: 0.8, color: Theme.glassBorder() })
       .shadow({ radius: 32, color: 'rgba(0, 0, 0, 0.22)', offsetY: 12 })
-      .borderRadius(24).clip(true).width('92%').systemMaterial(Theme.material())
+      .borderRadius(24).clip(true).width('92%')/* r819 内容区假挂载删，统一玻璃回落 */
       }.width('100%').height('100%')
     }
     }.width('100%').height('100%')

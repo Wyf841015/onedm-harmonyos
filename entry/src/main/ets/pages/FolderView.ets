@@ -237,48 +237,35 @@ export struct FolderView {
   }
 
   @Builder
-  kindTile(symbol: Resource) {
+  kindTile(icon: Resource) {
+    Stack() {
+      Image(icon).width(56).height(56).objectFit(ImageFit.Cover)
+    }.width(56).height(56).borderRadius(12).clip(true).alignContent(Alignment.Center)
+  }
+
+  @Builder
+  folderTile() {
     Stack() {
       Row() {
-        SymbolGlyph(symbol)
-          .fontSize(32)
-          .fontColor(['#007AFF'])
-      }
-      .width(56)
-      .height(56)
-      .borderRadius(12)
-      .backgroundColor(Theme.isDark() ? '#262629' : '#E9E9EB')
-      .justifyContent(FlexAlign.Center)
-    }
-    .width(56)
-    .height(56)
+        SymbolGlyph($r('sys.symbol.folder_fill')).fontSize(32).fontColor(['#007AFF'])
+      }.width(56).height(56).borderRadius(12)
+        .backgroundColor(Theme.isDark() ? '#262629' : '#E9E9EB')
+        .justifyContent(FlexAlign.Center)
+    }.width(56).height(56)
   }
 
   @Builder
   entryIcon(entry: FolderEntry) {
     if (entry.isDirectory) {
-      this.kindTile($r('sys.symbol.folder_fill'))
+      this.folderTile()
     } else if (entry.kind === FileKind.PHOTO) {
-      this.kindTile($r('sys.symbol.picture_fill'))
+      this.kindTile($r('app.media.file_image'))
     } else if (entry.kind === FileKind.VIDEO) {
-      this.kindTile($r('sys.symbol.video_fill'))
+      this.kindTile($r('app.media.file_video'))
     } else if (entry.kind === FileKind.AUDIO) {
-      this.kindTile($r('sys.symbol.music_note_list'))
+      this.kindTile($r('app.media.file_audio'))
     } else {
-      Stack() {
-        Row() {
-          SymbolGlyph(MediaHelper.fileTileSymbol(entry.name))
-            .fontSize(28)
-            .fontColor(['#007AFF'])
-        }
-        .width(56)
-        .height(56)
-        .borderRadius(12)
-        .backgroundColor(Theme.isDark() ? '#262629' : '#E9E9EB')
-        .justifyContent(FlexAlign.Center)
-      }
-      .width(56)
-      .height(56)
+      this.kindTile(MediaHelper.fileTileIcon(entry.name)) // r875
     }
   }
 

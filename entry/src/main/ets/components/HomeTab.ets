@@ -12,6 +12,8 @@ import promptAction from '@ohos.promptAction';
 import pasteboard from '@ohos.pasteboard';
 import window from '@ohos.window';
 import display from '@ohos.display';
+import displaySync from '@ohos.graphics.displaySync';
+import { FrameProbe } from '../utils/FrameProbe';
 import motion from '@ohos.multimodalAwareness.motion';
 import common from '@ohos.app.ability.common';
 import fs from '@ohos.file.fs';
@@ -51,7 +53,7 @@ import { calcMenuWidth } from '../utils/MenuWidth';
 import { NewDownloadDialog, DeleteConfirmDialog, ShareParseDialog, ShareResultDialog, SpeedLimitDialog, MirrorUrlDialog, QualitySelectDialog, ShareParsePanel } from '../components/TaskDialogs';
 import { FileThumbnail } from '../components/FileThumbnail';
 import { ThumbKind } from '../services/ThumbnailService';
-import { GlassDialog } from '../components/GlassDialog';
+import { GlassDialog, GlassConfirmDialog } from '../components/GlassDialog';
 import { uiMaterial, ComponentContent } from '@kit.ArkUI';
 
 /** 备用源弹窗控制器引用（闭包里比对当前控制器是否仍是自己开的那个） */
@@ -255,17 +257,23 @@ export struct HomeTab {
   /** 593修复(3611)：选中集 Set 缓存（引用未变复用），卡面 includes 改 O(1) has */
   private selectedTaskIdsCacheRef: string[] | null = null;
   private selectedTaskIdsCache: Set<string> = new Set<string>();
-  /** r447：滑动多选会话态（多选态下在列表上纵向拖动连续选/取消，照参考
-   * 文件管理器；驱动见 List 上的 PanGesture 与 dragSel* 方法）——active：
-   * 本次拖动是否在行上起手（起手不在行上整段惰性）；select：方向由起手
-   * 行定（未选→全程选、已选→全程取消）；startId：起手行（收尾守卫用）；
-   * lastY：上次事件的全局 Y（与本次 Y 构成区段扫掠，防快速拖动跳行）；
-   * visited：本次拖动已处理过的行（回拖不重复应用） */
+  /** r832：滑动多选会话态（系统文件管理同款，用户 2026-12-21 定版）——
+   * 只有右侧勾选列条带（dragSelStrip，右缘 64vp）负责刷选，列表主体
+   * 上下滑永远是原生滚动。active：本次拖动是否已起手；select：方向由
+   * 起手行定（未选→整段选、已选→整段取消）；startId/anchorIdx：起手
+   * 行即锚点（startId 兼收尾守卫）；base：拖选开始前的选中集快照——
+   * 每次应用都以 base 为底、只把锚点到当前手指行之间的范围设为目标
+   * 状态，往回滑退出范围的行自动恢复拖前状态，不重复翻转 */
   private dragSelActive: boolean = false;
   private dragSelSelect: boolean = true;
   private dragSelStartId: string = '';
-  private dragSelLastY: number = 0;
-  private dragSelVisited: Set<string> = new Set<string>();
+  private dragSelAnchorIdx: number = -1;
+  private dragSelBase: string[] = [];
+  // r859 刷选增量：base 集 + 上次已应用范围
+  private dragSelBaseSet: Set<string> = new Set<string>();
+  private dragSelLastLo: number = -1;
+  private dragSelLastHi: number = -1;
+  private dragSelLastAnchor: number = -1;
   /** r447：滑动多选收尾时记下的起手行 click 守卫——若框架在手势收尾后
    * 仍把这次触摸的 click 派给起手行卡片，onClick 命中守卫即跳过一次
    * （否则刚应用的方向会被点按切换翻回去）；守卫由下一次 List 触摸
@@ -273,15 +281,15 @@ export struct HomeTab {
   private dragSelClickGuard: string = '';
   /** r448：滑动多选边缘自动滚动会话态——fingerY：最近一次手势事件的
    * 手指全局 Y（手指停在边缘区时手势事件停发，定时器靠它判定方向与
-   * 步长）；lastIdx：最近应用行在当前可见序中的下标（自动滚动时内容
-   * 在静止手指下移动，靠下标区间补齐被位移带过的行）；listTop /
+   * 步长）；listTop /
    * listBottom：List 本体全局纵区段（List.onAreaChange 实测，0 = 未知、
    * 自动滚动不启用）；autoTimer：边缘滚动定时器 id（-1 = 未跑） */
   private dragSelFingerY: number = 0;
-  private dragSelLastIdx: number = -1;
   private dragSelListTop: number = 0;
   private dragSelListBottom: number = 0;
-  private dragSelAutoTimer: number = -1;
+  private dragSelAutoDs: displaySync.DisplaySync | null = null; // r859 按帧驱动
+  private dragSelAutoLastTs: number = 0;
+  private dragSelAutoStuckSince: number = 0;
   /** r448：边缘自动滚动到头检测——autoPrevOffset：上一 tick 滚动前
    * 的列表偏移；autoStuckArm：已发过至少一次滚动（下一 tick 若偏移
    * 纹丝不动即判定到头停表） */
@@ -326,6 +334,7 @@ export struct HomeTab {
   private fabMaterialSupported: boolean = uiMaterial.isImmersiveMaterialSupported();
   private fabMaterialLight: uiMaterial.ImmersiveMaterial | undefined = undefined;
   private fabMaterialDark: uiMaterial.ImmersiveMaterial | undefined = undefined;
+  private fabMaterialStrength: string = ''; // r825 厚度变化时失效 FAB 材质缓存
   private holdingHandListener: (status: motion.HoldingHandStatus) => void = (status: motion.HoldingHandStatus): void => {
     if (status === motion.HoldingHandStatus.LEFT_HAND_HELD) {
       this.setFabSide(true);
@@ -344,11 +353,16 @@ export struct HomeTab {
     if (!this.fabMaterialSupported) {
       return undefined;
     }
+    if (this.fabMaterialStrength !== Theme.materialStrength()) {
+      this.fabMaterialStrength = Theme.materialStrength();
+      this.fabMaterialLight = undefined;
+      this.fabMaterialDark = undefined;
+    }
     if (this.themeTick >= 0 && Theme.isDark()) {
       if (this.fabMaterialDark === undefined) {
         this.fabMaterialDark = new uiMaterial.ImmersiveMaterial({
-          style: uiMaterial.ImmersiveStyle.THIN,
-          materialColor: '#007AFF',
+          style: Theme.styleOf(Theme.materialStrength()), // r825 档位同底栏，仅保留蓝色身份赋色
+          materialColor: '#CC007AFF', // r818 FAB 80% 蓝保身份色又透材质
           colorInvert: true,
           interactive: true,
           lightEffect: { color: '#FFFFFF' }
@@ -359,7 +373,7 @@ export struct HomeTab {
     if (this.fabMaterialLight === undefined) {
       this.fabMaterialLight = new uiMaterial.ImmersiveMaterial({
         style: uiMaterial.ImmersiveStyle.THIN,
-        materialColor: '#007AFF',
+        materialColor: '#CC007AFF', // r818 FAB 80% 蓝保身份色又透材质
         colorInvert: true,
         interactive: true,
         lightEffect: { color: '#007AFF' }
@@ -588,6 +602,7 @@ export struct HomeTab {
   private fabStackWidthMeasured: boolean = false;
   private taskMenuGeneration: number = 0;
   private deleteConfirmController: CustomDialogController | null = null;
+  private browseConfirmController: CustomDialogController | null = null; // r824 浏览位置确认（真材质，替系统实底窗）
 
   /** r291：多选状态变化时发布到 AppStorage（MainTabs.onBackPress 据此决定返回手势先退出多选）
    * r406：操作条改弹窗承载，开/关也由本 Watch 驱动（进多选开、退多选关） */
@@ -615,10 +630,10 @@ export struct HomeTab {
       // 多选时拖动状态跨会话残留）
       this.dragSelActive = false;
       this.dragSelStartId = '';
-      this.dragSelVisited.clear();
-      // r448：退多选同时停边缘自动滚动并复位下标
+      this.dragSelAnchorIdx = -1;
+      this.dragSelBase = [];
+      // r448：退多选同时停边缘自动滚动
       this.dragSelAutoStop();
-      this.dragSelLastIdx = -1;
     }
   }
 
@@ -674,11 +689,7 @@ export struct HomeTab {
       // r485：用户点名弹窗也要带滑动光效——「现造独立实例」不变（r409 的
       // 真修复点），仅补 interactive + lightEffect 主题分色（浅蓝深白，
       // Theme.lightEffectColor）；打开处现造，取色即打开时当前主题
-      systemMaterial: new uiMaterial.ImmersiveMaterial({
-        style: uiMaterial.ImmersiveStyle.THIN,
-        interactive: true,
-        lightEffect: { color: Theme.lightEffectColor() }
-      }),
+      systemMaterial: Theme.barMaterial(), // r825 多选弹窗与底栏同一实例
       // 交互关闭请求（返回键 / 滑动等）一律转调本页既有退出路径（关多选 +
       // 清选中集，与 onHomeMultiExitSignal 同体），由多选态 Watch 统一关
       // 弹窗——不让弹窗自己关掉造成「条没了、人还停在多选态」的脱节；
@@ -861,6 +872,16 @@ export struct HomeTab {
     this.syncVisibleSelection();
   }
 
+  /** r851：新建下载后页面与分段视觉一起切到下载中（源头对齐，
+   * 不再靠分段 Watch 自愈——那会与文件页分段互相打架） */
+  private switchToDownloading(): void {
+    if (this.segment !== 'downloading') {
+      this.segment = 'downloading';
+      this.publishBarNumber('homeBarSegmentIndex', 0);
+      this.syncVisibleSelection();
+    }
+  }
+
   /** r379：引擎/主题监听的幂等挂载——先全摘再全挂，调几次都恰好一份。
    * aboutToAppear 与 onHomeShown 共用：目标页被压栈页盖住再回来时
    * aboutToDisappear 已摘监听而 aboutToAppear 不重跑，靠重挂复活。 */
@@ -889,7 +910,7 @@ export struct HomeTab {
    * 页签栏隐藏跟踪器；offset 直读 Scroller 本体（与拖选边缘自动滚动
    * 同一读法），多选态作 suppressed 传入 */
   private onBarScrollFeed(): void {
-    this.barScrollHide.feed(TabScrollers.home.currentOffset().yOffset, this.multiSelect, TabScrollers.home.isAtEnd());
+    this.barScrollHide.feed((TabScrollers.home.currentOffset()?.yOffset ?? 0), this.multiSelect, TabScrollers.home.isAtEnd());
   }
 
   /** r449：按当前侧位与实测栈宽算 FAB 平移量（栈宽未知时恒 0、不乱跳；
@@ -1062,6 +1083,7 @@ export struct HomeTab {
     this.engine.addTask(url, undefined, undefined, undefined, undefined, undefined,
       undefined, undefined, getContext(this) as common.UIAbilityContext).then((task: DownloadTaskInfo) => {
       promptAction.showToast({ message: '已开始下载' });
+      this.switchToDownloading(); // r851 源头对齐分段
       return this.engine.startTask(task.id);
     }).catch((e: Error) => {
       logWarn(`外部分享链接新建下载失败: ${e.message}`);
@@ -1886,21 +1908,6 @@ export struct HomeTab {
     }
   }
 
-  /** r447：滑动多选——把一行设到目标选中态（与点按 toggleSelectTask
-   * 同一状态字段、同一整表赋值口径，计数经 onSelectedTasksChanged
-   * Watch 发布，拖动过程中操作条计数/全选态实时刷新） */
-  private setTaskSelected(id: string, select: boolean): void {
-    const has: boolean = this.selectedTaskIds.includes(id);
-    if (select === has) {
-      return;
-    }
-    if (select) {
-      this.selectedTaskIds = [...this.selectedTaskIds, id];
-    } else {
-      this.selectedTaskIds = this.selectedTaskIds.filter((x: string) => x !== id);
-    }
-  }
-
   /** r447：滑动多选——全局 Y 命中哪一行（taskItemAreas 是 r270 起
    * ListItem.onAreaChange 实测的全局纵区段，与手势 fingerList 的
    * globalY 同为窗口坐标；按当前可见顺序查，行间 8vp 间隙与占位/
@@ -1916,28 +1923,6 @@ export struct HomeTab {
     return '';
   }
 
-  /** r447：滑动多选——把 [y0, y1] 区段扫过的每一行应用当前方向
-   * （区段扫掠：快速拖动时相邻事件的 Y 跨度可超过一行高，只取当前
-   * 点会跳行；每行经 visited 保证一次拖动只处理一次、回拖不翻转） */
-  private dragSelSweep(y0: number, y1: number): void {
-    const lo: number = Math.min(y0, y1);
-    const hi: number = Math.max(y0, y1);
-    const visible: DownloadTaskInfo[] = this.visibleTasks();
-    for (const t of visible) {
-      if (this.dragSelVisited.has(t.id)) {
-        continue;
-      }
-      const area: ItemArea | undefined = this.taskItemAreas.get(t.id);
-      if (area === undefined || area.h <= 0) {
-        continue;
-      }
-      if (area.y + area.h / 2 >= lo && area.y + area.h / 2 <= hi) { // r802 行中心扫过才选
-        this.dragSelVisited.add(t.id);
-        this.setTaskSelected(t.id, this.dragSelSelect);
-      }
-    }
-  }
-
   /** r448：滑动多选——全局 Y 命中行的可见序下标（dragSelRowAt 的
    * 下标版；自动滚动时内容在静止手指下移动，靠下标定位当前行） */
   private dragSelIndexAt(globalY: number): number {
@@ -1951,29 +1936,75 @@ export struct HomeTab {
     return -1;
   }
 
-  /** r448：滑动多选——把可见序下标 [lastIdx, hitIdx] 区间内的每一行
-   * 应用当前方向（自动滚动专用补齐：内容在静止手指下位移，单靠当前
-   * 点命中会漏掉被位移带过的行；visited 仍保证每行只处理一次） */
-  private dragSelFillTo(hitIdx: number): void {
+  /** r832：全局 Y 的最近行下标（照文件页 r831）——手指落在行间隙、
+   * 尾部最后一行下方（胶囊带）或顶缘占位区时精确命中为 -1，用最近
+   * 行作范围端点：条带内拖动恒为刷选，尾部停住靠边缘自动滚动带出
+   * 新行；条带外（列表主体/尾部空白）不经此路、原生滚动不受影响 */
+  private dragSelNearestIndexAt(globalY: number): number {
     const visible: DownloadTaskInfo[] = this.visibleTasks();
-    if (hitIdx < 0 || hitIdx >= visible.length) {
-      return;
-    }
-    if (this.dragSelLastIdx < 0) {
-      this.dragSelLastIdx = hitIdx;
-    }
-    // 593修复(1767)：列表缩短时旧下标越界——先钳制两端再补区间
-    const lastClamped: number = Math.min(Math.max(this.dragSelLastIdx, 0), visible.length - 1);
-    const lo: number = Math.min(lastClamped, hitIdx);
-    const hi: number = Math.min(Math.max(lastClamped, hitIdx), visible.length - 1);
-    for (let i = lo; i <= hi; i++) {
-      const t: DownloadTaskInfo = visible[i];
-      if (!this.dragSelVisited.has(t.id)) {
-        this.dragSelVisited.add(t.id);
-        this.setTaskSelected(t.id, this.dragSelSelect);
+    let best: number = -1;
+    for (let i = 0; i < visible.length; i++) {
+      const area: ItemArea | undefined = this.taskItemAreas.get(visible[i].id);
+      if (area === undefined || area.h <= 0) {
+        continue;
+      }
+      if (globalY >= area.y && globalY < area.y + area.h) {
+        return i;
+      }
+      if (area.y <= globalY) {
+        best = i;
+      } else if (best < 0) {
+        return i;
       }
     }
-    this.dragSelLastIdx = hitIdx;
+    return best;
+  }
+
+  /** r832：锚点范围应用（系统文件管理同款）——以拖前快照 base 为底，
+   * 只把锚点行到当前手指行之间的范围统一设为目标状态，整表一次赋值
+   * （计数经 onSelectedTasksChanged Watch 实时发布）。往回滑范围收缩，
+   * 退出范围的行因不在本次改动集内、自动恢复 base 的拖前状态；快速
+   * 拖动跨多行由范围整段覆盖，不跳行。base 中不在当前可见集的选中
+   * （另一分段/被搜索过滤）原样保留 */
+  private dragSelApplyTo(curIdx: number): void {
+    const visible: DownloadTaskInfo[] = this.visibleTasks();
+    if (curIdx < 0 || curIdx >= visible.length || visible.length === 0) {
+      return;
+    }
+    let anchor: number = visible.findIndex((t: DownloadTaskInfo) => t.id === this.dragSelStartId);
+    if (anchor < 0) {
+      anchor = Math.min(Math.max(this.dragSelAnchorIdx, 0), visible.length - 1);
+    }
+    const lo: number = Math.min(anchor, curIdx);
+    const hi: number = Math.max(anchor, curIdx);
+    if (lo === this.dragSelLastLo && hi === this.dragSelLastHi && anchor === this.dragSelLastAnchor) {
+      return; // r859 同范围不重算
+    }
+    const next: Set<string> = new Set<string>(this.selectedTaskIds);
+    if (this.dragSelLastLo >= 0) {
+      for (let i = this.dragSelLastLo; i <= this.dragSelLastHi && i < visible.length; i++) {
+        if (i < lo || i > hi) {
+          if (this.dragSelBaseSet.has(visible[i].id)) { next.add(visible[i].id); }
+          else { next.delete(visible[i].id); }
+        }
+      }
+    }
+    for (let i = lo; i <= hi; i++) {
+      if (this.dragSelSelect) { next.add(visible[i].id); } else { next.delete(visible[i].id); }
+    }
+    this.dragSelLastLo = lo; this.dragSelLastHi = hi; this.dragSelLastAnchor = anchor;
+    const out: string[] = [];
+    const seen: Set<string> = new Set<string>();
+    for (const id of this.dragSelBase) {
+      if (next.has(id) && !seen.has(id)) { seen.add(id); out.push(id); }
+    }
+    for (let i = lo; i <= hi; i++) {
+      if (next.has(visible[i].id) && !seen.has(visible[i].id)) { seen.add(visible[i].id); out.push(visible[i].id); }
+    }
+    for (const id of this.selectedTaskIds) {
+      if (next.has(id) && !seen.has(id)) { seen.add(id); out.push(id); }
+    }
+    this.selectedTaskIds = out;
   }
 
   /** r448：多选操作条栏带高（胶囊 58 + 距底，与页内宿主 bottomMargin
@@ -2003,40 +2034,48 @@ export struct HomeTab {
     return [0, 0];
   }
 
-  /** r448：停边缘自动滚动定时器（并复位到头检测） */
+  /** r859：停边缘自动滚动（DisplaySync 按帧驱动） */
   private dragSelAutoStop(): void {
-    if (this.dragSelAutoTimer >= 0) {
-      clearInterval(this.dragSelAutoTimer);
-      this.dragSelAutoTimer = -1;
+    if (this.dragSelAutoDs !== null) {
+      try { this.dragSelAutoDs.stop(); } catch (e) { }
+      this.dragSelAutoDs = null;
     }
+    this.dragSelAutoLastTs = 0;
+    this.dragSelAutoStuckSince = 0;
     this.dragSelAutoPrevOffset = 0;
     this.dragSelAutoStuckArm = false;
     this.dragSelAutoStuckCount = 0;
   }
 
-  /** r448：按当前手指 Y 启停边缘自动滚动（拖选起手/拖动事件时调用；
-   * 手指停在边缘区时手势事件停发，靠定时器接管滚动与应用） */
   private dragSelAutoUpdate(): void {
     if (!this.dragSelActive) {
       this.dragSelAutoStop();
       return;
     }
     if (this.dragSelEdge(this.dragSelFingerY)[0] !== 0) {
-      if (this.dragSelAutoTimer < 0) {
-        this.dragSelAutoTimer = setInterval(() => {
-          this.dragSelAutoTick();
-        }, 40);
+      if (this.dragSelAutoDs === null) {
+        try {
+          const ds: displaySync.DisplaySync = displaySync.create();
+          ds.setExpectedFrameRateRange({ min: 0, max: 120, expected: 120 });
+          ds.on('frame', (info: displaySync.IntervalInfo) => {
+            const ts: number = info.timestamp / 1000000;
+            const dt: number = this.dragSelAutoLastTs > 0 ? Math.min(50, ts - this.dragSelAutoLastTs) : 16;
+            this.dragSelAutoLastTs = ts;
+            this.dragSelAutoTick(dt);
+          });
+          this.dragSelAutoDs = ds;
+          ds.start();
+        } catch (e) {
+          this.dragSelAutoDs = null;
+        }
       }
     } else {
       this.dragSelAutoStop();
     }
   }
 
-  /** r448：边缘自动滚动一拍——先按当前区段表把静止手指下的行应用
-   * （含下标补齐），再滚动一步：区段表随滚动经 onAreaChange 在下一
-   * 拍前更新，一拍的滞后由下标补齐兜住；每拍步长 ≤14vp 小于一行
-   * 高，不会整行跳过。到头（偏移纹丝不动）即停表 */
-  private dragSelAutoTick(): void {
+  /** r859：按帧匀速滚动（原 40ms 步长换算速度）；到头改 150ms 时间窗判定 */
+  private dragSelAutoTick(dtMs: number): void {
     if (!this.dragSelActive || !this.multiSelect) {
       this.dragSelAutoStop();
       return;
@@ -2046,21 +2085,19 @@ export struct HomeTab {
       this.dragSelAutoStop();
       return;
     }
-    // r808：单列表恒滚 TabScrollers.home（照文件页 currentScroller
-    // 单当前列表口径，滚的正是可见列表）
-    const offset: number = TabScrollers.home.currentOffset().yOffset;
-    // r807：连续 3 拍偏移不变才判定到头停表，防单拍误停
+    const offset: number = (TabScrollers.home.currentOffset()?.yOffset ?? 0);
+    const now: number = Date.now();
     if (this.dragSelAutoStuckArm && offset === this.dragSelAutoPrevOffset) {
-      this.dragSelAutoStuckCount++;
-      if (this.dragSelAutoStuckCount >= 3) {
+      if (this.dragSelAutoStuckSince === 0) { this.dragSelAutoStuckSince = now; }
+      if (now - this.dragSelAutoStuckSince >= 150) {
         this.dragSelAutoStop();
         return;
       }
     } else {
-      this.dragSelAutoStuckCount = 0;
+      this.dragSelAutoStuckSince = 0;
     }
-    this.dragSelFillTo(this.dragSelIndexAt(this.dragSelFingerY));
-    TabScrollers.home.scrollBy(0, edge[0] * edge[1]);
+    this.dragSelApplyTo(this.dragSelNearestIndexAt(this.dragSelFingerY));
+    TabScrollers.home.scrollBy(0, edge[0] * edge[1] * dtMs / 40);
     this.dragSelAutoPrevOffset = offset;
     this.dragSelAutoStuckArm = true;
   }
@@ -2078,46 +2115,44 @@ export struct HomeTab {
     this.toggleSelectTask(id);
   }
 
-  /** r447：滑动多选起手（条带 PanGesture 识别时触发，此时手指已
-   * 移动约 5vp、与落点同行）——起手行决定整段方向并立即应用；起手
-   * 不在任何行上（间隙/占位区）则整段拖动惰性、不做任何选择 */
+  /** r832：滑动多选起手（条带 PanGesture 识别时触发，此时手指已
+   * 移动约 5vp、与落点同行）——起手行（间隙/尾部/顶缘回退最近行）
+   * 为锚点并决定整段方向，拖前选中集存快照后立即应用单行范围 */
   private dragSelBegin(globalY: number): void {
-    this.dragSelVisited.clear();
     // r448：新拖动先清上一段拖选可能残留的 click 守卫（条带触摸不
     // 经 List，List 触摸 Down 的清守卫够不着它，见 dragSelTapToggle）
     this.dragSelClickGuard = '';
     this.dragSelFingerY = globalY;
-    const id: string = this.dragSelRowAt(globalY);
+    const idx: number = this.dragSelNearestIndexAt(globalY);
+    const visible: DownloadTaskInfo[] = this.visibleTasks();
+    const id: string = idx >= 0 && idx < visible.length ? visible[idx].id : '';
     logInfo(`dragSelBegin seg=${this.segment} hit=${id.length > 0 ? id : 'none'} y=${Math.round(globalY)}`);
     if (id.length === 0) {
       this.dragSelActive = false;
-      this.dragSelLastIdx = -1;
+      this.dragSelAnchorIdx = -1;
       this.dragSelAutoStop();
       return;
     }
     this.dragSelActive = true;
     this.dragSelStartId = id;
+    this.dragSelAnchorIdx = idx;
     this.dragSelSelect = !this.selectedTaskIds.includes(id);
-    this.dragSelLastY = globalY;
-    this.dragSelLastIdx = this.dragSelIndexAt(globalY);
-    this.dragSelVisited.add(id);
-    this.setTaskSelected(id, this.dragSelSelect);
+    this.dragSelBase = this.selectedTaskIds.slice();
+    this.dragSelBaseSet = new Set<string>(this.dragSelBase);
+    this.dragSelLastLo = -1; this.dragSelLastHi = -1; this.dragSelLastAnchor = -1;
+    FrameProbe.beginSession('dragsel-home');
+    this.dragSelApplyTo(idx);
     this.dragSelAutoUpdate();
   }
 
-  /** r447：滑动多选拖动中——扫掠上次 Y 到本次 Y 的区段 */
+  /** r832：滑动多选拖动中——当前手指行作范围端点重算（往回滑收缩、
+   * 退出范围的行恢复拖前状态，见 dragSelApplyTo） */
   private dragSelMove(globalY: number): void {
     if (!this.dragSelActive) {
       return;
     }
     this.dragSelFingerY = globalY;
-    this.dragSelSweep(this.dragSelLastY, globalY);
-    this.dragSelLastY = globalY;
-    // r448：同步最近应用行下标（自动滚动下标补齐的起点）
-    const idx: number = this.dragSelIndexAt(globalY);
-    if (idx >= 0) {
-      this.dragSelLastIdx = idx;
-    }
+    this.dragSelApplyTo(this.dragSelNearestIndexAt(globalY));
     this.dragSelAutoUpdate();
   }
 
@@ -2131,8 +2166,11 @@ export struct HomeTab {
     }
     this.dragSelActive = false;
     this.dragSelStartId = '';
-    this.dragSelLastIdx = -1;
-    this.dragSelVisited.clear();
+    this.dragSelAnchorIdx = -1;
+    this.dragSelBase = [];
+    this.dragSelBaseSet = new Set<string>();
+    this.dragSelLastLo = -1; this.dragSelLastHi = -1; this.dragSelLastAnchor = -1;
+    FrameProbe.endSession('dragsel-home');
   }
 
   /** 多选是否已全选当前可见任务（可见 = 当前分段 + 搜索过滤后的列表） */
@@ -2310,7 +2348,18 @@ export struct HomeTab {
       return;
     }
     this.deleteTaskId = '__MULTI__';
-    this.deleteTaskName = `${ids.length} 个任务`;
+    // r830：确认文案按文件类型（全安装包报安装包，不出现图片/视频字样）
+    const names: string[] = [];
+    for (const id of ids) {
+      const t: DownloadTaskInfo | undefined =
+        this.tasks.find((x: DownloadTaskInfo) => x.id === id);
+      if (t) {
+        names.push(t.fileName);
+      }
+    }
+    const label: string = MediaHelper.deleteTypeLabel(names);
+    this.deleteTaskName = label === '文件' ? `${ids.length} 个任务` :
+      `${ids.length} 个${label}`;
     this.showDeleteConfirm = true;
     this.deleteConfirmController = new CustomDialogController({
       builder: DeleteConfirmDialog({
@@ -2340,6 +2389,7 @@ export struct HomeTab {
       maskColor: 'rgba(0, 0, 0, 0.22)',
       openAnimation: { duration: 0 },
       closeAnimation: { duration: 0 },
+      backgroundBlurStyle: Theme.dialogBlurStyle(), // r822 所有弹窗统一模糊背景
       systemMaterial: Theme.materialOrFallback()
     });
     this.deleteConfirmController.open();
@@ -2443,6 +2493,7 @@ export struct HomeTab {
       maskColor: 'rgba(0, 0, 0, 0.22)',
       openAnimation: { duration: 0 },
       closeAnimation: { duration: 0 },
+      backgroundBlurStyle: Theme.dialogBlurStyle(), // r822 所有弹窗统一模糊背景
       systemMaterial: Theme.materialOrFallback()
     });
     this.deleteConfirmController.open();
@@ -2478,6 +2529,7 @@ export struct HomeTab {
       maskColor: 'rgba(0, 0, 0, 0.22)',
       openAnimation: { duration: 0 },
       closeAnimation: { duration: 0 },
+      backgroundBlurStyle: Theme.dialogBlurStyle(), // r822 所有弹窗统一模糊背景
       systemMaterial: Theme.materialOrFallback()
     });
     this.deleteConfirmController.open();
@@ -2548,6 +2600,7 @@ export struct HomeTab {
       const task: DownloadTaskInfo = await this.engine.addTask(url, undefined, undefined, undefined,
         undefined, undefined, undefined, undefined, getContext(this) as common.UIAbilityContext);
       promptAction.showToast({ message: '已开始下载' });
+      this.switchToDownloading(); // r851 源头对齐分段
       this.engine.startTask(task.id).catch((e: Error) => {
         logWarn(`下载失败: ${e.message}`);
       });
@@ -2648,6 +2701,7 @@ export struct HomeTab {
       maskColor: 'rgba(0, 0, 0, 0.22)',
       openAnimation: { duration: 0 },
       closeAnimation: { duration: 0 },
+      backgroundBlurStyle: Theme.dialogBlurStyle(), // r822 所有弹窗统一模糊背景
       systemMaterial: Theme.materialOrFallback()
     });
     this.editorController.open();
@@ -2915,6 +2969,7 @@ export struct HomeTab {
         maskColor: 'rgba(0, 0, 0, 0.22)',
       openAnimation: { duration: 0 },
       closeAnimation: { duration: 0 },
+        backgroundBlurStyle: Theme.dialogBlurStyle(), // r822 所有弹窗统一模糊背景
         systemMaterial: Theme.materialOrFallback()
       });
       this.qualityController.open();
@@ -2951,6 +3006,7 @@ export struct HomeTab {
         option.bandwidth > 0 ? option.bandwidth : undefined,
         option.height > 0 ? option.height : undefined);
       promptAction.showToast({ message: '已开始下载' });
+      this.switchToDownloading(); // r851 源头对齐分段
       this.engine.startTask(task.id).catch((e: Error) => {
         logWarn(`下载失败: ${e.message}`);
       });
@@ -3566,6 +3622,7 @@ export struct HomeTab {
         undefined, isHls ? true : undefined, undefined,
         getContext(this) as common.UIAbilityContext);
       promptAction.showToast({ message: '已开始下载' });
+      this.switchToDownloading(); // r851 源头对齐分段
       this.engine.startTask(task.id).catch((e: Error) => {
         logWarn(`下载失败: ${e.message}`);
       });
@@ -3662,6 +3719,7 @@ export struct HomeTab {
       maskColor: 'rgba(0, 0, 0, 0.22)',
       openAnimation: { duration: 0 },
       closeAnimation: { duration: 0 },
+      backgroundBlurStyle: Theme.dialogBlurStyle(), // r822 所有弹窗统一模糊背景
       systemMaterial: Theme.materialOrFallback()
     });
     this.shareParseController.open();
@@ -3734,6 +3792,7 @@ export struct HomeTab {
       maskColor: 'rgba(0, 0, 0, 0.22)',
       openAnimation: { duration: 0 },
       closeAnimation: { duration: 0 },
+      backgroundBlurStyle: Theme.dialogBlurStyle(), // r822 所有弹窗统一模糊背景
       systemMaterial: Theme.materialOrFallback()
     });
     this.shareResultController.open();
@@ -3996,6 +4055,7 @@ export struct HomeTab {
       maskColor: 'rgba(0, 0, 0, 0.22)',
       openAnimation: { duration: 0 },
       closeAnimation: { duration: 0 },
+      backgroundBlurStyle: Theme.dialogBlurStyle(), // r822 所有弹窗统一模糊背景
       systemMaterial: Theme.materialOrFallback()
     });
     this.menuController.open();
@@ -4031,6 +4091,7 @@ export struct HomeTab {
       maskColor: 'rgba(0, 0, 0, 0.22)',
       openAnimation: { duration: 0 },
       closeAnimation: { duration: 0 },
+      backgroundBlurStyle: Theme.dialogBlurStyle(), // r822 所有弹窗统一模糊背景
       systemMaterial: Theme.materialOrFallback()
     });
     this.speedLimitController.open();
@@ -4072,6 +4133,7 @@ export struct HomeTab {
       maskColor: 'rgba(0, 0, 0, 0.22)',
       openAnimation: { duration: 0 },
       closeAnimation: { duration: 0 },
+      backgroundBlurStyle: Theme.dialogBlurStyle(), // r822 所有弹窗统一模糊背景
       systemMaterial: Theme.materialOrFallback()
     });
     controllerRef.current = this.mirrorController;
@@ -4258,6 +4320,7 @@ export struct HomeTab {
       maskColor: 'rgba(0, 0, 0, 0.22)',
       openAnimation: { duration: 0 },
       closeAnimation: { duration: 0 },
+      backgroundBlurStyle: Theme.dialogBlurStyle(), // r822 所有弹窗统一模糊背景
       systemMaterial: Theme.materialOrFallback()
     });
     this.moreController.open();
@@ -4322,6 +4385,7 @@ export struct HomeTab {
       maskColor: 'rgba(0, 0, 0, 0.22)',
       openAnimation: { duration: 0 },
       closeAnimation: { duration: 0 },
+      backgroundBlurStyle: Theme.dialogBlurStyle(), // r822 所有弹窗统一模糊背景
       systemMaterial: Theme.materialOrFallback()
     });
     this.addSheetController.open();
@@ -4337,7 +4401,7 @@ export struct HomeTab {
         Text('URL链接').fontSize(16).fontColor(Theme.text()).layoutWeight(1)
         SymbolGlyph($r('sys.symbol.chevron_right')).fontSize(14).fontColor([Theme.muted()])
       }.padding(16).width('100%')
-      .backgroundColor(Theme.rowBg()).borderRadius(16)
+      .backgroundColor(Theme.dialogBtnBg()).borderRadius(16) // r825 选择下载方式行半透明白，同弹窗按钮
       .onClick(() => {
         this.addSheetController?.close();
         // 先关净底表再开目标弹窗：同帧关开材质重绘叠现重影，延迟一帧收尾
@@ -4348,7 +4412,7 @@ export struct HomeTab {
         Text('M3U8链接').fontSize(16).fontColor(Theme.text()).layoutWeight(1)
         SymbolGlyph($r('sys.symbol.chevron_right')).fontSize(14).fontColor([Theme.muted()])
       }.padding(16).width('100%')
-      .backgroundColor(Theme.rowBg()).borderRadius(16)
+      .backgroundColor(Theme.dialogBtnBg()).borderRadius(16) // r825 选择下载方式行半透明白，同弹窗按钮
       .onClick(() => {
         this.addSheetController?.close();
         // 先关净底表再开目标弹窗：同帧关开材质重绘叠现重影，延迟一帧收尾
@@ -4359,7 +4423,7 @@ export struct HomeTab {
         Text('抖音/小红书/YouTube/推特').fontSize(16).fontColor(Theme.text()).layoutWeight(1)
         SymbolGlyph($r('sys.symbol.chevron_right')).fontSize(14).fontColor([Theme.muted()])
       }.padding(16).width('100%')
-      .backgroundColor(Theme.rowBg()).borderRadius(16)
+      .backgroundColor(Theme.dialogBtnBg()).borderRadius(16) // r825 选择下载方式行半透明白，同弹窗按钮
       .onClick(() => {
         this.addSheetController?.close();
         setTimeout(() => { this.openShareParse(); }, 150);
@@ -4369,7 +4433,7 @@ export struct HomeTab {
         Text('FTP下载').fontSize(16).fontColor(Theme.text()).layoutWeight(1)
         SymbolGlyph($r('sys.symbol.chevron_right')).fontSize(14).fontColor([Theme.muted()])
       }.padding(16).width('100%')
-      .backgroundColor(Theme.rowBg()).borderRadius(16)
+      .backgroundColor(Theme.dialogBtnBg()).borderRadius(16) // r825 选择下载方式行半透明白，同弹窗按钮
       .onClick(() => {
         this.addSheetController?.close();
         // 先关净底表再开目标弹窗：同帧关开材质重绘叠现重影，延迟一帧收尾
@@ -4447,20 +4511,47 @@ export struct HomeTab {
         publicPath = existing;
       } else {
         // 593修复(3380)：沙箱文件复制到公共目录前明确确认，不静默扩大可见范围
-        let confirmed: boolean = false;
-        try {
-          const dialogResult = await promptAction.showDialog({
-            title: '浏览文件位置',
-            message: '该文件保存在应用沙箱中。继续操作将复制一份文件到公共下载目录，并打开所在文件夹。是否继续？',
-            buttons: [
-              { text: '取消', color: '#808080' },
-              { text: '复制并打开', color: '#007DFF' }
-            ]
+        // r824：改真材质确认窗（系统 showDialog 实底无沉浸光感）；确认先回调置标记，关窗 onDismiss 再结算
+        const confirmed: boolean = await new Promise<boolean>((resolve: (v: boolean) => void) => {
+          let picked: boolean = false;
+          let settled: boolean = false;
+          const settle = (): void => {
+            if (!settled) {
+              settled = true;
+              resolve(picked);
+            }
+          };
+          this.browseConfirmController?.close();
+          this.browseConfirmController = new CustomDialogController({
+            builder: GlassConfirmDialog({
+              title: '浏览文件位置',
+              message: '该文件保存在应用沙箱中。继续操作将复制一份文件到公共下载目录，并打开所在文件夹。是否继续？',
+              cancelText: '取消',
+              confirmText: '复制并打开',
+              confirmColor: '#007DFF',
+              onConfirm: () => {
+                picked = true;
+              },
+              onDismiss: () => {
+                settle();
+              }
+            }),
+            alignment: DialogAlignment.Center,
+            keyboardAvoidMode: KeyboardAvoidMode.NONE,
+            openAnimation: { duration: 0 },
+            closeAnimation: { duration: 0 },
+            autoCancel: true,
+            onWillDismiss: (action: DismissDialogAction) => { if (action.reason === DismissReason.PRESS_BACK) { action.dismiss(); } },
+            customStyle: false,
+            backgroundColor: Color.Transparent,
+            cornerRadius: 24,
+            width: '92%',
+            maskColor: 'rgba(0, 0, 0, 0.22)',
+            backgroundBlurStyle: Theme.dialogBlurStyle(),
+            systemMaterial: Theme.materialOrFallback()
           });
-          confirmed = dialogResult.index === 1;
-        } catch (e) {
-          confirmed = false;
-        }
+          this.browseConfirmController.open();
+        });
         if (!confirmed) {
           return;
         }
@@ -4561,7 +4652,7 @@ export struct HomeTab {
    * 全类型映射见 MediaHelper.fileTileSymbol（音频 music_note_list、压缩包
    * doc_zipper_fill、安装包 install 等），与文件页/文件夹页同口径。
    */
-  private taskTileSymbol(task: DownloadTaskInfo): Resource {
+  private taskTileIcon(task: DownloadTaskInfo): Resource {
     // 无扩展名任务按任务类型判定：HLS/DASH 为视频；音轨阶段/纯音频
     // 画质键为音频；其余再按 URL 路径扩展名兜底（见 MediaHelper）
     let hint: string = '';
@@ -4572,7 +4663,7 @@ export struct HomeTab {
       hint = 'audio';
     }
     const name: string = task.fileName.length > 0 ? task.fileName : task.filePath;
-    return MediaHelper.fileTileSymbol(name, hint, task.url);
+    return MediaHelper.fileTileIcon(name, hint, task.url);
   }
 
   /** r348：左滑单钮（与文件页 swipeCircleButton 同形：圆钮、白色
@@ -4629,17 +4720,16 @@ export struct HomeTab {
       Row({ space: 12 }) {
         // r346：砖内图标按文件类型选（图片/视频/音频/其他，见 taskTileSymbol /
         // taskTileSymbol）——原写死 video_fill 致图片任务也顶摄像机（用户截图报障）；
-        // 砖几何（48×56、圆角 8、底色）与字号 28 不变
+        // 砖几何 r878 与文件页统一 56×56、圆角 12
         FileThumbnail({
           path: task.filePath,
           kind: MediaHelper.isVideoFile(task.fileName) ? ThumbKind.VIDEO : ThumbKind.PHOTO,
           fileSize: task.totalSize > 0 ? task.totalSize : task.downloadedSize,
           mtime: task.createdAt,
-          thumbWidth: 48,
+          thumbWidth: 56, // r878 与文件页统一56x56圆角12
           thumbHeight: 56,
-          radius: 8,
-          symbol: this.taskTileSymbol(task),
-          symbolSize: 28
+          radius: 12,
+          icon: this.taskTileIcon(task)
         })
         // 文件名 + 进度条 + 副文案
         Column({ space: 4 }) {
@@ -4715,7 +4805,7 @@ export struct HomeTab {
               SymbolGlyph($r('sys.symbol.play_fill')).fontSize(18).fontColor([Theme.text()])
             }
           }.border({ width: 1, color: Theme.controlBorder() }).width(40).height(40).borderRadius(20)
-          .systemMaterial(Theme.material()).backgroundColor(Theme.glass()).backgroundBlurStyle(BlurStyle.Thin)
+          /* r819 内容区假挂载删，统一玻璃回落 */.backgroundColor(Theme.glass())
           .onClick(() => {
             this.togglePause(task);
           })
@@ -4787,10 +4877,10 @@ export struct HomeTab {
         .fontColor(Theme.text())
       Button('下载').border({ width: 1, color: Theme.controlBorder() }).padding({ left: 18, right: 18 }).height(48).borderRadius(24).onClick(() => {
         this.downloadClipboardUrl();
-      }).backgroundColor(Theme.glass()).fontColor(Theme.text()).backgroundBlurStyle(BlurStyle.Thick)
+      }).backgroundColor(Theme.dialogBtnBg()) /* r821 弹窗按钮白底 */.fontColor(Theme.text())
       Button('忽略').border({ width: 1, color: Theme.controlBorder() }).padding({ left: 18, right: 18 }).height(48).borderRadius(24).onClick(() => {
         this.clipboardUrl = '';
-      }).backgroundColor(Theme.glass()).fontColor(Theme.text()).backgroundBlurStyle(BlurStyle.Thick)
+      }).backgroundColor(Theme.dialogBtnBg()) /* r821 弹窗按钮白底 */.fontColor(Theme.text())
     }
   }
 
@@ -4803,7 +4893,7 @@ export struct HomeTab {
   @Builder
   private dragSelStrip() {
     Column()
-      .width('100%') // r804 多选整行区域滑动选择（原右缘64太窄）
+      .width(64) // r832 收回右缘勾选列（推翻 r804 整行刷选）：主体/尾部下滑归原生滚动，照系统文件管理分区
       .height('100%')
       .backgroundColor(Color.Transparent)
       .priorityGesture(
@@ -4915,8 +5005,8 @@ if (this.loading) {
     }, (task: DownloadTaskInfo) => (task.status === TaskStatus.DOWNLOADING
       ? `${task.id}|${task.status}|${task.priority}`
       : `${task.id}|${task.status}|${task.downloadedSize}|${task.totalSize}|${task.scheduledAt}|${task.priority}|${task.errorMessage}|${task.recoveryText}`)
-      // r805 照文件页：key 带选中态与多选态，滑动选择后行重建、选择圈刷新
-      + '|' + (this.selectedTaskIds.includes(task.id) ? '1' : '0') + '|' + (this.multiSelect ? '1' : '0'))
+      // r855 key 只带多选态不带选中态，防刷选重建重影
+      + '|' + (this.multiSelect ? '1' : '0'))
   }.width('100%').height('100%').padding({ left: 16, right: 16, bottom: 0 })
   // r406：多选时列表底部留白 = 弹窗操作条壳高 58 + 距底（页签栏同式
   // max(bottomInsetVp, 28) + 8）+ 间隙 8——操作条改弹窗悬浮覆盖后
@@ -5096,19 +5186,19 @@ if (this.loading) {
             Text('“退出并停止下载”会停掉正在下载的任务再关应用；“退到后台继续下载”只把应用收到后台，下载继续跑。')
               .fontSize(13).fontColor(Theme.muted())
             Button('退出并停止下载').border({ width: 1, color: Theme.controlBorder() }).padding({ left: 18, right: 18 }).height(48).borderRadius(24).fontSize(15)
-              .backgroundColor('rgba(128, 128, 128, 0.18)').fontColor($r('sys.color.font_primary')).borderRadius(20)
+              .backgroundColor(Theme.dialogBtnBg()) /* r821 弹窗按钮白底 */.fontColor($r('sys.color.font_primary')).borderRadius(20)
               .onClick(() => {
                 this.exitApp(true);
-              }).systemMaterial(Theme.material())
+              })/* r819 内容区假挂载删，统一玻璃回落 */
             Button('退到后台继续下载').border({ width: 1, color: Theme.controlBorder() }).padding({ left: 18, right: 18 }).height(48).borderRadius(24).fontSize(15)
-              .backgroundColor('rgba(128, 128, 128, 0.18)').fontColor($r('sys.color.font_primary')).borderRadius(20)
+              .backgroundColor(Theme.dialogBtnBg()) /* r821 弹窗按钮白底 */.fontColor($r('sys.color.font_primary')).borderRadius(20)
               .onClick(() => {
                 this.exitApp(false);
-              }).systemMaterial(Theme.material())
-          }.padding(16).backgroundColor(Theme.glass())
+              })/* r819 内容区假挂载删，统一玻璃回落 */
+          }.padding(16).backgroundColor(Theme.glass()).backgroundEffect(Theme.glassEffect()) // r824 自绘浮层补模糊（内容区无真材质宿主）
           .border({ width: 0.8, color: Theme.glassBorder() })
           .shadow({ radius: 32, color: 'rgba(0, 0, 0, 0.22)', offsetY: 12 })
-          .borderRadius(24).clip(true).width('92%').systemMaterial(Theme.material())
+          .borderRadius(24).clip(true).width('92%')/* r819 内容区假挂载删，统一玻璃回落 */
         }.width('100%').height('100%')
       }
 

@@ -731,7 +731,9 @@ export class CdpPassiveSniffer {
    */
   static hasActiveSession(): boolean {
     const s: SniffSession | null = CdpPassiveSniffer.session;
-    return s !== null && !s.ended;
+    // r868：启动在途也算占用（宿主闲置挂起守卫共用本判据）
+    return (s !== null && !s.ended) ||
+      CdpPassiveSniffer.startInFlightGeneration > 0;
   }
 
   /**
