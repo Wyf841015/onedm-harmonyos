@@ -23,7 +23,6 @@ import { TabScrollers, TabBarScrollHideTracker } from '../services/TabScrollers'
 import { DownloadEngine } from '../services/DownloadEngine';
 import { StrongSniffStore } from '../services/StrongSniff';
 import { logInfo, logWarn } from '../utils/Logger';
-import { FrameProbe } from '../utils/FrameProbe';
 import { calcMenuWidth } from '../utils/MenuWidth';
 import { FrameCallback } from '@kit.ArkUI';
 
@@ -433,14 +432,12 @@ export struct Settings {
    * 从半屏叠现 */
   private onSubMenuChanged(): void { /* r863 页内切换已删，桥仅兼容清残留 */ }
 
-  /** r863：压栈重页非首屏分组转场后空闲挂载（保留 r860 分帧+探针+规则空闲触发） */
+  /** r863：压栈重页非首屏分组转场后空闲挂载（保留 r860 分帧+规则空闲触发） */
   private scheduleHeavyMount(): void {
-    FrameProbe.beginSession('settings-transition');
     const gen: number = ++this.subAnimGen;
     this.subHeavyReady = false;
     setTimeout(() => {
       if (gen !== this.subAnimGen) { return; }
-      FrameProbe.endSession('settings-transition');
       const mountHeavy = (): void => {
         if (gen === this.subAnimGen) {
           this.subHeavyReady = true;

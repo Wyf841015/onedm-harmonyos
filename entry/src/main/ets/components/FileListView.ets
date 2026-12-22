@@ -9,7 +9,6 @@ import fs from '@ohos.file.fs';
 import pasteboard from '@ohos.pasteboard';
 import display from '@ohos.display';
 import displaySync from '@ohos.graphics.displaySync';
-import { FrameProbe } from '../utils/FrameProbe';
 import common from '@ohos.app.ability.common';
 import { systemShare } from '@kit.ShareKit';
 import { filePreview } from '@kit.PreviewKit';
@@ -917,7 +916,6 @@ export struct FileListView {
     this.dragSelBase = this.selectedPaths.slice();
     this.dragSelBaseSet = new Set<string>(this.dragSelBase);
     this.dragSelLastLo = -1; this.dragSelLastHi = -1; this.dragSelLastAnchor = -1;
-    FrameProbe.beginSession('dragsel-file'); // r859 探针切片
     this.dragSelApplyTo(idx);
     this.dragSelAutoUpdate();
   }
@@ -947,7 +945,6 @@ export struct FileListView {
     this.dragSelBase = [];
     this.dragSelBaseSet = new Set<string>();
     this.dragSelLastLo = -1; this.dragSelLastHi = -1; this.dragSelLastAnchor = -1;
-    FrameProbe.endSession('dragsel-file');
   }
 
   private selectAll(): void {

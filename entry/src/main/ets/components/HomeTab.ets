@@ -13,7 +13,6 @@ import pasteboard from '@ohos.pasteboard';
 import window from '@ohos.window';
 import display from '@ohos.display';
 import displaySync from '@ohos.graphics.displaySync';
-import { FrameProbe } from '../utils/FrameProbe';
 import motion from '@ohos.multimodalAwareness.motion';
 import common from '@ohos.app.ability.common';
 import fs from '@ohos.file.fs';
@@ -2140,7 +2139,6 @@ export struct HomeTab {
     this.dragSelBase = this.selectedTaskIds.slice();
     this.dragSelBaseSet = new Set<string>(this.dragSelBase);
     this.dragSelLastLo = -1; this.dragSelLastHi = -1; this.dragSelLastAnchor = -1;
-    FrameProbe.beginSession('dragsel-home');
     this.dragSelApplyTo(idx);
     this.dragSelAutoUpdate();
   }
@@ -2170,7 +2168,6 @@ export struct HomeTab {
     this.dragSelBase = [];
     this.dragSelBaseSet = new Set<string>();
     this.dragSelLastLo = -1; this.dragSelLastHi = -1; this.dragSelLastAnchor = -1;
-    FrameProbe.endSession('dragsel-home');
   }
 
   /** 多选是否已全选当前可见任务（可见 = 当前分段 + 搜索过滤后的列表） */

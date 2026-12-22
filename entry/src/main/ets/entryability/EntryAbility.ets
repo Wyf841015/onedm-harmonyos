@@ -40,7 +40,6 @@ import { PublicDownloadDir } from '../services/PublicDownloadDir';
 import { MediaHelper } from '../services/MediaHelper';
 import { DownloadNotifier } from '../services/DownloadNotifier';
 import { logError, logInfo, logWarn, initLogger, redactUrlForLog } from '../utils/Logger';
-import { FrameProbe } from '../utils/FrameProbe';
 import { UiActivity } from '../utils/UiActivity';
 import { CrashRecorder } from '../utils/CrashRecorder';
 import { MountTrace } from '../utils/MountTrace';
@@ -412,7 +411,6 @@ export default class EntryAbility extends UIAbility {
   }
 
   onForeground(): void {
-    FrameProbe.resume(); // r859 探针回前台恢复
     UiActivity.setForeground(true);
     // 空闲规则加载在后台挂起的，回前台错峰恢复（缓存 1 秒、规则源 4 秒）
     AdBlocker.getInstance().resumeIdleCacheLoad();
@@ -440,7 +438,6 @@ export default class EntryAbility extends UIAbility {
   }
 
   onBackground(): void {
-    FrameProbe.suspend(); // r859 探针切后台停
     UiActivity.setForeground(false);
     // r515：记后台状态（同 onForeground 的 r515 注）
     WebViewFetcher.setAppForeground(false);

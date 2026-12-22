@@ -66,7 +66,6 @@ import { SymbolGlyphModifier, SegmentButton, SegmentButtonOptions, Chip, uiMater
 import { LengthMetrics } from '@ohos.arkui.node';
 import { HdsNavigation, HdsNavDestination, ScrollEffectType, BlurStrategy } from '@kit.UIDesignKit'; // r820 主底栏改 ArkUI Tabs 真材质宿主（同浏览器底栏）
 import { logInfo, redactUrlForLog } from '../utils/Logger';
-import { FrameProbe } from '../utils/FrameProbe';
 import { UiActivity } from '../utils/UiActivity'; // r866 预载避让滑动
 import { FileLister, FileKind, ListedFile } from '../utils/FileLister';
 import { ThumbnailService, ThumbKind, ThumbPrewarmItem } from '../services/ThumbnailService';
@@ -442,8 +441,6 @@ struct MainTabs {
     // themeTick 让本页的 Theme.background() 绑定重算
     Theme.onThemeChanged(this.themeListener);
     logInfo(`[启动耗时] MainTabs aboutToAppear t=${Date.now()}`);
-    FrameProbe.context = `tab=${this.selectedTab}`;
-    FrameProbe.start(); // r850 掉帧探针（临时）
     // 旁听宿主/文件预扫延后：首帧后 1.2s 挂宿主、3s 再扫下载目录+
     // 缩略图预热，避免与首帧渲染和后台 store 初始化抢主线程。
     // （此前定时器误放在 themeListener 里，靠主题通知触发。）
@@ -1459,7 +1456,6 @@ struct MainTabs {
       .scrollable(false)
       .animationDuration(0) // r821 空页签动画只增合成开销，内容可见性本就瞬切
       .onChange((index: number) => {
-        FrameProbe.context = `tab=${index}`; // r850 探针上下文
         if (index === this.lastSignalTabTarget) {
           this.lastSignalTabTarget = -1;
         } else {
