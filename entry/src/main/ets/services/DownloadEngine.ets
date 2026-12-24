@@ -42,12 +42,15 @@ import { ThumbnailService } from './ThumbnailService';
 import { MediaConverter } from './MediaConverter';
 import promptAction from '@ohos.promptAction';
 import webview from '@ohos.web.webview';
-import { HttpClient, StreamResult, StreamStopDecision, ERR_RANGE_UNSUPPORTED, ERR_SHORT_READ, ERR_REMOTE_CHANGED, ERR_WEBVIEW_UNAVAILABLE, isWebViewUnavailableError, ERR_STREAM_PAUSED, ERR_STREAM_CANCELED, ERR_STREAM_RANGE_INVALID, StreamToFileOptions } from '../utils/HttpClient';
+import { HttpClient, StreamResult, StreamStopDecision, ERR_RANGE_UNSUPPORTED, ERR_SHORT_READ, ERR_REMOTE_CHANGED, ERR_WEBVIEW_UNAVAILABLE, isWebViewUnavailableError, ERR_STREAM_PAUSED, ERR_STREAM_CANCELED, ERR_STREAM_RANGE_INVALID, StreamToFileOptions, FetchRangeHooks } from '../utils/HttpClient';
 import { WebViewFetcher } from './WebViewFetcher';
 import { guessFileName, sanitizeFileName, isM3u8ContentType, maskUrlPassword, resolveUrl, isHashLikeName, isGenericMediaName, fallbackMediaName, hostOf, originOf, formatSize } from '../utils/UrlUtils';
 import { TaskMetricsStore, MetricEvent } from './TaskMetricsStore';
 import { CapturedLinksStore } from './CapturedLinksStore';
 import { logInfo, logWarn } from '../utils/Logger';
+import { LOGIN_HINT_GENERIC, logLoginHint } from '../utils/LoginHints';
+import { readFully } from '../utils/FsIo';
+import { UiActivity } from '../utils/UiActivity';
 import { PublicDownloadDir } from './PublicDownloadDir';
 import { PikPakShare } from './PikPakShare';
 import common from '@ohos.app.ability.common';
@@ -88,6 +91,45 @@ class PikPakAdaptiveState {
   budgetLeft: number = -1;
   /** 本阶段 worker 数；=1 时 416 走刷新直链路，不算并行被拒 */
   workers: number = 1;
+}
+
+/** r887：慢速下载自适应状态（原生分段路，任务id→状态，仅本轮内存）。
+ * 持续慢速时逐级减 worker（多连接只增加射频/TLS/回调开销、总速不涨是
+ * 发烫主因之一），降后若总速明显跌落则恢复原并发并本轮不再降（说明
+ * 服务端是单连接限速、靠多连接叠速，不能为省电把速度砍掉）。 */
+class SlowDownloadState {
+  maxWorkers: number = 1;
+  desiredWorkers: number = 1;
+  backoffLevel: number = 0;
+  lastSampleAt: number = 0;
+  lastSampleBytes: number = 0;
+  lastAdjustAt: number = 0;
+  slowStreak: number = 0;
+  fastStreak: number = 0;
+  /** 降并发前的 worker 数/速度，降后复核用 */
+  beforeWorkers: number = 0;
+  beforeSpeed: number = 0;
+  restoreCheckAt: number = 0;
+  /** 复核证明降并发伤速度后置真，本轮不再降 */
+  dropDisabled: boolean = false;
+
+  constructor(maxWorkers: number, now: number, bytes: number) {
+    this.maxWorkers = maxWorkers;
+    this.desiredWorkers = maxWorkers;
+    this.lastSampleAt = now;
+    this.lastSampleBytes = bytes;
+    // 首降最早在约 20 秒（两个 10 秒慢速窗口）后发生
+    this.lastAdjustAt = now - 10000;
+  }
+}
+
+/** r887：Aria2 慢速自适应一轮结果（候选循环据此分流） */
+class Aria2AdaptiveResult {
+  ok: boolean = false;
+  cancelled: boolean = false;
+  error: string = '';
+  runKey: string = '';
+  completedFloor: number = 0;
 }
 
 /** r815：PikPak 416 探活的一种请求形态（起点可早于卡点做重叠拉取） */
@@ -235,6 +277,7 @@ export class DownloadEngine {
   private postProcessInFlight: Set<string> = new Set<string>();
   private tasks: Map<string, DownloadTaskInfo> = new Map<string, DownloadTaskInfo>();
   private running: Set<string> = new Set<string>();
+  private deletingTasks: Map<string, Promise<string>> = new Map<string, Promise<string>>(); // r894 删除去重
   /** 593修复：启动占用登记（任务id→代次），首次异步等待前原子登记防并发双跑 */
   private starting: Map<string, number> = new Map<string, number>();
   private startingCounter: number = 0;
@@ -253,12 +296,20 @@ export class DownloadEngine {
    * pauseTask/cancelTask 置位后立即从这里取请求当场 off+destroy 秒断，
    * 不等下一块数据/readTimeout。请求结束由 streamToFile 的 finally 注销。 */
   private activeStreamRequests: Map<string, http.HttpRequest> = new Map<string, http.HttpRequest>();
+  /** r882：分段在途请求登记（任务id → 请求集，多 worker 一对多）。
+   * 此前 fetchRange 请求未登记，暂停/切网只能等子块 readTimeout（真机暂停收尾 117 秒）。 */
+  private activeSegmentRequests: Map<string, Set<http.HttpRequest>> =
+    new Map<string, Set<http.HttpRequest>>();
+  /** r882：切网打断代次（任务id → 代次），pullChunks 据此识别切网打断、不计失败立即重拉。 */
+  private netInterruptEpoch: Map<string, number> = new Map<string, number>();
   private cancelFlags: Set<string> = new Set<string>();
   /** r392：暂停收尾（worker 未退出）期间用户点了继续——先记意图，worker 在
    * startTask 的 finally 真正退出后重新拉起；暂停/取消/删除都会清掉它 */
   private resumeRequested: Set<string> = new Set<string>();
   /** r432：“网页无媒体”终局失败的任务 id（内存集合；落库的 errorMessage 是跨重启的同一标记） */
   private pageNoMediaTasks: Set<string> = new Set<string>();
+  /** r925：抖音观测首包已落日志的任务（每任务一行） */
+  private traceFirstByteLogged: Set<string> = new Set<string>();
   /** r669：HTML 中间页真链已重试过的任务（只重试一轮防循环） */
   private htmlLandingRetried: Set<string> = new Set<string>();
   /** r580：入队去重命中已完成任务时记下，紧随的 startTask 跳过一次
@@ -347,6 +398,8 @@ export class DownloadEngine {
   private webViewPreferredTasks: Set<string> = new Set<string>();
   /** r814：PikPak 自适应多段/单连接状态（任务id→状态，runSegmented 入口重置） */
   private pikpakModes: Map<string, PikPakAdaptiveState> = new Map<string, PikPakAdaptiveState>();
+  /** r887：慢速自适应降连接状态（原生分段路，任务id→状态） */
+  private slowModes: Map<string, SlowDownloadState> = new Map<string, SlowDownloadState>();
   /** r816：PikPak 全局串行闸——同时只跑 1 个 PikPak 任务（其余排队），
    * 防多任务×多 worker 并行 Range 互打触发限流/整批超时（2026-12-21
    * 真机三任务同跑 12 连接、60% 处 416/超时实证）。空串=闸空闲。 */
@@ -467,23 +520,15 @@ export class DownloadEngine {
       for (const id of this.running) {
         known.add(id);
       }
-      TempDirs.sweepOrphanTempDirs(known);
+      // r942：清扫改异步分片，fire-and-forget 不阻塞启动
+      TempDirs.sweepOrphanTempDirs(known).catch(() => {});
     }, 3000);
     logInfo(`DownloadEngine 初始化完成，载入 ${tasks.length} 个任务`);
     // r491：定时开始——启动先补跑一轮已到期的（应用没运行时错过的），再挂
     // 30 秒轮询；检查方法内部先清标记再启动，每个任务只会被补跑一次
     this.checkScheduledTasks();
-    if (this.scheduleTimer < 0) {
-      this.scheduleTimer = setInterval(() => {
-        this.checkScheduledTasks();
-        this.scheduleTickCount++;
-        if (this.scheduleTickCount % 2 === 0) {
-          for (const poller of this.externalSchedulePollers.slice()) {
-            poller();
-          }
-        }
-      }, 30000);
-    }
+    // r892：无定时任务不常驻 30 秒唤醒（此前活动任务=0 也全天轮询）
+    this.syncScheduleTimer();
   }
 
   /** 注册外部定时检查（Scheduler 定时下载用）：随本表每 60 秒跑一轮。
@@ -492,11 +537,39 @@ export class DownloadEngine {
     if (!this.externalSchedulePollers.includes(poller)) {
       this.externalSchedulePollers.push(poller);
     }
+    this.syncScheduleTimer();
   }
 
   unregisterSchedulePoller(poller: () => void): void {
     this.externalSchedulePollers =
       this.externalSchedulePollers.filter((p) => p !== poller);
+    this.syncScheduleTimer();
+  }
+
+  /** r892：调度表按需启停——有定时开始任务或外部定时检查才转，
+   * 都没有就停表，消除无任务时每 30 秒后台唤醒。 */
+  private syncScheduleTimer(): void {
+    let needed: boolean = this.externalSchedulePollers.length > 0;
+    if (!needed) {
+      for (const task of this.tasks.values()) {
+        if (task.scheduledAt > 0) { needed = true; break; }
+      }
+    }
+    if (needed && this.scheduleTimer < 0) {
+      this.scheduleTimer = setInterval(() => {
+        this.checkScheduledTasks();
+        this.scheduleTickCount++;
+        if (this.scheduleTickCount % 2 === 0) {
+          for (const poller of this.externalSchedulePollers.slice()) {
+            poller();
+          }
+        }
+        this.syncScheduleTimer();
+      }, 30000);
+    } else if (!needed && this.scheduleTimer >= 0) {
+      clearInterval(this.scheduleTimer);
+      this.scheduleTimer = -1;
+    }
   }
 
   /** 任务列表（返回副本：页面拿到的对象不能反写引擎状态） */
@@ -734,10 +807,17 @@ export class DownloadEngine {
     return { percent: percent, segText: segText };
   }
 
-  private emitProgress(task: DownloadTaskInfo, force: boolean): void {
+  private emitProgress(task: DownloadTaskInfo, force: boolean, forceNotify: boolean = false): void {
     // 已删的任务不再发进度
     if (!this.tasks.has(task.id)) {
       return;
+    }
+    // r925：抖音观测首包（已下字节首次 >0 落一行，纯日志）
+    if (task.traceId.length > 0 && task.downloadedSize > 0 &&
+      !this.traceFirstByteLogged.has(task.id)) {
+      this.traceFirstByteLogged.add(task.id);
+      logInfo(`[r925] douyin trace=${task.traceId} stage=first-bytes task=${task.id} ` +
+        `downloaded=${task.downloadedSize} total=${task.totalSize} segments=${task.segments.length}`);
     }
     // r630：恢复态退出——此前恢复文案只在收尾（完成/暂停/失败）清，
     // Regrab 刷新成功进入正常分片下载后卡面仍粘着「正在重新拉取」
@@ -762,14 +842,23 @@ export class DownloadEngine {
     const lastTime: number = this.lastEmitTime.get(task.id) ?? 0;
     // 500ms 一次（r4 曾提到 1 秒：列表每刷新一次都要重算整屏进度条/文字，
     // 多任务同时下载时高频重绘占 CPU；但用户反馈 1 秒看着不实时，改回 500ms）。
-    if (!force && now - lastTime < 500) {
+    // r887：已进入慢速降连接模式时放宽到 2 秒——慢速下进度变化本就小，
+    // 高频重绘/通知只增发热；恢复并发后自动回到 500ms。
+    const slowState: SlowDownloadState | undefined = this.slowModes.get(task.id);
+    // r920：后台进度 1 秒一刷（恢复托管前通知平滑口径；r888 的 5 秒
+    // 让通知中心进度成段跳变 0%→15%→39%）。列表重绘仍由前台门控，
+    // 1 秒事件只喂通知与速度采样。
+    const emitIntervalMs: number = !UiActivity.isForeground() ? 1000 :
+      (slowState !== undefined &&
+      slowState.desiredWorkers < slowState.maxWorkers ? 2000 : 500);
+    if (!force && now - lastTime < emitIntervalMs) {
       // r564：尾随补发——节流窗口内只挂一个定时器，到期以最新
       // downloadedSize 补发（emitProgress 读的是 task 活对象）
       if (!this.pendingEmitTimers.has(task.id)) {
         const timer: number = setTimeout((): void => {
           this.pendingEmitTimers.delete(task.id);
           this.emitProgress(task, false);
-        }, 500 - (now - lastTime));
+        }, emitIntervalMs - (now - lastTime));
         this.pendingEmitTimers.set(task.id, timer);
       }
       return;
@@ -856,7 +945,7 @@ export class DownloadEngine {
         task.id, task.fileName, task.downloadedSize,
         task.isM3u8 ? -1 : task.totalSize, task.speed,
         basis.percent, basis.segText,
-        stageLabel.length > 0 ? stageLabel : '下载中').catch(() => {
+        stageLabel.length > 0 ? stageLabel : '下载中', forceNotify).catch(() => {
         // 通知失败不影响下载
       });
     }
@@ -1696,9 +1785,40 @@ export class DownloadEngine {
       logWarn(`${route}大小与原声明不符（应为 ${expected}，实际 ${actual}），复探声明与实际一致，按已完成接受: ${task.fileName}`);
       return true;
     }
-    logWarn(`${route}大小不符且复探未坐实（原声明 ${expected}，实际 ${actual}，` +
-      `复探声明 ${fresh > 0 ? fresh : '未知'}，与实际不一致），不判完成: ${task.fileName}`);
+    logWarn(`[r936] 大小不一致 downloaded=${actual} total=${expected} 判失败重试` +
+      `（${route}复探声明 ${fresh > 0 ? fresh : '未知'}，与实际不一致，不判完成）: ${task.fileName}`);
     return false;
+  }
+
+  /**
+   * r936：完成时总大小仍未知（入队探测超时、响应无 Content-Length、
+   * aria2 未报 totalLength）时，收尾前再探一次 Content-Length 把
+   * 「已知总大小」补上再核对——实证 muse.ai 直链探测超时后
+   * aria2 只下 12.5MB/31MB 就报完成，正是全程无已知总量可核。
+   * 探不到（仍超时/无声明）返回 -1，调用方按未知不误杀照旧放行；
+   * FTP/googlevideo 不探（前者 HTTP 探测无意义，后者 HEAD 必 403
+   * 只添延迟，其总量走 clen/分段口径）。
+   */
+  private async probeKnownTotal(task: DownloadTaskInfo): Promise<number> {
+    const lower: string = task.url.toLowerCase();
+    if (!lower.startsWith('http://') && !lower.startsWith('https://')) {
+      return -1;
+    }
+    if (DownloadEngine.isGoogleVideoUrl(task.url)) {
+      return -1;
+    }
+    try {
+      const probe = await HttpClient.probe(task.url,
+        HttpClient.buildDownloadHeaders(task.referer, task.cookies,
+          task.additionalHeaders, task.url));
+      if (probe.totalSize > 0) {
+        logInfo(`[r936] 完成时复探到已知总大小 total=${probe.totalSize}: ${task.fileName}`);
+        return probe.totalSize;
+      }
+    } catch (e) {
+      // 复探失败按未知处理，不阻塞收尾
+    }
+    return -1;
   }
 
   /** 593修复(1337)：完成证据复核——成品已落位且完整才允许进完成流程，
@@ -2036,6 +2156,10 @@ export class DownloadEngine {
       }
       return;
     }
+    if (task.traceId.length > 0) {
+      logInfo(`[r925] douyin trace=${task.traceId} stage=download-start task=${task.id} ` +
+        `downloaded=${task.downloadedSize} total=${task.totalSize} failCount=${task.failCount}`);
+    }
     this.startingCounter++;
     const gen: number = this.startingCounter;
     this.starting.set(taskId, gen);
@@ -2152,7 +2276,7 @@ export class DownloadEngine {
       this.emitStatus(task);
       this.refreshBackgroundState();
       await this.runTaskWithRecovery(task);
-      if (this.pauseFlags.has(taskId) &&
+      if (this.pauseFlags.has(taskId) && !this.cancelFlags.has(taskId) && this.tasks.has(taskId) &&
         (task.status === TaskStatus.DOWNLOADING || task.status === TaskStatus.PAUSED)) {
         // 暂停收尾。r392：pauseTask 已在点击时即时置 PAUSED（不等 worker 排空
         // 在途分片），到这里状态可能是 PAUSED——对账照旧走：暂停时文件还没
@@ -2506,7 +2630,11 @@ export class DownloadEngine {
         await bridge.download(url, ariaTmp, headers, undefined,
           (completed: number, total: number): void => {
             task.downloadedSize = Math.max(completed, baseline);
-            if (total > 0 && task.totalSize <= 0) {
+            // r936：aria2 totalLength 是本响应声明总量，大于已有
+            // totalSize 时采信较大值（已有值可能被流式进度估算污染
+            // 成偏小值，拿它核对会把截断文件判成下完）；小于已有值
+            // 不下调，收尾核对+复探判定动态内容。
+            if (total > 0 && total > task.totalSize) {
               task.totalSize = total;
             }
             this.emitProgress(task, false);
@@ -2540,6 +2668,181 @@ export class DownloadEngine {
       }
     }
     return current;
+  }
+
+  /** r887：Aria2 直链慢速自适应。aria2 在途改不了 split/连接数，
+   * 持续慢速（10 秒两窗低于每连接约 48KB/s、总速封顶 512KB/s）时
+   * 取消本轮、退避后以减半连接数 continue 续传（控制文件在才取消，
+   * 防多分片空洞半成品按字节续损坏）；降后 20 秒复核总速跌超 35%
+   * 则恢复原连接数且本轮不再降。OneDrive/googlevideo 靠多连接叠速
+   * 不降；非视频本就单连接不进自适应。每次重开换新取消键，旧键的
+   * 取消标记不误伤新一轮；用户暂停/取消优先于自适应取消。 */
+  private async downloadAria2Adaptive(task: DownloadTaskInfo,
+    bridge: typeof import('./Aria2Bridge'), cand: string, ariaTmp: string,
+    headers: Record<string, string>, isVideo: boolean,
+    initialRunKey: string, resumeBaseline: number): Promise<Aria2AdaptiveResult> {
+    const result: Aria2AdaptiveResult = new Aria2AdaptiveResult();
+    result.runKey = initialRunKey;
+    result.completedFloor = resumeBaseline;
+    const settings: SettingsStore = SettingsStore.getInstance();
+    let connLimit: number = isVideo ?
+      Math.max(1, Math.min(settings.aria2Split, settings.aria2MaxConnectionPerServer)) : 1;
+    const adaptiveEnabled: boolean = isVideo && connLimit > 1 &&
+      !DownloadEngine.isOneDriveHost(cand) && !DownloadEngine.isGoogleVideoUrl(cand) &&
+      !this.slowLimitIntentional(task);
+    let backoffLevel: number = 0;
+    let dropDisabled: boolean = false;
+    let beforeLimit: number = 0;
+    let beforeSpeed: number = 0;
+    let restoreCheckPending: boolean = false;
+    while (true) {
+      if (this.pauseFlags.has(task.id) || this.cancelFlags.has(task.id)) {
+        result.cancelled = true;
+        return result;
+      }
+      // 每轮新取消键并登记，暂停/取消/删除按当前键掐断
+      this.directRunCounter++;
+      const runKey: string = `${task.id}#${this.directRunCounter}`;
+      result.runKey = runKey;
+      this.directRunKeys.set(task.id, runKey);
+      let pendingLimit: number = 0;
+      let pendingRestore: boolean = false;
+      let waitingSession: boolean = false;
+      let attemptStartAt: number = Date.now();
+      let lastSampleAt: number = attemptStartAt;
+      // 速度只认 aria2 实报 completed（续传基线可能是预分配文件大小，
+      // 拿它当采样起点会把正常速度误判成 0）；首报前不采样。
+      let lastCompleted: number = -1;
+      let lastSampleBytes: number = -1;
+      let slowStreak: number = 0;
+      let monitorActive: boolean = true;
+      const monitor = (): void => {
+        if (!monitorActive || !adaptiveEnabled || pendingLimit > 0) {
+          return;
+        }
+        const now: number = Date.now();
+        if (waitingSession || lastCompleted < 0) {
+          // 等会话/首报前不计时，拿到会话后从实报字节重新采样
+          attemptStartAt = now;
+          lastSampleAt = now;
+          lastSampleBytes = lastCompleted;
+        } else if (lastSampleBytes < 0) {
+          lastSampleAt = now;
+          lastSampleBytes = lastCompleted;
+        } else if (now - lastSampleAt >= 10000 &&
+          !this.pauseFlags.has(task.id) && !this.cancelFlags.has(task.id)) {
+          const elapsed: number = now - lastSampleAt;
+          const curBytes: number = lastCompleted;
+          const speed: number = Math.floor(
+            Math.max(0, curBytes - lastSampleBytes) * 1000 / elapsed);
+          lastSampleAt = now;
+          lastSampleBytes = curBytes;
+          const remaining: number = task.totalSize > 0 ?
+            task.totalSize - curBytes : Number.MAX_SAFE_INTEGER;
+          if (restoreCheckPending && now - attemptStartAt >= 20000) {
+            restoreCheckPending = false;
+            if (beforeSpeed > 128 * 1024 && speed < beforeSpeed * 0.65) {
+              pendingLimit = beforeLimit;
+              pendingRestore = true;
+              logWarn(`[r887] Aria2 降连接后总速明显跌落（${Math.round(beforeSpeed / 1024)}→` +
+                `${Math.round(speed / 1024)} KB/s），恢复 ${beforeLimit} 连接且本轮不再降: ${task.fileName}`);
+              bridge.cancelDownload(runKey);
+              return;
+            }
+            logInfo(`[r887] Aria2 降连接复核通过（降前 ${Math.round(beforeSpeed / 1024)} KB/s，` +
+              `降后 ${Math.round(speed / 1024)} KB/s，现 ${connLimit} 连接）: ${task.fileName}`);
+            slowStreak = 0;
+          } else if (!dropDisabled && connLimit > 1 && remaining > 8 * 1024 * 1024) {
+            const slowLine: number = Math.min(512 * 1024, connLimit * 48 * 1024);
+            if (speed < slowLine) {
+              slowStreak++;
+            } else {
+              slowStreak = 0;
+            }
+            if (slowStreak >= 2) {
+              if (fs.accessSync(`${ariaTmp}.aria2`)) {
+                beforeLimit = connLimit;
+                beforeSpeed = speed;
+                pendingLimit = Math.max(1, Math.ceil(connLimit / 2));
+                logWarn(`[r887] Aria2 持续慢速 ${Math.round(speed / 1024)} KB/s，` +
+                  `连接 ${connLimit}→${pendingLimit}，取消续传降连接: ${task.fileName}`);
+                bridge.cancelDownload(runKey);
+                return;
+              }
+              // 无控制文件取消续传可能把空洞当已下：不降，等控制文件落盘再判
+              slowStreak = 1;
+            }
+          }
+        }
+        if (monitorActive) {
+          setTimeout(monitor, 1000);
+        }
+      };
+      if (adaptiveEnabled) {
+        setTimeout(monitor, 1000);
+      }
+      try {
+        await bridge.download(cand, ariaTmp, headers, undefined,
+          (completed: number, total: number): void => {
+            if (completed > lastCompleted) {
+              lastCompleted = completed;
+            }
+            if (completed > result.completedFloor) {
+              result.completedFloor = completed;
+            }
+            task.downloadedSize = Math.max(completed, resumeBaseline,
+              result.completedFloor);
+            // r936：同续传补齐口径——aria2 totalLength 大于已有
+            // totalSize 时采信较大值供完成核对，不下调已有值。
+            if (total > 0 && total > task.totalSize) {
+              if (task.totalSize > 0) {
+                logInfo(`[r936] aria2 totalLength=${total} 大于已有总大小 ` +
+                  `${task.totalSize}，完成核对改按 ${total}: ${task.fileName}`);
+              }
+              task.totalSize = total;
+            }
+            this.emitProgress(task, false);
+          }, runKey,
+          (waiting: boolean): void => {
+            waitingSession = waiting;
+            this.setSessionWaiting(task, waiting);
+          },
+          this.effectiveAria2LimitKBps(task),
+          DownloadEngine.isOneDriveHost(cand), undefined, true, !isVideo,
+          connLimit, backoffLevel > 0 ? Math.min(15, 5 * backoffLevel) : 0);
+        monitorActive = false;
+        result.ok = true;
+        return result;
+      } catch (e) {
+        monitorActive = false;
+        const err: Error = e instanceof Error ? e : new Error(`${e}`);
+        if (bridge.isAria2Cancelled(err)) {
+          if (pendingLimit > 0 && !this.pauseFlags.has(task.id) &&
+            !this.cancelFlags.has(task.id)) {
+            // 自适应取消：退避后以新连接数续传同一候选
+            connLimit = pendingLimit;
+            if (pendingRestore) {
+              dropDisabled = true;
+              backoffLevel = 0;
+              await DownloadEngine.sleep(2000);
+            } else {
+              backoffLevel++;
+              restoreCheckPending = true;
+              const waitMs: number = Math.min(20000,
+                5000 * Math.pow(2, backoffLevel - 1));
+              logWarn(`[r887] Aria2 慢速退避 ${Math.round(waitMs / 1000)} 秒后以 ` +
+                `${connLimit} 连接续传（退避等级 ${backoffLevel}）: ${task.fileName}`);
+              await DownloadEngine.sleep(waitMs);
+            }
+            continue;
+          }
+          result.cancelled = true;
+          return result;
+        }
+        result.error = err.message;
+        return result;
+      }
+    }
   }
 
   private async tryAria2DirectVideo(task: DownloadTaskInfo): Promise<boolean> {
@@ -2598,7 +2901,7 @@ export class DownloadEngine {
     // 尝试共用此键，暂停/取消/删除按它一键掐断在途下载；下一轮（续传/重试）
     // 进到这里会换新键，已被取消的旧键不会复用到新一轮、也不会误伤它。
     this.directRunCounter++;
-    const runKey: string = `${task.id}#${this.directRunCounter}`;
+    let runKey: string = `${task.id}#${this.directRunCounter}`;
     this.directRunKeys.set(task.id, runKey);
     // r631：Aria2 直链下到临时子目录（.aria2 伴随文件随之隔离），校验
     // 通过才 moveTo 成品路径对外暴露；历史半成品在成品路径的先迁入
@@ -2685,51 +2988,40 @@ export class DownloadEngine {
         logInfo(`[r744] OneDrive 直链多连接下载 min-split=1M host=${hostOf(cand)}`);
       }
       logInfo(`Aria2 下载开始: ${maskUrlPassword(cand).substring(0, 100)} -> ${ariaTmp}`);
-      try {
-        // r253：进度实时化——native 约每 200ms 报一次已下载/总字节（绝对值，
-        // 续传时含已落盘部分），这里直接对齐到 task.downloadedSize 再走现有
-        // 500ms 节流发给列表；下载完成仍以收尾的 stat 大小为准。
-        await bridge.download(cand, ariaTmp, headers, undefined,
-          (completed: number, total: number): void => {
-            // r639：续传确认前 aria2 可能先报 0/低值，不回退已落盘进度
-            task.downloadedSize = Math.max(completed, resumeBaseline);
-            if (total > 0 && task.totalSize <= 0) {
-              task.totalSize = total;
-            }
-            this.emitProgress(task, false);
-          }, runKey,
-          (waiting: boolean): void => {
-            // r473：等会话期间卡面显示「等待中」（见 setSessionWaiting）
-            this.setSessionWaiting(task, waiting);
-          },
-          // r491 单任务限速 + Phase 4 优先级配额（见 effectiveAria2LimitKBps）：
-          // 在途会话改不了速，配额在每次 aria2 启动时按当时活跃集计算下发。
-          this.effectiveAria2LimitKBps(task),
-          DownloadEngine.isOneDriveHost(cand), undefined, true, !isVideo);
+      // r887：慢速自适应（持续慢速取消续传降连接+退避，见
+      // downloadAria2Adaptive）；进度口径与原直调一致。
+      const adaptive: Aria2AdaptiveResult = await this.downloadAria2Adaptive(
+        task, bridge, cand, ariaTmp, headers, isVideo, runKey, resumeBaseline);
+      runKey = adaptive.runKey;
+      if (adaptive.completedFloor > resumeBaseline) {
+        resumeBaseline = adaptive.completedFloor;
+      }
+      if (adaptive.ok) {
         aria2Ok = true;
         aria2Url = cand;
         break;
-      } catch (e) {
+      }
+      if (adaptive.cancelled) {
         // r465：被取消键掐断（暂停/取消/删除）不是失败——不删半成品文件
         // （续传要用）、不再试下一个候选、也不落回原有流程；直接报“已处理”，
         // 由 startTask 的尾巴按暂停/取消的既有对账收尾（暂停走 onTaskPaused、
         // 取消保持 CANCELED、删除不复活）。
-        if (bridge.isAria2Cancelled(e as Error)) {
-          // r639：暂停强摘后核对半成品与控制文件在否（native 无 pause/
-          // saveSession API，等价落盘靠 auto-save-interval=5 周期保存 +
-          // 恢复时 allow-overwrite=false 按字节续，见 Aria2Bridge）。
-          let keptBytes: number = 0;
-          try {
-            if (fs.accessSync(ariaTmp)) {
-              keptBytes = fs.statSync(ariaTmp).size;
-            }
-          } catch (err) {
-            keptBytes = 0;
+        // r639：暂停强摘后核对半成品与控制文件在否（native 无 pause/
+        // saveSession API，等价落盘靠 auto-save-interval=5 周期保存 +
+        // 恢复时 allow-overwrite=false 按字节续，见 Aria2Bridge）。
+        let keptBytes: number = 0;
+        try {
+          if (fs.accessSync(ariaTmp)) {
+            keptBytes = fs.statSync(ariaTmp).size;
           }
-          logInfo(`Aria2 直链下载已被取消，交引擎尾巴对账: ${task.fileName}，半成品保留 ${keptBytes} B，控制文件${fs.accessSync(`${ariaTmp}.aria2`) ? '在' : '缺失（恢复按字节续）'}`);
-          return true;
+        } catch (err) {
+          keptBytes = 0;
         }
-        logWarn(`Aria2 下载失败: ${(e as Error).message}`);
+        logInfo(`Aria2 直链下载已被取消，交引擎尾巴对账: ${task.fileName}，半成品保留 ${keptBytes} B，控制文件${fs.accessSync(`${ariaTmp}.aria2`) ? '在' : '缺失（恢复按字节续）'}`);
+        return true;
+      }
+      {
+        logWarn(`Aria2 下载失败: ${adaptive.error}`);
         // r639：候选失败绝不删已有半成品——flbk 候选在恢复轮失败曾把
         // 88MB 半成品连控制文件一起删掉，下一候选从 0 重下。保留半成品
         // 给下一候选/下一轮 continue 续；只有空文件才清。
@@ -2789,6 +3081,16 @@ export class DownloadEngine {
       }
       return false;
     }
+    // r936：总大小全程未知（探测超时+aria2 未报 totalLength）时，
+    // 落位前复探一次 Content-Length 补已知总量再核对；探不到仍按
+    // 未知放行不误杀。视频跳过：flbk 候选与原址大小口径可能不同，
+    // 其总量以 aria2 totalLength/候选大小为准（已在上方采信）。
+    if (task.totalSize <= 0 && !isVideo) {
+      const probedTotal: number = await this.probeKnownTotal(task);
+      if (probedTotal > 0) {
+        task.totalSize = probedTotal;
+      }
+    }
     if (task.totalSize > 0 && size !== task.totalSize) {
       // aria2 自报完成但文件比声明小 = 提前结束（真机 .hap 直链：
       // 应为 29718885、实际 11613499，服务器响应被截断 aria2 却判
@@ -2811,10 +3113,11 @@ export class DownloadEngine {
         if (size < task.totalSize) {
           // 续传补齐仍截断：保留半成品（落回流程完成时统一清临时，
           // 失败重试时 aria2 还能接着续），不删了从头重下。
-          logWarn(`Aria2 续传补齐后仍大小不符（应为 ${task.totalSize}，实际 ${size}），` +
-            `保留半成品落回原有流程`);
+          logWarn(`[r936] 大小不一致 downloaded=${size} total=${task.totalSize} ` +
+            `判失败重试（Aria2 续传补齐后仍截断，保留半成品落回原有流程/重试续传）`);
         } else {
-          logWarn(`Aria2 下载文件大小不符（应为 ${task.totalSize}，实际 ${size}），落回原有流程`);
+          logWarn(`[r936] 大小不一致 downloaded=${size} total=${task.totalSize} ` +
+            `判失败重试（Aria2 文件大于声明总量，落回原有流程）`);
           try {
             fs.unlinkSync(ariaTmp);
           } catch (e) {
@@ -3187,17 +3490,58 @@ export class DownloadEngine {
    * destroy 后 requestInStream 的 reject 由 HttpClient 按 shouldStop 归类为
    * 暂停/取消，不走网络错误自动重试。无在途请求时为空操作。 */
   private killActiveStreamRequest(taskId: string, why: string): void {
+    let killed: number = 0;
     const req: http.HttpRequest | undefined = this.activeStreamRequests.get(taskId);
-    if (!req) {
-      return;
+    if (req) {
+      this.activeStreamRequests.delete(taskId);
+      try { req.off('dataReceive'); } catch (e) { /* 忽略 */ }
+      try { req.off('dataEnd'); } catch (e) { /* 忽略 */ }
+      try { req.off('dataReceiveProgress'); } catch (e) { /* 忽略 */ }
+      try { req.off('headersReceive'); } catch (e) { /* 忽略 */ }
+      try { req.destroy(); } catch (e) { /* 忽略 */ }
+      killed++;
     }
-    this.activeStreamRequests.delete(taskId);
-    try { req.off('dataReceive'); } catch (e) { /* 忽略 */ }
-    try { req.off('dataEnd'); } catch (e) { /* 忽略 */ }
-    try { req.off('dataReceiveProgress'); } catch (e) { /* 忽略 */ }
-    try { req.off('headersReceive'); } catch (e) { /* 忽略 */ }
-    try { req.destroy(); } catch (e) { /* 忽略 */ }
-    logInfo(`流式下载秒断: ${why} 触发，任务 ${taskId} 在途请求已 destroy`);
+    // r882：分段在途请求一并秒断（暂停/取消/删除/切网共用）
+    const segReqs: Set<http.HttpRequest> | undefined =
+      this.activeSegmentRequests.get(taskId);
+    if (segReqs) {
+      this.activeSegmentRequests.delete(taskId);
+      segReqs.forEach((r: http.HttpRequest): void => {
+        try { r.off('dataReceive'); } catch (e) { /* 忽略 */ }
+        try { r.off('dataReceiveProgress'); } catch (e) { /* 忽略 */ }
+        try { r.off('headersReceive'); } catch (e) { /* 忽略 */ }
+        try { r.destroy(); } catch (e) { /* 忽略 */ }
+        killed++;
+      });
+    }
+    if (killed > 0) {
+      logInfo(`[r882] 下载秒断: ${why} 触发，任务 ${taskId} 在途请求 ${killed} 条已 destroy`);
+    }
+  }
+
+  /** r882：分段 fetchRange 登记钩子（请求创建登记、结束注销，只删自己那条）。 */
+  private segmentHooks(taskId: string): FetchRangeHooks {
+    return {
+      onRequestReady: (req: http.HttpRequest): void => {
+        let set: Set<http.HttpRequest> | undefined =
+          this.activeSegmentRequests.get(taskId);
+        if (!set) {
+          set = new Set<http.HttpRequest>();
+          this.activeSegmentRequests.set(taskId, set);
+        }
+        set.add(req);
+      },
+      onRequestDone: (req: http.HttpRequest): void => {
+        const set: Set<http.HttpRequest> | undefined =
+          this.activeSegmentRequests.get(taskId);
+        if (set) {
+          set.delete(req);
+          if (set.size === 0) {
+            this.activeSegmentRequests.delete(taskId);
+          }
+        }
+      }
+    };
   }
 
   /** 暂停一个任务 */
@@ -3542,6 +3886,7 @@ export class DownloadEngine {
       await this.persistTask(task);
       this.emitStatus(task);
     }
+    this.syncScheduleTimer();
     logInfo(`已设定时开始: ${task.fileName} → ${new Date(atMs).toLocaleString()}`);
     return true;
   }
@@ -3556,6 +3901,7 @@ export class DownloadEngine {
     task.scheduledAt = 0;
     await this.persistTask(task);
     this.emitStatus(task);
+    this.syncScheduleTimer();
     logInfo(`已取消定时开始: ${task.fileName}`);
   }
 
@@ -3793,8 +4139,24 @@ export class DownloadEngine {
     }
   }
 
-  /** 删除一个任务（连同文件和数据库记录） */
-  async deleteTask(taskId: string): Promise<void> {
+  /** 删除一个任务（连同文件和数据库记录）；回残留提示（''=干净删完）。
+   * r894：并发删同一任务去重，防第二路清临时目录/叠删 */
+  async deleteTask(taskId: string): Promise<string> {
+    const existing: Promise<string> | undefined = this.deletingTasks.get(taskId);
+    if (existing) {
+      return existing;
+    }
+    const run: Promise<string> = this.deleteTaskInner(taskId);
+    this.deletingTasks.set(taskId, run);
+    try {
+      return await run;
+    } finally {
+      this.deletingTasks.delete(taskId);
+    }
+  }
+
+  private async deleteTaskInner(taskId: string): Promise<string> {
+    let residual: string = '';
     const task: DownloadTaskInfo | undefined = this.tasks.get(taskId);
     if (!task) {
       // r640：内存无此任务（已删/仅 DB 残留）也不能只返回——删 DB 记录
@@ -3803,7 +4165,7 @@ export class DownloadEngine {
         await this.store.deleteTask(taskId);
       }
       TempDirs.cleanupTaskTempById(taskId, '删除任务（无内存对象）');
-      return;
+      return residual;
     }
     // r392：删除作废“收尾后继续”意图，已删任务绝不能被 finally 重新拉起
     this.resumeRequested.delete(taskId);
@@ -3896,7 +4258,9 @@ export class DownloadEngine {
       try {
         await this.store.deleteTask(taskId);
       } catch (e) {
-        logWarn(`删除任务数据库记录失败，继续清理文件: ${(e as Error).message}`);
+        // r894：删库失败中止删文件并上报，防重启后记录复活但文件已没
+        logWarn(`删除任务数据库记录失败，中止删文件: ${(e as Error).message}`);
+        throw new Error('删除任务记录失败，文件已保留');
       }
     }
     // 删磁盘文件：只删产物记录确认归属本任务的文件（593修复2416），
@@ -3906,10 +4270,12 @@ export class DownloadEngine {
     // r634：正本在 App 私有沙箱（或公共目录），直接按路径删即可。相册那份由
     // deleteGalleryCopies 走 MediaAssetChangeRequest.deleteAssets 单独从媒体库删除。
     if (this.isReferencedByOtherTask(taskId, task.filePath)) {
+      residual = '文件被其他任务引用，已保留';
       logWarn(`删除任务跳过被其他任务引用的正本: ${task.filePath}`);
     } else if (DownloadEngine.artifactFileState(task, task.filePath) === 'missing') {
       logInfo(`删除任务：正本文件已不存在，跳过: ${task.filePath}`);
     } else if (this.primaryReplaced(task, task.filePath)) {
+      residual = '文件可能已被替换，已保留';
       logWarn(`删除任务跳过指纹对不上的正本（可能已被替换）: ${task.filePath}`);
     } else {
       DownloadEngine.deleteFileIfExists(task.filePath);
@@ -3939,6 +4305,7 @@ export class DownloadEngine {
     }
     this.emitRemoved(taskId);
     this.refreshBackgroundState();
+    return residual;
   }
 
   // ---------------- r751：产物记录（artifactPathsJson） ----------------
@@ -4050,7 +4417,12 @@ export class DownloadEngine {
     return '';
   }
 
-  /** 两文件逐字节一致（大小先行，分块比对） */
+  /** 两文件同一性判定（大小先行，头/中/尾各 64KB 采样比对）。
+   * r942：旧口径全文件逐字节同步比对，大视频（GB 级）一比就是
+   * 主线程长卡（APP_FREEZE 嫌疑）；且 readSync offset 恒 0 实际只
+   * 反复比了头部。采样口径与 sampleFingerprint 一致：同大小 +
+   * 头中尾一致即判同一（副本/孤儿去重场景足够，审计已接受）。
+   * 文件 ≤192KB 时三采样覆盖全文件，等价逐字节。 */
   private static filesIdentical(a: string, b: string): boolean {
     let fa: fs.File | null = null;
     let fb: fs.File | null = null;
@@ -4060,17 +4432,28 @@ export class DownloadEngine {
       if (sizeA !== sizeB) {
         return false;
       }
+      if (sizeA === 0) {
+        return true;
+      }
       fa = fs.openSync(a, fs.OpenMode.READ_ONLY);
       fb = fs.openSync(b, fs.OpenMode.READ_ONLY);
-      const CHUNK: number = 64 * 1024;
-      const bufA: ArrayBuffer = new ArrayBuffer(CHUNK);
-      const bufB: ArrayBuffer = new ArrayBuffer(CHUNK);
-      let remaining: number = sizeA;
-      while (remaining > 0) {
-        const want: number = Math.min(CHUNK, remaining);
-        const readA: number = fs.readSync(fa.fd, bufA, { offset: 0, length: want });
-        const readB: number = fs.readSync(fb.fd, bufB, { offset: 0, length: want });
-        if (readA !== readB || readA <= 0) {
+      const SAMPLE: number = 64 * 1024;
+      const bufA: ArrayBuffer = new ArrayBuffer(SAMPLE);
+      const bufB: ArrayBuffer = new ArrayBuffer(SAMPLE);
+      const offsets: number[] = [
+        0,
+        Math.max(0, Math.floor(sizeA / 2) - Math.floor(SAMPLE / 2)),
+        Math.max(0, sizeA - SAMPLE)
+      ];
+      for (const off of offsets) {
+        const want: number = Math.min(SAMPLE, sizeA - off);
+        if (want <= 0) {
+          continue;
+        }
+        // readFully 补齐短读；offset 为文件偏移（FsIo 口径）
+        const readA: number = readFully(fa.fd, bufA, want, off);
+        const readB: number = readFully(fb.fd, bufB, want, off);
+        if (readA !== readB || readA !== want) {
           return false;
         }
         const va: Uint8Array = new Uint8Array(bufA);
@@ -4080,7 +4463,6 @@ export class DownloadEngine {
             return false;
           }
         }
-        remaining -= readA;
       }
       return true;
     } catch (e) {
@@ -4536,11 +4918,17 @@ export class DownloadEngine {
    * 是谁停的）。日志带来源，后续时序分析直接定性。 */
   private async onTaskPaused(task: DownloadTaskInfo,
     reason: string = '用户暂停'): Promise<void> {
+    if (!this.tasks.has(task.id) || this.cancelFlags.has(task.id)) {
+      return; // r894 已删/取消中不再发暂停通知、不落库复活
+    }
     task.sessionWaiting = false; task.parkedWaiting = false; task.audioStage = ''; task.recoveryText = ''; // r473/r626：收尾清阶段标记
     task.status = TaskStatus.PAUSED;
     task.speed = 0;
     task.errorMessage = '';
     await this.persistTask(task);
+    if (!this.tasks.has(task.id)) {
+      return;
+    }
     this.emitStatus(task);
     this.refreshBackgroundState();
     DownloadNotifier.getInstance().notifyPaused(
@@ -4696,6 +5084,10 @@ export class DownloadEngine {
   }
 
   private async onTaskCompleted(task: DownloadTaskInfo): Promise<void> {
+    if (task.traceId.length > 0) {
+      logInfo(`[r925] douyin trace=${task.traceId} stage=download-complete-check task=${task.id} ` +
+        `downloaded=${task.downloadedSize} total=${task.totalSize}`);
+    }
     task.sessionWaiting = false; task.parkedWaiting = false; task.audioStage = ''; task.recoveryText = ''; // r473/r626：收尾清阶段标记
     // r669/r671：成品内容校验——HTML/JSON 中间页先真链恢复，恢复不了
     // 判失败不登记相册；读取失败同样判失败（593修复2755）。
@@ -4741,12 +5133,13 @@ export class DownloadEngine {
     // 只回几十字节，却因无后缀混进抓取候选被当视频下载完成、登记相册，污染相册。
     // 视频扩展名文件 <1KB 不可能含有效 moov/mdat 盒，判为无效：删文件、判失败、
     // 不登记相册、也不把该 URL 标记成功。字幕/图片等小文件不受影响（只看视频后缀）。
+    let landedSize: number = -1;
     try {
       const landedStat: fs.Stat = fs.statSync(task.filePath);
       if (!landedStat.isFile() || landedStat.size <= 0) {
         throw new Error('成品为空或非普通文件');
       }
-      const landedSize: number = landedStat.size;
+      landedSize = landedStat.size;
       if (/\.(mp4|m4v|mkv|webm|mov|avi|flv|ts)$/i.test(task.fileName) && landedSize < 1024) {
         // r607：把极小响应体的原文 dump 进日志，用于定性——年龄门直链若仍鉴权失败，
         // googlevideo 会回一段短错误体（如探测响应/PO-token 提示），看到原文就知道下一步该补什么。
@@ -4798,6 +5191,38 @@ export class DownloadEngine {
       this.refreshBackgroundState();
       return;
     }
+    // r936：最终完成门——直链任务已知总大小时，成品大小必须与之一致
+    // 才许落库完成/发完成通知。此前正常完成路径不做此核对（只有
+    // 暂停排空路径走 verifyFinishedEvidence），任一通道漏检的截断
+    // 文件都会在此被报完成。HLS/DASH 总量口径不同（分片合计）、
+    // 直播录制无总大小、YouTube 分离音轨待合并（成品还不是最终
+    // 形态），四类不进此门、原媒体校验不变；总大小未知不误杀。
+    // 不一致先走 r432 复探判定动态内容，坐实不了抛错交
+    // startTask 尾巴 onTaskFailed 走现有自动重试/续传，不报完成、
+    // 不登记相册（半成品文件保留在成品路径，续传通道会接管/覆盖）。
+    if (!task.isM3u8 && !task.isMpd && task.audioUrl.length === 0 &&
+      task.liveRecordedSec <= 0 && !task.isLiveRecording &&
+      task.totalSize > 0 && landedSize > 0 && landedSize !== task.totalSize) {
+      const acceptDynamic: boolean =
+        await this.acceptUnstableSize(task, landedSize, '完成校验');
+      if (!acceptDynamic) {
+        logWarn(`[r936] 大小不一致 downloaded=${landedSize} total=${task.totalSize} ` +
+          `判失败重试（最终完成门核对，不报完成）: ${task.fileName}`);
+        if (this.pauseFlags.has(task.id) || this.cancelFlags.has(task.id)) {
+          // 复探期间用户暂停/取消：抛错会被尾巴按暂停吞掉、状态卡
+          // DOWNLOADING，这里直接落暂停态收尾（取消态由尾巴对账）
+          task.status = TaskStatus.PAUSED;
+          task.speed = 0;
+          await this.persistTask(task);
+          this.emitStatus(task);
+          this.refreshBackgroundState();
+          return;
+        }
+        throw new Error(`${ERR_SHORT_READ}: 下载不完整（已下 ${landedSize}，` +
+          `总大小 ${task.totalSize}），判失败重试续传`);
+      }
+      task.totalSize = landedSize;
+    }
     // 成品产物登记（指纹），登记失败判失败不冒充完成
     if (!DownloadEngine.recordArtifact(task, task.filePath, 'primary')) {
       logWarn(`自检A组(H30)：下载完成校验失败，成品登记失败（${task.filePath}）: ${task.fileName}`);
@@ -4824,12 +5249,20 @@ export class DownloadEngine {
       task.downloadedSize = task.totalSize;
     }
     await this.persistTask(task);
+    if (!this.tasks.has(task.id)) {
+      DownloadNotifier.getInstance().cancel(task.id).catch(() => {});
+      return; // r894 persist 期间被删：不发完成通知、不跑后处理
+    }
     this.emitStatus(task);
     this.emitProgress(task, true);
     DownloadNotifier.getInstance().notifyComplete(task.id, task.fileName).catch(() => {
       // 忽略
     });
     logInfo(`下载完成: ${task.fileName}`);
+    if (task.traceId.length > 0) {
+      logInfo(`[r925] douyin trace=${task.traceId} stage=download-done task=${task.id} ` +
+        `downloaded=${task.downloadedSize} total=${task.totalSize} failCount=${task.failCount}`);
+    }
     SpeedLimiter.getInstance().clear(task.id);
     // r600：后台保活不再在合并前释放——音频合并/转码/移动/相册登记全在进程内跑，
     // 这段时间必须保持长时任务，否则 App 退到后台被冻结，音频请求永久 pending。
@@ -5930,10 +6363,13 @@ export class DownloadEngine {
       // 确定性 HTTP 错误（403/404/410）：链接失效/需登录的概率远高于
       // 临时风控，失败原因直接写明，别让用户干等自动重试。
       const deterministicCode: number = DownloadEngine.deterministicHttpCode(error);
+      if (deterministicCode > 0) {
+        logLoginHint(LOGIN_HINT_GENERIC);
+      }
       task.errorMessage = deterministicCode === 403
-        ? `${error}；服务器拒绝访问(HTTP 403)，链接可能已失效或需登录`
+        ? `${error}；服务器拒绝访问(HTTP 403)，链接可能已失效。${LOGIN_HINT_GENERIC}`
         : (deterministicCode > 0
-          ? `${error}；服务器返回(HTTP ${deterministicCode})，链接可能已失效或需登录`
+          ? `${error}；服务器返回(HTTP ${deterministicCode})，链接可能已失效。${LOGIN_HINT_GENERIC}`
           : error);
       // r558：终局失败一行结构化归因拼进 errorMessage（复用现有字段、
       // 零 schema 改动；本轮口径、自动重试每轮覆盖）。HLS 走
@@ -6001,6 +6437,11 @@ export class DownloadEngine {
       logWarn(`HTTP 400 重试耗尽，最终失败: ${task.fileName} - ${error}`);
     } else {
       logWarn(`下载失败: ${task.fileName} - ${error}`);
+    }
+    if (task.traceId.length > 0 && (task.status === TaskStatus.FAILED || recoverableWait)) {
+      logInfo(`[r925] douyin trace=${task.traceId} stage=download-failed task=${task.id} ` +
+        `downloaded=${task.downloadedSize} total=${task.totalSize} failCount=${task.failCount} ` +
+        `retry=${willAutoRetry ? 1 : 0} err=${error.replace(/\s+/g, ' ').substring(0, 120)}`);
     }
     if (attribution.length > 0) {
       logWarn(attribution);
@@ -6360,14 +6801,17 @@ export class DownloadEngine {
     return candidate;
   }
 
-  /** 按当前活动任务刷新后台常驻任务 */
-  refreshBackgroundState(): void {
+  /** 按当前活动任务刷新后台常驻任务（r919 删系统托管后恢复原生口径：
+   * 下载中/排队/后处理/退避/Regrab 在途都计保活，切后台靠
+   * DATA_TRANSFER 长时任务继续原生多连接下载）。 */
+  async refreshBackgroundState(): Promise<void> {
     if (!this.context) {
       return;
     }
     let downloadingCount: number = 0;
     this.tasks.forEach((task: DownloadTaskInfo) => {
-      if (task.status === TaskStatus.DOWNLOADING || task.status === TaskStatus.QUEUED) {
+      if (task.status === TaskStatus.QUEUED ||
+        task.status === TaskStatus.DOWNLOADING) {
         downloadingCount++;
       }
     });
@@ -6376,20 +6820,30 @@ export class DownloadEngine {
     const postProcessCount: number = this.postProcessInFlight.size;
     let active: boolean = downloadingCount > 0 || postProcessCount > 0;
     // r629：退避等待/自动 Regrab 在途也算活动——释放常驻任务切后台进程
-    // 被冻结，setTimeout 不触发，退避被拖到回前台（11:02:34 排 12s、
-    // 11:07:28 才跑）。长退避（403 900s）可能超系统无进度回收线，仍
-    // 比必冻结好；到点/终局各收尾点都会再 refresh 释放。
+    // 被冻结，setTimeout 不触发，退避被拖到回前台。长退避（403 900s）
+    // 可能超系统无进度回收线，仍比必冻结好；到点/终局各收尾点都会再
+    // refresh 释放。
     if (this.retryTimers.size > 0 || this.autoRegrabInFlight.size > 0) {
       active = true;
     }
-    if (active) {
-      BackgroundRunner.start(this.context).catch((e: Error) => {
-        logWarn(`申请后台常驻失败: ${e.message}`);
-      });
-    } else {
-      BackgroundRunner.stop(this.context).catch((e: Error) => {
-        logWarn(`释放后台常驻失败: ${e.message}`);
-      });
+    try {
+      if (active) {
+        const wasRunning: boolean = BackgroundRunner.isRunning();
+        await BackgroundRunner.start(this.context);
+        if (!wasRunning && BackgroundRunner.isRunning()) {
+          // r920：系统通用条刚出现，立即以最新进度同 id 合并覆盖，
+          // 不等下一轮节流，避免通用条与进度条双条并存/进度跳变
+          this.tasks.forEach((task: DownloadTaskInfo) => {
+            if (task.status === TaskStatus.DOWNLOADING) {
+              this.emitProgress(task, true, true);
+            }
+          });
+        }
+      } else {
+        await BackgroundRunner.stop(this.context);
+      }
+    } catch (e) {
+      logWarn(`${active ? '申请' : '释放'}后台常驻失败: ${(e as Error).message}`);
     }
   }
 
@@ -6449,6 +6903,177 @@ export class DownloadEngine {
     this.emitStatus(task);
   }
 
+  /** r887：用户限速是否已把速度压到慢速线下（是则慢是用户意图，不降连接） */
+  private slowLimitIntentional(task: DownloadTaskInfo): boolean {
+    let limitKBps: number = task.speedLimitKBps;
+    if (limitKBps <= 0) {
+      try {
+        limitKBps = SettingsStore.getInstance().getSpeedLimitForUrl(task.url);
+      } catch (e) {
+        limitKBps = 0;
+      }
+    }
+    return limitKBps > 0 && limitKBps <= 512;
+  }
+
+  /** r887：慢速判定与降/升连接（10 秒一窗，进度回调与停放 worker 共同驱动）。
+   * 慢速线 = 每连接约 96KB/s、总速封顶 512KB/s：4 连接总速 <384KB/s
+   * 持续两窗降到 2，再慢降到 1；降后 20 秒复核，总速跌超 35% 说明
+   * 服务端单连接限速靠多连接叠速，恢复原并发且本轮不再降。速度回升
+   * （>512KB/s 且每连接 >256KB/s）持续三窗逐级加回。 */
+  private evaluateSlowMode(task: DownloadTaskInfo): void {
+    const state: SlowDownloadState | undefined = this.slowModes.get(task.id);
+    if (state === undefined || state.maxWorkers <= 1) {
+      return;
+    }
+    const now: number = Date.now();
+    const elapsed: number = now - state.lastSampleAt;
+    if (elapsed < 10000) {
+      return;
+    }
+    const delta: number = Math.max(0, task.downloadedSize - state.lastSampleBytes);
+    const speed: number = Math.floor(delta * 1000 / elapsed);
+    state.lastSampleAt = now;
+    state.lastSampleBytes = task.downloadedSize;
+    if (this.pauseFlags.has(task.id) || this.cancelFlags.has(task.id)) {
+      return;
+    }
+    // 快下完不折腾（剩余不足 8MiB 时降连接只拖收尾）
+    if (task.totalSize > 0 && task.totalSize - task.downloadedSize < 8 * 1024 * 1024) {
+      return;
+    }
+    if (state.restoreCheckAt > 0 && now >= state.restoreCheckAt) {
+      state.restoreCheckAt = 0;
+      if (state.beforeSpeed > 128 * 1024 && speed < state.beforeSpeed * 0.65) {
+        logWarn(`[r887] 慢速降连接后总速明显跌落（${Math.round(state.beforeSpeed / 1024)}→` +
+          `${Math.round(speed / 1024)} KB/s），恢复 ${state.beforeWorkers} 连接且本轮不再降: ${task.fileName}`);
+        state.desiredWorkers = state.beforeWorkers;
+        state.backoffLevel = 0;
+        state.dropDisabled = true;
+        state.lastAdjustAt = now;
+        state.slowStreak = 0;
+        state.fastStreak = 0;
+        return;
+      }
+      logInfo(`[r887] 慢速降连接复核通过（降前 ${Math.round(state.beforeSpeed / 1024)} KB/s，` +
+        `降后 ${Math.round(speed / 1024)} KB/s，现 ${state.desiredWorkers} 连接）: ${task.fileName}`);
+    }
+    const slowLine: number = Math.min(512 * 1024, state.desiredWorkers * 96 * 1024);
+    if (speed < slowLine && !this.slowLimitIntentional(task)) {
+      state.slowStreak++;
+      state.fastStreak = 0;
+    } else if (speed > Math.max(512 * 1024, state.desiredWorkers * 256 * 1024)) {
+      state.fastStreak++;
+      state.slowStreak = 0;
+    } else {
+      state.slowStreak = 0;
+      state.fastStreak = 0;
+    }
+    if (!state.dropDisabled && state.desiredWorkers > 1 &&
+      state.slowStreak >= 2 && now - state.lastAdjustAt >= 30000) {
+      state.beforeWorkers = state.desiredWorkers;
+      state.beforeSpeed = speed;
+      state.desiredWorkers = Math.max(1, Math.ceil(state.desiredWorkers / 2));
+      state.backoffLevel++;
+      state.lastAdjustAt = now;
+      state.restoreCheckAt = now + 20000;
+      state.slowStreak = 0;
+      logWarn(`[r887] 持续慢速 ${Math.round(speed / 1024)} KB/s，连接 ` +
+        `${state.beforeWorkers}→${state.desiredWorkers}，退避等级 ${state.backoffLevel}: ${task.fileName}`);
+      return;
+    }
+    if (state.desiredWorkers < state.maxWorkers && state.fastStreak >= 3 &&
+      now - state.lastAdjustAt >= 60000) {
+      state.desiredWorkers++;
+      if (state.backoffLevel > 0) {
+        state.backoffLevel--;
+      }
+      state.lastAdjustAt = now;
+      state.fastStreak = 0;
+      logInfo(`[r887] 速度回升 ${Math.round(speed / 1024)} KB/s，连接恢复到 ` +
+        `${state.desiredWorkers}: ${task.fileName}`);
+    }
+  }
+
+  /** r887：慢速模式块间退避毫秒（0=不退避）。慢速下 1MiB 子块本就要
+   * 数秒，块间歇 200~800ms 对总速影响可忽略，但减少请求/落库突发。 */
+  private slowChunkGapMs(taskId: string): number {
+    const state: SlowDownloadState | undefined = this.slowModes.get(taskId);
+    if (state === undefined || state.backoffLevel <= 0) {
+      return 0;
+    }
+    return Math.min(800, 200 * state.backoffLevel);
+  }
+
+  /** r887：原生分段动态 worker 池。worker 槽位固定 0..max-1，生效
+   * 连接数由 state.desiredWorkers 控制：槽位 >= desired 的 worker 在
+   * 子块边界让出当前段（进度已落盘、回 PENDING）后停放，不占连接；
+   * 速度回升 desired 加回时停放 worker 自动醒来续拉。任一 worker
+   * 真失败后不再领新段，在途段写完统一抛错（少做无用功、少发热）。 */
+  private async runAdaptiveSegmented(task: DownloadTaskInfo, fd: number,
+    scheduler: MirrorScheduler | undefined, maxWorkers: number): Promise<void> {
+    const state: SlowDownloadState = new SlowDownloadState(
+      maxWorkers, Date.now(), task.downloadedSize);
+    this.slowModes.set(task.id, state);
+    const claimed: Set<number> = new Set<number>();
+    const errors: WorkerError[] = [];
+    try {
+      const workers: Promise<void>[] = [];
+      for (let slot = 0; slot < maxWorkers; slot++) {
+        const mySlot: number = slot;
+        workers.push((async (): Promise<void> => {
+          while (true) {
+            if (this.pauseFlags.has(task.id) || this.cancelFlags.has(task.id) ||
+              errors.length > 0) {
+              return;
+            }
+            if (task.segments.every((s: SegmentInfo): boolean =>
+              s.status === SegmentStatus.DONE)) {
+              return;
+            }
+            this.evaluateSlowMode(task);
+            if (mySlot >= state.desiredWorkers) {
+              await DownloadEngine.sleep(1000);
+              continue;
+            }
+            let seg: SegmentInfo | undefined = undefined;
+            for (const cand of task.segments) {
+              if (cand.status !== SegmentStatus.DONE && !claimed.has(cand.index)) {
+                seg = cand;
+                break;
+              }
+            }
+            if (seg === undefined) {
+              if (claimed.size === 0) {
+                return;
+              }
+              await DownloadEngine.sleep(250);
+              continue;
+            }
+            claimed.add(seg.index);
+            try {
+              await this.downloadSegment(task, seg, fd, scheduler, mySlot);
+            } catch (e) {
+              errors.push(new WorkerError(e instanceof Error ? e : new Error(`${e}`)));
+              return;
+            } finally {
+              claimed.delete(seg.index);
+            }
+          }
+        })());
+      }
+      await Promise.all(workers);
+    } finally {
+      this.slowModes.delete(task.id);
+    }
+    if (this.pauseFlags.has(task.id) || this.cancelFlags.has(task.id)) {
+      return;
+    }
+    if (errors.length > 0) {
+      throw errors[0].error;
+    }
+  }
+
   /** 多线程分段下载 */
   private async runSegmented(task: DownloadTaskInfo, scheduler?: MirrorScheduler): Promise<void> {
     // 续传初始进度：以各段已写总和为地板立即上报，卡面不从 0B 起跳
@@ -6476,7 +7101,20 @@ export class DownloadEngine {
         this.pikpakModes.set(task.id, pikpakState);
       }
       try {
-        while (true) {
+        if (pikpakState === null) {
+          // r887：普通/多镜像分段走慢速自适应动态池（持续慢速自动降
+          // 连接+退避，见 runAdaptiveSegmented）；高级下载方式恒 1 连接
+          // 尊重用户设置，多镜像封顶 4 不变。
+          const pendingCount: number =
+            task.segments.filter((s) => s.status !== SegmentStatus.DONE).length;
+          const workerCount: number = SettingsStore.getInstance().advanceDownloadMethod ?
+            1 : Math.max(1, Math.min(
+              scheduler ? Math.min(4, maxThreads) : maxThreads, pendingCount));
+          await this.runAdaptiveSegmented(task, fd, scheduler, workerCount);
+          if (this.pauseFlags.has(task.id) || this.cancelFlags.has(task.id)) {
+            return;
+          }
+        } else while (true) {
           const pending: SegmentInfo[] =
             task.segments.filter((s) => s.status !== SegmentStatus.DONE);
           if (pending.length === 0) {
@@ -6616,7 +7254,9 @@ export class DownloadEngine {
           const acceptDynamic: boolean = size >= 0 &&
             await this.acceptUnstableSize(task, size, '分段下载');
           if (!acceptDynamic) {
-            throw new Error(`文件大小不符（应为 ${task.totalSize} 字节，实际 ${size} 字节），已停止并标记失败`);
+            logWarn(`[r936] 大小不一致 downloaded=${size} total=${task.totalSize} ` +
+              `判失败重试（分段下载收尾核对）`);
+            throw new Error(`${ERR_SHORT_READ}: 文件大小不符（应为 ${task.totalSize} 字节，实际 ${size} 字节），已停止并标记失败`);
           }
           task.totalSize = size;
         }
@@ -6719,7 +7359,7 @@ export class DownloadEngine {
    * 单块缓冲封顶，不再整段加载 ArrayBuffer。返回本段已写字节。 */
   private async pullChunks(task: DownloadTaskInfo, seg: SegmentInfo, fd: number,
     sourceUrl: string, headers: Record<string, string>, ifRange: string,
-    trackProgress: (received: number) => void): Promise<number> {
+    trackProgress: (received: number) => void, slot: number = -1): Promise<number> {
     // r814：PikPak 单连接子块 256KiB→4MiB（请求/落库/限速开销摊薄，
     // 单连接约 500KB/s 的主因是小块往返与逐块提交）；并行阶段 1MiB
     // （被拒时在途浪费小、停得快）。开了限速按约 1 秒额度封顶防突发。
@@ -6754,7 +7394,7 @@ export class DownloadEngine {
           if (pf.active) {
             trackProgress(pf.base + received);
           }
-        }, ifRange, task.totalSize);
+        }, ifRange, task.totalSize, this.segmentHooks(task.id));
       // 写盘期间预取失败先吞 unhandled，消费时 await 原 Promise 照常抛
       pf.promise.catch((): void => {});
       return pf;
@@ -6766,22 +7406,42 @@ export class DownloadEngine {
       if (pikpakState !== undefined && pikpakState.stopPhase) {
         break;
       }
+      // r887：慢速降连接后超额 worker 在子块边界让出本段（进度已落盘）
+      const slowState: SlowDownloadState | undefined = this.slowModes.get(task.id);
+      if (slot >= 0 && slowState !== undefined && slot >= slowState.desiredWorkers) {
+        break;
+      }
       const from: number = seg.start + seg.downloaded;
       const to: number = Math.min(seg.end, from + CHUNK - 1);
       let buffer: ArrayBuffer;
-      if (prefetch !== null && prefetch.from === from && prefetch.promise !== null) {
-        const pf: ChunkPrefetch = prefetch;
-        prefetch = null;
-        pf.active = true;
-        trackProgress(pf.base + pf.received);
-        buffer = await (pf.promise as Promise<ArrayBuffer>);
-      } else {
-        prefetch = null;
-        const baseAtChunk: number = receivedBase;
-        buffer = await HttpClient.fetchRange(sourceUrl, from, to,
-          headers, (received: number): void => {
-            trackProgress(baseAtChunk + received);
-          }, ifRange, task.totalSize);
+      const epochAtChunk: number = this.netInterruptEpoch.get(task.id) ?? 0;
+      try {
+        if (prefetch !== null && prefetch.from === from && prefetch.promise !== null) {
+          const pf: ChunkPrefetch = prefetch;
+          prefetch = null;
+          pf.active = true;
+          trackProgress(pf.base + pf.received);
+          buffer = await (pf.promise as Promise<ArrayBuffer>);
+        } else {
+          prefetch = null;
+          const baseAtChunk: number = receivedBase;
+          buffer = await HttpClient.fetchRange(sourceUrl, from, to,
+            headers, (received: number): void => {
+              trackProgress(baseAtChunk + received);
+            }, ifRange, task.totalSize, this.segmentHooks(task.id));
+        }
+      } catch (e) {
+        // r882：暂停/取消秒断在途请求后立即退出，不进重试退避；
+        // 切网打断不计失败，从同一偏移（已落盘进度不变）立即重拉子块。
+        if (this.pauseFlags.has(task.id) || this.cancelFlags.has(task.id)) {
+          break;
+        }
+        if ((this.netInterruptEpoch.get(task.id) ?? 0) !== epochAtChunk) {
+          logInfo(`[r882] 切网打断分段 ${seg.index} 子块，新网络立即重拉（偏移 ${from}）`);
+          await DownloadEngine.sleep(500);
+          continue;
+        }
+        throw e instanceof Error ? e : new Error(`${e}`);
       }
       // r813：接受缩短的 206 子区间，写实际字节，下一块从 end+1 继续
       const actual: number = buffer.byteLength;
@@ -6801,6 +7461,13 @@ export class DownloadEngine {
       await this.finishSegment(task, seg, fd, buffer, from, actual);
       totalWritten += actual;
       receivedBase += actual;
+      // r887：子块边界评估慢速并按退避等级歇一拍再拉下一块
+      this.evaluateSlowMode(task);
+      const gapMs: number = this.slowChunkGapMs(task.id);
+      if (gapMs > 0 && seg.start + seg.downloaded <= seg.end &&
+        !this.pauseFlags.has(task.id) && !this.cancelFlags.has(task.id)) {
+        await DownloadEngine.sleep(gapMs);
+      }
       // r814：单连接预算扣减，跑满停阶段切回并行探活
       if (pikpakState !== undefined && pikpakState.single &&
         pikpakState.budgetLeft > 0) {
@@ -6815,12 +7482,17 @@ export class DownloadEngine {
 
   private async pullChunksViaWebView(task: DownloadTaskInfo, seg: SegmentInfo,
     fd: number, headers: Record<string, string>,
-    trackProgress: (received: number) => void): Promise<number> {
+    trackProgress: (received: number) => void, slot: number = -1): Promise<number> {
     const CHUNK: number = 1024 * 1024;
     let totalWritten: number = 0;
     let receivedBase: number = 0;
     while (seg.start + seg.downloaded <= seg.end) {
       if (this.pauseFlags.has(task.id) || this.cancelFlags.has(task.id)) {
+        break;
+      }
+      // r887：与原生路同口径，超额 worker 子块边界让出
+      const slowState: SlowDownloadState | undefined = this.slowModes.get(task.id);
+      if (slot >= 0 && slowState !== undefined && slot >= slowState.desiredWorkers) {
         break;
       }
       const from: number = seg.start + seg.downloaded;
@@ -6834,6 +7506,12 @@ export class DownloadEngine {
       await this.finishSegment(task, seg, fd, buffer, from, expected);
       totalWritten += expected;
       receivedBase += expected;
+      this.evaluateSlowMode(task);
+      const gapMs: number = this.slowChunkGapMs(task.id);
+      if (gapMs > 0 && seg.start + seg.downloaded <= seg.end &&
+        !this.pauseFlags.has(task.id) && !this.cancelFlags.has(task.id)) {
+        await DownloadEngine.sleep(gapMs);
+      }
     }
     return totalWritten;
   }
@@ -6907,7 +7585,7 @@ export class DownloadEngine {
   }
 
   private async downloadSegment(task: DownloadTaskInfo, seg: SegmentInfo, fd: number,
-    scheduler?: MirrorScheduler): Promise<void> {
+    scheduler?: MirrorScheduler, slot: number = -1): Promise<void> {
     seg.status = SegmentStatus.DOWNLOADING;
     const ifRange: string = task.etag.length > 0 ? task.etag : task.lastModified;
     let attempt = 0;
@@ -6935,6 +7613,13 @@ export class DownloadEngine {
         seg.status = SegmentStatus.PENDING;
         return;
       }
+      // r887：重试前已降连接的超额 worker 直接让出，不再重打
+      const slowState0: SlowDownloadState | undefined = this.slowModes.get(task.id);
+      if (slot >= 0 && slowState0 !== undefined && slot >= slowState0.desiredWorkers &&
+        (seg.status as SegmentStatus) !== SegmentStatus.DONE) {
+        seg.status = SegmentStatus.PENDING;
+        return;
+      }
       const from: number = seg.start + seg.downloaded;
       // Phase 4：本段本轮的源（无调度器=主 URL）；请求头按源 host 现拼
       const sourceUrl: string = scheduler ? scheduler.pick(seg.index, attempt) : task.url;
@@ -6949,6 +7634,9 @@ export class DownloadEngine {
         lastReceived = received;
         if (delta > 0) {
           task.downloadedSize += delta;
+          // r887：数据到达即驱动慢速评估（内部 10 秒一窗节流），
+          // 不等 1MiB 子块写完才发现持续慢速
+          this.evaluateSlowMode(task);
           this.emitProgress(task, false);
         }
       };
@@ -6958,7 +7646,7 @@ export class DownloadEngine {
         if (this.webViewPreferredTasks.has(task.id)) {
           webViewTried = true;
           try {
-            await this.pullChunksViaWebView(task, seg, fd, headers, trackProgress);
+            await this.pullChunksViaWebView(task, seg, fd, headers, trackProgress, slot);
           } catch (e) {
             logWarn(`分段 ${seg.index} WebView 拉取失败（${(e as Error).message}），改回原生再试`);
             this.webViewPreferredTasks.delete(task.id);
@@ -6967,15 +7655,18 @@ export class DownloadEngine {
               task.downloadedSize - Math.max(0, lastReceived - writtenWeb));
             lastReceived = writtenWeb;
             await this.pullChunks(task, seg, fd, sourceUrl, headers, ifRange,
-              (received: number): void => { trackProgress(writtenWeb + received); });
+              (received: number): void => { trackProgress(writtenWeb + received); }, slot);
           }
         } else {
-          await this.pullChunks(task, seg, fd, sourceUrl, headers, ifRange, trackProgress);
+          await this.pullChunks(task, seg, fd, sourceUrl, headers, ifRange, trackProgress, slot);
         }
         const pikpakState1: PikPakAdaptiveState | undefined = this.pikpakModes.get(task.id);
+        const slowState1: SlowDownloadState | undefined = this.slowModes.get(task.id);
+        const slowYielded: boolean = slot >= 0 && slowState1 !== undefined &&
+          slot >= slowState1.desiredWorkers;
         if ((seg.status as SegmentStatus) !== SegmentStatus.DONE &&
           !this.pauseFlags.has(task.id) && !this.cancelFlags.has(task.id) &&
-          !(pikpakState1 !== undefined && pikpakState1.stopPhase)) {
+          !(pikpakState1 !== undefined && pikpakState1.stopPhase) && !slowYielded) {
           throw new Error('分段下载失败');
         }
         if ((seg.status as SegmentStatus) !== SegmentStatus.DONE) {
@@ -6987,6 +7678,11 @@ export class DownloadEngine {
         return;
       } catch (e) {
         const msg: string = (e as Error).message;
+        // r882：暂停/取消优先级最高——秒断引发的错误不重试、不退避、不走 WebView 兜底
+        if (this.pauseFlags.has(task.id) || this.cancelFlags.has(task.id)) {
+          seg.status = SegmentStatus.PENDING;
+          return;
+        }
         // 远端变化 / 不支持 Range 属于“需要整任务重来”，交给上层处理，别在这里空转重试
         if (msg.startsWith(ERR_REMOTE_CHANGED) || msg.startsWith(ERR_RANGE_UNSUPPORTED)) {
           throw e instanceof Error ? e : new Error(msg);
@@ -7062,11 +7758,17 @@ export class DownloadEngine {
                 webReceived = received;
                 if (delta > 0) {
                   task.downloadedSize += delta;
+                  this.evaluateSlowMode(task);
                   this.emitProgress(task, false);
                 }
-              });
-            logWarn(`分段 ${seg.index} 原生拉取失败（${msg}），改走 WebView 已拉到`);
+              }, slot);
             this.webViewPreferredTasks.add(task.id);
+            if ((seg.status as SegmentStatus) !== SegmentStatus.DONE) {
+              // r887：慢速降连接让出/暂停，进度保留回 PENDING
+              seg.status = SegmentStatus.PENDING;
+              return;
+            }
+            logWarn(`分段 ${seg.index} 原生拉取失败（${msg}），改走 WebView 已拉到`);
             return;
           } catch (webErr) {
             const webWritten: number = seg.downloaded - webSegStart;
@@ -7156,7 +7858,17 @@ export class DownloadEngine {
           }
           throw e instanceof Error ? e : new Error('分段下载失败');
         }
-        await DownloadEngine.sleep(1000 * Math.pow(2, attempt - 1));
+        // r887：慢速模式分段重试长退避（5/10 秒+抖动），不再 1/2 秒
+        // 高频重打慢速/限流服务器；普通速度维持原 1/2 秒。
+        const slowStateR: SlowDownloadState | undefined = this.slowModes.get(task.id);
+        if (slowStateR !== undefined && slowStateR.backoffLevel > 0) {
+          const backoffMs: number = Math.min(30000,
+            5000 * Math.pow(2, attempt - 1)) + Math.floor(Math.random() * 1000);
+          logWarn(`[r887] 分段 ${seg.index} 慢速退避 ${Math.round(backoffMs / 1000)} 秒后重试`);
+          await DownloadEngine.sleep(backoffMs);
+        } else {
+          await DownloadEngine.sleep(1000 * Math.pow(2, attempt - 1));
+        }
       }
     }
   }
@@ -7445,15 +8157,37 @@ export class DownloadEngine {
     // ③沙箱内完成校验（不碰最终路径）
     const written: number = result.written;
     task.downloadedSize = written;
-    if (task.totalSize < 0 || result.total > 0) {
-      task.totalSize = result.total > 0 ? result.total : written;
+    // r936：已知总大小取三源最大值核对——task.totalSize（探测/
+    // 候选透传）、本响应声明 result.total（Content-Length/
+    // Content-Range）。此前 result.total>0 就覆盖 task.totalSize，
+    // 本响应声明偏小（或进度估算污染）时截断文件与被覆盖后的
+    // 总量自洽、直接判完成；现在任一已知且不一致都进复探判定，
+    // 复探坐实动态内容才接受（r432 口径不变）。
+    let knownTotal: number = Math.max(task.totalSize, result.total);
+    if (knownTotal <= 0 && written > 0 && !task.isM3u8 && !task.isMpd &&
+      task.audioUrl.length === 0) {
+      // 全程未知总量：落位前复探一次 Content-Length 补已知总量
+      knownTotal = await this.probeKnownTotal(task);
+    }
+    if (knownTotal > 0) {
+      task.totalSize = knownTotal;
     }
     if (task.totalSize > 0 && written !== task.totalSize) {
       const acceptDynamic: boolean = await this.acceptUnstableSize(task, written, '流式下载');
       if (!acceptDynamic) {
-        this.removeTempQuietly(tempPath);
-        throw new Error(`文件大小不符（应为 ${task.totalSize} 字节，实际 ${written} 字节）`);
+        logWarn(`[r936] 大小不一致 downloaded=${written} total=${task.totalSize} ` +
+          `判失败重试（流式下载不落位成品，半成品保留 Range 续传）`);
+        if (written > task.totalSize) {
+          // 超长半成品续传无意义（下轮 existingSize>total 也会删），
+          // 当场清掉；偏小保留供 Range 追加补齐，不从头重下。
+          this.removeTempQuietly(tempPath);
+        }
+        throw new Error(`${ERR_SHORT_READ}: 文件大小不符（应为 ${task.totalSize} 字节，实际 ${written} 字节）`);
       }
+      task.totalSize = written;
+    }
+    if (task.totalSize <= 0) {
+      // 总大小全未知且复探也探不到：按实际落盘收尾，不误杀
       task.totalSize = written;
     }
 
@@ -7665,6 +8399,27 @@ export class DownloadEngine {
         // 桥不可用时静默：Go 侧 EOF 重试仍会清池兜底
       });
     }
+    // r882：真切网打断在途分段请求——旧网卡半开连接只会死等 readTimeout
+    // （夸克 58GB 切网后挂着不恢复实证）；代次+1 后 pullChunks 不计失败
+    // 立即在新网络重拉同一子块。与清池/HLS 打断同属正确性动作，不受
+    // 切网重连开关 gate（开关只管叫醒退避任务）。
+    this.tasks.forEach((t: DownloadTaskInfo): void => {
+      if (t.status === TaskStatus.DOWNLOADING &&
+        this.activeSegmentRequests.has(t.id)) {
+        this.netInterruptEpoch.set(t.id,
+          (this.netInterruptEpoch.get(t.id) ?? 0) + 1);
+        // 只断分段请求，不动单流（单流秒断会落 aria2 兜底误判）
+        const segReqs: Set<http.HttpRequest> | undefined =
+          this.activeSegmentRequests.get(t.id);
+        if (segReqs) {
+          this.activeSegmentRequests.delete(t.id);
+          segReqs.forEach((r: http.HttpRequest): void => {
+            try { r.destroy(); } catch (e) { /* 忽略 */ }
+          });
+          logInfo(`[r882] 切网打断在途分段请求 ${segReqs.size} 条: ${t.fileName}`);
+        }
+      }
+    });
     if (!SettingsStore.getInstance().networkSwitchReconnect) {
       return;
     }

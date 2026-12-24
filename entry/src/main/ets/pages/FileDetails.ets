@@ -90,7 +90,7 @@ export struct FileDetails {
               this.allSelected = false;
             })
         }
-      }.padding({ left: 16, right: 16, top: Math.max(this.topInsetVp, 36) + 12, bottom: 4 }).width('100%')
+      }.padding({ left: 16, right: 16, top: Math.max(this.topInsetVp, 36) + 56, bottom: 4 }).width('100%')
 
       FileListView({
         multiSelect: $multiSelect,

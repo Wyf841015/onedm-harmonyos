@@ -25,7 +25,7 @@ import { Grabber, GrabbedLink } from '../services/Grabber';
 import { sanitizeGrabQueueLinks, GrabQueueSanitizeResult, isCaptureNoiseUrl } from '../services/GrabQueueSanitizer';
 import { SettingsStore, SEARCH_ENGINES, SearchEngine } from '../services/SettingsStore';
 import { AdBlocker } from '../services/AdBlocker';
-import { FilterMatch, ResourceType } from '../services/FilterEngine';
+import { FilterMatch, ResourceType, isExtendedCosmeticSelector } from '../services/FilterEngine';
 import { FilterSourceStore } from '../services/FilterSourceStore';
 import { PasswordStore } from '../services/PasswordStore';
 import { CapturedLinksStore } from '../services/CapturedLinksStore';
@@ -53,6 +53,7 @@ import { BrowserGateHosts } from '../services/BrowserGateHosts';
 import { NavWebFetcher } from '../services/NavWebFetcher';
 import { formatSize, isHashLikeName, isGenericMediaName, fallbackMediaName, guessFileName, hostOf, registrableDomain, redirectorTarget, sameUrl, isMediaContentType, isM3u8ContentType, encodeUrlForLoad, isHlsTechName, hlsTitleFileName, titleAsPrefix, isStubMediaName, hostnameOf } from '../utils/UrlUtils';
 import { logInfo, logWarn, redactUrlForLog } from '../utils/Logger';
+import { LOGIN_HINT_YOUTUBE_AGE, logLoginHint } from '../utils/LoginHints';
 import { calcMenuWidth } from '../utils/MenuWidth';
 import { MountTrace } from '../utils/MountTrace';
 import { Immersive, AvoidAreaSize } from '../services/Immersive';
@@ -126,8 +127,9 @@ const SNIFF_SCRIPT: string = `(function () {
   try {
     var _ct = document.title || '';
     var _cb = '';
-    try { _cb = (document.body && document.body.innerText) || ''; } catch (e) {}
-    if (!_cb) { try { _cb = (document.documentElement && document.documentElement.innerText) || ''; } catch (e2) {} }
+    // r942：innerText 强制布局改 textContent 截断（只用前 2000 字判验证页）
+    try { _cb = ((document.body && document.body.textContent) || '').substring(0, 2000); } catch (e) {}
+    if (!_cb) { try { _cb = ((document.documentElement && document.documentElement.textContent) || '').substring(0, 2000); } catch (e2) {} }
     // B-M10：正文仅出现 Cloudflare 字样（如页脚）不算验证页，须与验证特征同现；
     // 标题命中或正文强特征（正在进行安全验证/Checking your browser 等）才跳过钩子。
     var _cbf = _cb.substring(0, 2000);
@@ -142,6 +144,11 @@ const SNIFF_SCRIPT: string = `(function () {
     if (_isCf) return;
   } catch (e) {}
   window.__onedmHooked = true;
+  // r944 B站登录风控/极验会指纹检测被改过的 fetch/XHR/Worker（同 r88
+  // Cloudflare 口径）：bilibili.com 页不装网络钩子，只留 DOM 视频扫描
+  // 与 WebFetch；抓取靠 onInterceptRequest 网络层 + DOM，候选不丢。
+  var __onedmBili = false;
+  try { __onedmBili = /(^|\.)bilibili\.com$/i.test(location.hostname || ''); } catch (e) {}
   var __onedmFetchAborts = {};
   // 报一次浏览器真实 UA 给下载器（备份：onPageEnd 的 runJavaScript 万一抓不到，这里还有一道）
   try { if (navigator.userAgent) { JSInterface.onUserAgent(navigator.userAgent); } } catch (e) {}
@@ -317,7 +324,7 @@ const SNIFF_SCRIPT: string = `(function () {
     var total = 0;
     var budget = 2000;
     function walk(val, depth) {
-      if (budget <= 0 || total > 524288 || depth > 6 || val === null || val === undefined) return;
+      if (budget <= 0 || total > 131072 || depth > 6 || val === null || val === undefined) return;
       budget--;
       if (typeof val === 'string') {
         var t = val.length > 4096 ? val.substring(0, 4096) : val;
@@ -340,59 +347,79 @@ const SNIFF_SCRIPT: string = `(function () {
     }
     try { walk(data, 0); } catch (e) {}
     var out = parts.join(' ');
-    return out.length > 524288 ? out.substring(0, 524288) : out;
+    return out.length > 131072 ? out.substring(0, 131072) : out;
   }
   function mineBodyUrls(text, headersJson, contentType, sourceUrl) {
     if (!__BODY_MINE__ || typeof text !== 'string' || text.length < 8) return;
-    try {
-      var ct = String(contentType || '').split(';')[0].trim().toLowerCase();
-      if (ct && ct.indexOf('json') < 0 && ct.indexOf('text/') !== 0 &&
-          ct.indexOf('javascript') < 0 && ct.indexOf('xml') < 0 &&
-          ct.indexOf('xhtml') < 0) return;
-      // 上限 512KB：接口 JSON 远小于此，超大正文只挖前段，防页面卡顿
-      var body = text.length > 524288 ? text.substring(0, 524288) : text;
-      // 二进制响应跳过（含大量 NUL 字节的不是文本接口）
-      var nul = 0;
-      for (var i = 0; i < body.length && i < 4096; i++) { if (body.charCodeAt(i) === 0) nul++; }
-      if (nul > 8) return;
-      // r638 深度反转义：Unicode 转义、反斜杠转义、&amp; 先还原再匹配，否则藏在
-      // JSON 接口里的转义播放地址挖不到。反斜杠一律用 String.fromCharCode(92)
-      // 拼装、源码零反斜杠字面量——模板字符串会吃掉一层转义，写正则字面量必静默失效
-      // （r637 审计实证）。占位符只出现一次赋局部变量，云端 bodyScanRegex 真实生效。
-      var BS = String.fromCharCode(92);
-      body = body.replace(new RegExp(BS + BS + 'u([0-9a-fA-F]{4})', 'g'), function (mm, hex) {
-        return String.fromCharCode(parseInt(hex, 16));
-      }).split(BS + '/').join('/').replace(/&amp;/g, '&');
-      var re = null;
-      var scanReSrc = __BODY_SCAN_REGEX__;
+    var ct = String(contentType || '').split(';')[0].trim().toLowerCase();
+    if (ct && ct.indexOf('json') < 0 && ct.indexOf('text/') !== 0 &&
+        ct.indexOf('javascript') < 0 && ct.indexOf('xml') < 0 &&
+        ct.indexOf('xhtml') < 0) return;
+    // r942：上限 512KB -> 128KB，且不再同步整段扫描——32KB 切片经
+    // requestIdleCallback（无则 setTimeout 0）逐片挖，页面主线程
+    // 每片只付一小段正则+反转义，滚动/播放不再被接口响应堵住。
+    var body = text.length > 131072 ? text.substring(0, 131072) : text;
+    // 二进制响应跳过（含大量 NUL 字节的不是文本接口）
+    var nul = 0;
+    for (var i = 0; i < body.length && i < 4096; i++) { if (body.charCodeAt(i) === 0) nul++; }
+    if (nul > 8) return;
+    var state = { pos: 0, count: 0, iter: 0 };
+    function schedule() {
+      if (typeof requestIdleCallback === 'function') {
+        requestIdleCallback(scanChunk, { timeout: 500 });
+      } else {
+        setTimeout(scanChunk, 0);
+      }
+    }
+    function scanChunk() {
       try {
-        if (scanReSrc) re = new RegExp(scanReSrc, 'gi');
-      } catch (eRe) { re = null; }
-      if (!re) {
-        re = /https?:\\/\\/[^\\s"'<>\\\\]+?\\.(m3u8|mpd|mp4|flv|m4s)(?:\\?[^\\s"'<>\\\\]*)?/gi;
-      }
-      var m;
-      var count = 0;
-      var iter = 0;
-      while ((m = re.exec(body)) !== null && count < 8 && iter < 64) {
-        iter++;
-        var u = m[0];
-        if (!u) { re.lastIndex++; continue; }
-        // B-M15：去重记已报请求头签名——后到接口带更新的头时重报，
-        // 不再被首次无头上报永久挡住；同头重复仍去重。
-        var minedHeaders = scopedMinedHeaders(headersJson || '', sourceUrl || '', u);
-        if (minedSeen[u] !== undefined &&
-            (!minedHeaders || minedSeen[u] === minedHeaders)) continue;
-        if (minedSeen[u] === undefined) {
-          minedSeenKeys.push(u);
-          while (minedSeenKeys.length > 512) delete minedSeen[minedSeenKeys.shift()];
+        var end = Math.min(state.pos + 32768, body.length);
+        var chunk = body.substring(state.pos, end);
+        // r638 深度反转义：Unicode 转义、反斜杠转义、&amp; 先还原再匹配，
+        // 否则藏在 JSON 接口里的转义播放地址挖不到。反斜杠一律用
+        // String.fromCharCode(92) 拼装、源码零反斜杠字面量（模板字符串
+        // 会吃掉一层转义）。占位符只出现一次赋局部变量，云端
+        // bodyScanRegex 真实生效。
+        var BS = String.fromCharCode(92);
+        chunk = chunk.replace(new RegExp(BS + BS + 'u([0-9a-fA-F]{4})', 'g'), function (mm, hex) {
+          return String.fromCharCode(parseInt(hex, 16));
+        }).split(BS + '/').join('/').replace(/&amp;/g, '&');
+        var re = null;
+        var scanReSrc = __BODY_SCAN_REGEX__;
+        try {
+          if (scanReSrc) re = new RegExp(scanReSrc, 'gi');
+        } catch (eRe) { re = null; }
+        if (!re) {
+          re = /https?:\\/\\/[^\\s"'<>\\\\]+?\\.(m3u8|mpd|mp4|flv|m4s)(?:\\?[^\\s"'<>\\\\]*)?/gi;
         }
-        minedSeen[u] = minedHeaders;
-        count++;
-        // 带原请求头上报：签名站挖出的地址没头容易 403
-        report(u, minedHeaders, '');
-      }
-    } catch (e) {}
+        var m;
+        while ((m = re.exec(chunk)) !== null && state.count < 8 && state.iter < 64) {
+          var u = m[0];
+          if (!u) { re.lastIndex++; continue; }
+          // B-M15：去重记已报请求头签名——后到接口带更新的头时重报，
+          // 不再被首次无头上报永久挡住；同头重复仍去重（切片重叠区
+          // 的重复命中也靠这里挡掉，不计入 iter 配额）。
+          var minedHeaders = scopedMinedHeaders(headersJson || '', sourceUrl || '', u);
+          if (minedSeen[u] !== undefined &&
+              (!minedHeaders || minedSeen[u] === minedHeaders)) continue;
+          state.iter++;
+          if (minedSeen[u] === undefined) {
+            minedSeenKeys.push(u);
+            while (minedSeenKeys.length > 512) delete minedSeen[minedSeenKeys.shift()];
+          }
+          minedSeen[u] = minedHeaders;
+          state.count++;
+          // 带原请求头上报：签名站挖出的地址没头容易 403
+          report(u, minedHeaders, '');
+        }
+        if (end < body.length && state.count < 8 && state.iter < 64) {
+          // 下一片回退 2KB 重叠，跨界 URL/转义序列在下一片完整出现
+          state.pos = Math.max(0, end - 2048);
+          schedule();
+        }
+      } catch (e) {}
+    }
+    schedule();
   }
   // r86 原版 1DM 的做法：响应一到就按 Content-Type 认媒体，不等 body 被读成 text。
   // 播放器用 arrayBuffer() 读清单时 text() 不会被调，无后缀地址靠正文认不到；
@@ -459,6 +486,7 @@ const SNIFF_SCRIPT: string = `(function () {
     } catch (e) {}
   }
   try {
+    if (!__onedmBili) {
     var origSetHeader = XMLHttpRequest.prototype.setRequestHeader;
     XMLHttpRequest.prototype.setRequestHeader = function (header, value) {
       try {
@@ -643,7 +671,7 @@ const SNIFF_SCRIPT: string = `(function () {
                 for (var i = 0; i < 7; i++) { head += String.fromCharCode(headBytes[i]); }
                 if (head === '#EXTM3U') {
                   report(u, hFinal, new TextDecoder().decode(buf));
-                } else if (buf.byteLength <= 524288) {
+                } else if (buf.byteLength <= 131072) {
                   // r716②+r583：arrayBuffer 读 JSON 接口时补正文过筛；只解码文本类
                   // Content-Type（或无 CT 时靠 mineBodyUrls 的 NUL 检测兜底），
                   // 图片/音视频等二进制不全量解码，防卡顿。
@@ -800,6 +828,7 @@ const SNIFF_SCRIPT: string = `(function () {
         } catch (e) {}
       }
     } catch (e) {}
+    } // r944 bili-lite 网络钩子结束
     scanVideos();
     // 播放器可能在注入之后才设置 video.src，定时复查；播放开始时也立即查一次。
     // 5 秒（原来是 2 秒）并且页面不可见时跳过：视频页上这个定时器会一直陪着耗电，
@@ -1230,16 +1259,18 @@ const SELECTION_SCRIPT: string = `(function () {
   window.__onedmSelectionHooked = true;
   var st = document.createElement('style');
   st.id = '__onedm-selection';
-  st.textContent = '*{-webkit-user-select:text !important;user-select:text !important;-webkit-touch-callout:default !important;}';
+  if ('__SEL__' === '1') { st.textContent = '*{-webkit-user-select:text !important;user-select:text !important;}'; }
   (document.head || document.documentElement).appendChild(st);
-  document.onselectstart = null;
-  document.oncontextmenu = null;
-  document.oncopy = null;
-  document.oncut = null;
-  document.onpaste = null;
-  document.addEventListener('selectstart', function (e) { e.stopPropagation(); }, true);
-  document.addEventListener('contextmenu', function (e) { e.stopPropagation(); }, true);
-  document.addEventListener('copy', function (e) { e.stopPropagation(); }, true);
+  if ('__SEL__' === '1') {
+    document.onselectstart = null; document.oncopy = null;
+    document.oncut = null; document.onpaste = null;
+    document.addEventListener('selectstart', function (e) { e.stopPropagation(); }, true);
+    document.addEventListener('copy', function (e) { e.stopPropagation(); }, true);
+  }
+  if ('__CTX__' === '1') {
+    document.oncontextmenu = null;
+    document.addEventListener('contextmenu', function (e) { e.stopPropagation(); }, true);
+  }
 })();`;
 
 /** 抓取项：链接 + 是否勾选 + 探测到的元信息 */
@@ -2684,33 +2715,6 @@ struct SiteSettingsDialog {
 
   private nextTriState(v: boolean | null): boolean | null { return v === null ? true : v === true ? false : null; }
   private triStateText(v: boolean | null): string { return v === null ? '跟随全局' : v ? '开' : '关'; }
-  /** r183 M-25：三态行（跟随全局 / 开 / 关），点按钮循环切换 */
-  @Builder triRow(label: string, value: boolean | null, onChange: (v: boolean | null) => void) {
-    Row() {
-      Text(label)
-        .fontSize(15)
-        .fontColor($r('sys.color.font_primary'))
-        .layoutWeight(1)
-        .margin({ right: 8 })
-      Button(this.triStateText(value)).border({ width: 1, color: Theme.controlBorder() }).padding({ left: 8, right: 8 })
-        .height(40)
-        .fontSize(14)
-        .width(104).flexShrink(0)
-        .backgroundColor(Theme.glass()) // r818 平灰填充→通透玻璃
-        .fontColor($r('sys.color.font_primary'))
-        .borderRadius(20)
-        .onClick(() => {
-          onChange(this.nextTriState(value));
-        })
-        .systemMaterial(Theme.material())
-    }
-    .width('100%')
-    .constraintSize({ minHeight: 46 })
-    .padding({ top: 3, bottom: 3 })
-    .justifyContent(FlexAlign.SpaceBetween)
-    .alignItems(VerticalAlign.Center)
-  }
-
   build() {
     Column() {
       Text(`本站设置：${this.host}`)
@@ -2868,24 +2872,144 @@ struct SiteSettingsDialog {
       .justifyContent(FlexAlign.SpaceBetween)
       .alignItems(VerticalAlign.Center)
       // r183 M-25：新增的按站点项（ignoreSslErrors 平台不支持、thirdPartyCookies 无 Web API，不暴露）
-      this.triRow('强制允许缩放', this.localForceZoom, (v: boolean | null) => {
-        this.localForceZoom = v;
-      })
-      this.triRow('强制允许文本选择', this.localForceTextSelection, (v: boolean | null) => {
-        this.localForceTextSelection = v;
-      })
-      this.triRow('强制允许右键菜单', this.localForceContextMenu, (v: boolean | null) => {
-        this.localForceContextMenu = v;
-      })
-      this.triRow('省流量（本站不加载图片）', this.localSaveData, (v: boolean | null) => {
-        this.localSaveData = v;
-      })
-      this.triRow('发送 Do Not Track', this.localDoNotTrack, (v: boolean | null) => {
-        this.localDoNotTrack = v;
-      })
-      this.triRow('移除识别头（Referer/Cookie）', this.localRemoveIdentifyingHeaders, (v: boolean | null) => {
-        this.localRemoveIdentifyingHeaders = v;
-      })
+      Row() {
+        Text('强制允许缩放')
+          .fontSize(15)
+          .fontColor($r('sys.color.font_primary'))
+          .layoutWeight(1)
+          .margin({ right: 8 })
+        Button(this.triStateText(this.localForceZoom)).border({ width: 1, color: Theme.controlBorder() }).padding({ left: 8, right: 8 })
+          .height(40)
+          .fontSize(14)
+          .width(104).flexShrink(0)
+          .backgroundColor(Theme.glass())
+          .fontColor($r('sys.color.font_primary'))
+          .borderRadius(20)
+          .onClick(() => {
+            this.localForceZoom = this.nextTriState(this.localForceZoom);
+          })
+          .systemMaterial(Theme.material())
+      }
+      .width('100%')
+      .constraintSize({ minHeight: 46 })
+      .padding({ top: 3, bottom: 3 })
+      .justifyContent(FlexAlign.SpaceBetween)
+      .alignItems(VerticalAlign.Center)
+      Row() {
+        Text('强制允许文本选择')
+          .fontSize(15)
+          .fontColor($r('sys.color.font_primary'))
+          .layoutWeight(1)
+          .margin({ right: 8 })
+        Button(this.triStateText(this.localForceTextSelection)).border({ width: 1, color: Theme.controlBorder() }).padding({ left: 8, right: 8 })
+          .height(40)
+          .fontSize(14)
+          .width(104).flexShrink(0)
+          .backgroundColor(Theme.glass())
+          .fontColor($r('sys.color.font_primary'))
+          .borderRadius(20)
+          .onClick(() => {
+            this.localForceTextSelection = this.nextTriState(this.localForceTextSelection);
+          })
+          .systemMaterial(Theme.material())
+      }
+      .width('100%')
+      .constraintSize({ minHeight: 46 })
+      .padding({ top: 3, bottom: 3 })
+      .justifyContent(FlexAlign.SpaceBetween)
+      .alignItems(VerticalAlign.Center)
+      Row() {
+        Text('强制允许右键菜单')
+          .fontSize(15)
+          .fontColor($r('sys.color.font_primary'))
+          .layoutWeight(1)
+          .margin({ right: 8 })
+        Button(this.triStateText(this.localForceContextMenu)).border({ width: 1, color: Theme.controlBorder() }).padding({ left: 8, right: 8 })
+          .height(40)
+          .fontSize(14)
+          .width(104).flexShrink(0)
+          .backgroundColor(Theme.glass())
+          .fontColor($r('sys.color.font_primary'))
+          .borderRadius(20)
+          .onClick(() => {
+            this.localForceContextMenu = this.nextTriState(this.localForceContextMenu);
+          })
+          .systemMaterial(Theme.material())
+      }
+      .width('100%')
+      .constraintSize({ minHeight: 46 })
+      .padding({ top: 3, bottom: 3 })
+      .justifyContent(FlexAlign.SpaceBetween)
+      .alignItems(VerticalAlign.Center)
+      Row() {
+        Text('省流量（本站不加载图片）')
+          .fontSize(15)
+          .fontColor($r('sys.color.font_primary'))
+          .layoutWeight(1)
+          .margin({ right: 8 })
+        Button(this.triStateText(this.localSaveData)).border({ width: 1, color: Theme.controlBorder() }).padding({ left: 8, right: 8 })
+          .height(40)
+          .fontSize(14)
+          .width(104).flexShrink(0)
+          .backgroundColor(Theme.glass())
+          .fontColor($r('sys.color.font_primary'))
+          .borderRadius(20)
+          .onClick(() => {
+            this.localSaveData = this.nextTriState(this.localSaveData);
+          })
+          .systemMaterial(Theme.material())
+      }
+      .width('100%')
+      .constraintSize({ minHeight: 46 })
+      .padding({ top: 3, bottom: 3 })
+      .justifyContent(FlexAlign.SpaceBetween)
+      .alignItems(VerticalAlign.Center)
+      Row() {
+        Text('发送 Do Not Track（仅下载请求）')
+          .fontSize(15)
+          .fontColor($r('sys.color.font_primary'))
+          .layoutWeight(1)
+          .margin({ right: 8 })
+        Button(this.triStateText(this.localDoNotTrack)).border({ width: 1, color: Theme.controlBorder() }).padding({ left: 8, right: 8 })
+          .height(40)
+          .fontSize(14)
+          .width(104).flexShrink(0)
+          .backgroundColor(Theme.glass())
+          .fontColor($r('sys.color.font_primary'))
+          .borderRadius(20)
+          .onClick(() => {
+            this.localDoNotTrack = this.nextTriState(this.localDoNotTrack);
+          })
+          .systemMaterial(Theme.material())
+      }
+      .width('100%')
+      .constraintSize({ minHeight: 46 })
+      .padding({ top: 3, bottom: 3 })
+      .justifyContent(FlexAlign.SpaceBetween)
+      .alignItems(VerticalAlign.Center)
+      Row() {
+        Text('移除识别头（仅下载请求）')
+          .fontSize(15)
+          .fontColor($r('sys.color.font_primary'))
+          .layoutWeight(1)
+          .margin({ right: 8 })
+        Button(this.triStateText(this.localRemoveIdentifyingHeaders)).border({ width: 1, color: Theme.controlBorder() }).padding({ left: 8, right: 8 })
+          .height(40)
+          .fontSize(14)
+          .width(104).flexShrink(0)
+          .backgroundColor(Theme.glass())
+          .fontColor($r('sys.color.font_primary'))
+          .borderRadius(20)
+          .onClick(() => {
+            this.localRemoveIdentifyingHeaders = this.nextTriState(this.localRemoveIdentifyingHeaders);
+          })
+          .systemMaterial(Theme.material())
+      }
+      .width('100%')
+      .constraintSize({ minHeight: 46 })
+      .padding({ top: 3, bottom: 3 })
+      .justifyContent(FlexAlign.SpaceBetween)
+      .alignItems(VerticalAlign.Center)
       Row() {
         Text('自定义 UA')
           .fontSize(15)
@@ -3081,6 +3205,8 @@ export struct BrowserLite {
   @State topBarScroll: number = 0;
   /** 本站设置弹窗 */
   @State showSiteSettings: boolean = false;
+  @State siteSettingsTick: number = 0; // r937 保存本站设置后强制 Web 属性重算
+  private lastSiteSettingsChangedTick: number = 0;
   @State siteAdblock: boolean | null = null;
   @State siteDesktop: boolean | null = null;
   @State siteJavascript: boolean | null = null;
@@ -3104,6 +3230,8 @@ export struct BrowserLite {
   /** 搜索建议 */
   @State suggestions: string[] = [];
   @State showSuggestions: boolean = false;
+  private suggestGen: number = 0;
+  private suggestTimer: number = -1;
 
   private webController: webview.WebviewController = new webview.WebviewController();
   /** r236：隐藏的取流 WebView 控制器——只给 NavWebFetcher 用真实导航拉 HLS 清单，
@@ -3905,13 +4033,26 @@ export struct BrowserLite {
       this.lastBottomAddressBar = bottomAddrNow;
       this.addressBarAtBottom = bottomAddrNow;
     }
-    // 设置页改过“浏览器用系统 UA / 桌面模式”后回到这里即时生效（UA 没变则内部直接返回，不会重载）
     this.applyUserAgent();
+    // r938 站点列表页保存/删除后回浏览器重载当前页生效
+    const tickObj: Object | undefined = AppStorage.get('siteSettingsChangedTick');
+    const tick: number = typeof tickObj === 'number' ? tickObj : 0;
+    if (tick > 0 && tick !== this.lastSiteSettingsChangedTick) {
+      this.lastSiteSettingsChangedTick = tick;
+      this.siteSettingsTick++;
+      if (this.isBlockedUrl(this.currentUrl)) {
+        this.currentUrl = 'about:blank'; this.addressText = 'about:blank';
+        try { this.webController.loadUrl('about:blank'); } catch (e) {}
+      } else if (this.currentUrl !== 'about:blank') {
+        try { this.loadUrlApp(this.currentUrl); } catch (e) {}
+      }
+    }
     // r147 临时诊断：onPageShow 体内做完才到这里（区分卡在 onPageShow 体内还是之后）
     MountTrace.append('onPageShow 完成');
   }
 
   aboutToDisappear(): void {
+    if (this.uaFlushTimer !== -1) { clearTimeout(this.uaFlushTimer); this.uaFlushTimer = -1; }
     Theme.offThemeChanged(this.themeListener);
     this.restoreDnsAfterAutoRetry();
     this.clearPendingPassword(true);
@@ -4023,6 +4164,44 @@ export struct BrowserLite {
     return false;
   }
 
+  /** r938 搜索建议真实现：开关开+引擎有建议地址才拉，防抖250ms，迟到丢弃 */
+  private refreshSuggestions(value: string): void {
+    const q: string = value.trim();
+    if (this.suggestTimer !== -1) { clearTimeout(this.suggestTimer); this.suggestTimer = -1; }
+    const settings: SettingsStore = SettingsStore.getInstance();
+    if (!settings.searchSuggestions || q.length === 0 || q.includes('://') || q.includes('.')) {
+      this.suggestions = []; this.showSuggestions = false; return;
+    }
+    const engine = settings.getSearchEngine();
+    if (engine.suggestUrl.length === 0) { this.suggestions = []; this.showSuggestions = false; return; }
+    const gen: number = ++this.suggestGen;
+    this.suggestTimer = setTimeout(() => {
+      this.suggestTimer = -1;
+      HttpClient.fetchText(engine.suggestUrl.replace('%s', encodeURIComponent(q)), {}).then((text: string) => {
+        if (gen !== this.suggestGen) { return; }
+        const out: string[] = [];
+        try {
+          const m: RegExpMatchArray | null = text.match(/\[\s*("[^"]*"(?:\s*,\s*"[^"]*")*)\s*\]/g);
+          const parsed: Object = JSON.parse(text.substring(text.indexOf('['), text.lastIndexOf(']') + 1)) as Object;
+          const arr: Object[] = parsed as Object[];
+          const list: Object = arr.length > 1 ? arr[1] : arr[0];
+          if (Array.isArray(list)) {
+            for (const item of list as Object[]) {
+              if (typeof item === 'string' && item.length > 0) { out.push(item); }
+              if (out.length >= 8) { break; }
+            }
+          }
+        } catch (e) {
+          const re: RegExp = /"s":\s*"([^"]+)"/g;
+          let mm: RegExpExecArray | null = re.exec(text);
+          while (mm !== null && out.length < 8) { out.push(mm[1]); mm = re.exec(text); }
+        }
+        this.suggestions = out;
+        this.showSuggestions = out.length > 0;
+      }).catch(() => {});
+    }, 250);
+  }
+
   /** r373：地址行本体（搜索框 + 搜索引擎按钮 + 搜索按钮），顶部标题区与
    * 底部 chrome 共用同一构建器——同一个 TextInput 实例形态、同一套回调与
    * 横滑切标签手势，两处行为逐项一致。atBottom=true 时停靠底部：高度恒 56
@@ -4045,8 +4224,10 @@ export struct BrowserLite {
           .selectAll(true)
           .onChange((value: string) => {
             this.addressText = value;
+            this.refreshSuggestions(value);
           })
           .onSubmit(() => {
+            this.showSuggestions = false;
             this.goToAddress(this.addressText);
           })
       }.layoutWeight(1).height(40).borderRadius(20)
@@ -4158,9 +4339,14 @@ export struct BrowserLite {
             MountTrace.append('onControllerAttached');
             // controller 已挂载：交给 WebViewFetcher，原生 HttpClient 被 CDN 按 TLS 指纹 403 时走 WebView 拉流
             WebViewFetcher.setWebController(this.webController);
-            // controller 已挂载，在这里设 UA 才安全（桌面模式用桌面 UA；默认保持 ArkWeb 自带 UA）
+            // r940：挂载时恢复标签的导航已在途，此时 setCustomUserAgent 会
+            // Reload 并撞导航重入守卫崩溃。新 Web 继承应用级 UA，先记为已
+            // 下发基线；目标 UA 不同只排队，等 onPageEnd 页面稳定后再切。
             this.controllerReady = true;
-            this.applyUserAgent(true);
+            this.appliedUa = SettingsStore.getInstance().getEffectiveUserAgent(false);
+            this.uaApplied = true;
+            this.uaNavInFlight = this.currentUrl.length > 0 && this.currentUrl !== 'about:blank';
+            this.applyUserAgent();
             this.applySecureDns();
             // r182 M-27：Cookie 开关关着时清掉全部 Cookie
             this.applyCookieSetting();
@@ -4180,6 +4366,10 @@ export struct BrowserLite {
           .onInterceptRequest((event: OnInterceptRequestEvent) => {
             try {
               const reqUrl: string = event.request.getRequestUrl();
+              // r944 登录链路诊断：passport/api/geetest 请求进拦截层就记一行
+              if (!this.incognito && /(passport|api|account)\.bilibili\.com|geetest\.(com|cn)/i.test(reqUrl)) {
+                logInfo(`[r944] 登录请求到达拦截层 ${redactUrlForLog(reqUrl)}`);
+              }
               // r632：主文档异步 CSP 剥离——仅主框 GET 且命中已启用强力嗅探
               // 代发并剔除 CSP/X-Frame-Options；其余（子资源/POST/未命中）一律 null 走原生通道。
               const stripped: WebResourceResponse | null = this.maybeStripMainDocument(event, reqUrl);
@@ -4290,7 +4480,7 @@ export struct BrowserLite {
               // 无扩展名的播放器 iframe 文档被报成 video 候选，入队后探测
               // 为网页并建成 ERR_PAGE_NO_MEDIA 死任务。媒体 Accept 则作为
               // 无后缀真流的证据透传，避免入队过滤误杀。
-              if (!isDocumentRequest && !isNonMediaEndpoint && (hasMediaExt || !hasStaticExt)) {
+              if (!isDocumentRequest && !isNonMediaEndpoint && (hasMediaExt || isMediaRequest || lowerReq.includes('m3u8') || lowerReq.includes('.mpd'))) { // r941 无后缀接口不再全报，桌面页接口洪流堵主线程
                 const mediaContentType: string = acceptValue.includes('mpegurl')
                   ? 'application/vnd.apple.mpegurl'
                   : (isMediaRequest ? 'video/*' : '');
@@ -4313,6 +4503,15 @@ export struct BrowserLite {
                 return false;
               }
               const target: string = req.getRequestUrl();
+              // r940：passport 需桌面 UA 时先拦下这次导航，切完 UA 再延时打开，
+              // 避免移动版首载报错、也避免切 UA 与导航同帧撞重入守卫
+              if (BrowserLite.hostOf(target) === 'passport.bilibili.com' &&
+                this.ensureUserAgentFor(target)) {
+                this.uaPendingNavUrl = target;
+                this.scheduleUaFlush(60);
+                return true;
+              }
+              this.ensureUserAgentFor(target);
               if (this.isBlockedUrl(target)) { promptAction.showToast({ message: '该网站已被屏蔽（按站点设置）' }); this.restoreAfterBlock(target); return true; }
               // r197：按原版 1DM（LightningWebClient.shouldOverrideLoading）改导航拦截。
               // 原版只有一道关：问广告拦截器这条导航该不该拦（getLoadUrlResponse），拦就提示并停掉，
@@ -4371,7 +4570,10 @@ export struct BrowserLite {
               const target: string = event.targetUrl;
               const targetDomain: string = registrableDomain(hostOf(target));
               const pageDomain: string = registrableDomain(hostOf(this.currentUrl));
-              if (targetDomain.length > 0 && pageDomain.length > 0 && targetDomain !== pageDomain) {
+              const popupSite: SiteSettings | null = SiteSettingsStore.getInstance().getForUrl(this.currentUrl);
+              const popupBlockOn: boolean = popupSite && popupSite.popupBlock !== null ?
+                popupSite.popupBlock : SettingsStore.getInstance().blockPopups;
+              if (popupBlockOn && targetDomain.length > 0 && pageDomain.length > 0 && targetDomain !== pageDomain) {
                 // 跨站新窗口（广告弹窗）：不建窗口
                 try {
                   event.handler.setWebController(null);
@@ -4423,6 +4625,7 @@ export struct BrowserLite {
             }
           })
           .onPageBegin((event: OnPageBeginEvent) => {
+            this.uaNavInFlight = true;
             if (event.url && event.url.length > 0) { NavWebFetcher.onPageBegin(event.url); }
             // r716①：对齐 1DM「页面开始就注入」——在文档开始加载时尽早装上 XHR/fetch Hook，
             // 避免播放器在 onPageEnd 之前就把流地址请求完导致漏嗅。脚本自带 __onedmHooked
@@ -4445,7 +4648,13 @@ export struct BrowserLite {
           })
           .onProgressChange((event: OnProgressChangeEvent) => {
             // r254：WebView 真实加载进度驱动进度条；到 100 自动隐藏
-            this.pageProgress = event.newProgress;
+            // r942：5% 步进赋值——进度回调一页几十次，每次 @State 赋值
+            // 整树重建；步进后至多 20 次，进度条视觉无差别
+            const stepped: number = event.newProgress >= 100 ? 100 :
+              Math.floor(event.newProgress / 5) * 5;
+            if (stepped !== this.pageProgress) {
+              this.pageProgress = stepped;
+            }
             // r716①：导航进度早段（约 10–30%）再补注一次 Hook。onPageBegin 时文档上下文
             // 可能还没就绪导致注入失败，这里文档已开始解析、补注一次抢在播放器拉流之前。
             // 脚本幂等，重复注入无副作用；只在早段触发一次，别每次进度回调都注。
@@ -4456,6 +4665,8 @@ export struct BrowserLite {
             }
           })
           .onPageEnd((event: OnPageEndEvent) => {
+            this.uaNavInFlight = false;
+            this.scheduleUaFlush(400);
             if (event.url && event.url.length > 0) { NavWebFetcher.onPageEnd(event.url); }
             MountTrace.append('onPageEnd');
             // r254：页面加载完，进度条走满后隐藏（补 onProgressChange 万一没报 100 的情况）
@@ -4499,18 +4710,21 @@ export struct BrowserLite {
               this.runFind(this.findQuery);
             }
             // r180 M-06：化妆品过滤器——页面加载完注入隐藏规则
-            this.injectCosmeticFilter();
+            // r942：新文档强制注入；onPageShow 回页走同页守卫不重注
+            this.injectCosmeticFilter(true);
             this.runBookmarklet();
             this.startDouyuEarly();
             this.startHuyaRateLabel();
             // r637：规则库 siteOverrides customJs（播放触发等），独立 IIFE+try-catch
             this.runSiteCustomJs();
             // r182 M-24：允许复制粘贴选择——设置开着时注入强制选择脚本
-            this.injectSelectionCopyPaste();
-            // r183 M-25：本站强制允许文本选择/右键菜单时也注入
-            if (this.effectiveForceSelection()) {
+            // r938 文本选择/右键分开三态：本站关压全局
+            if (this.effectiveForceTextSelection() || this.effectiveForceContextMenu()) {
               try {
-                this.webController.runJavaScript(SELECTION_SCRIPT).catch(() => {});
+                const sel: string = this.effectiveForceTextSelection() ? '1' : '0';
+                const ctx: string = this.effectiveForceContextMenu() ? '1' : '0';
+                this.webController.runJavaScript(
+                  SELECTION_SCRIPT.replace('__SEL__', sel).replace('__CTX__', ctx)).catch(() => {});
               } catch (e) {
                 // 忽略
               }
@@ -4580,9 +4794,14 @@ export struct BrowserLite {
               const isMain: boolean = event.request ? event.request.isMainFrame() : false;
               if (isMain) { try { NavWebFetcher.onNavError(code, info, event.request.getRequestUrl()); } catch (eNav) {} }
               if (!isMain) {
-                // 子资源失败只计数，不逐条记（被我们拦掉的广告、埋点、404 图片都会走这里，
-                // 一页能刷几百条，把真正要看的信息全顶掉）。
                 this.subFailCount++;
+                // r944 登录域子资源失败单独记错误码（二维码/验证码接口）
+                try {
+                  const subUrl: string = event.request ? event.request.getRequestUrl() : '';
+                  if (!this.incognito && /(passport|api|account)\.bilibili\.com|geetest\.(com|cn)/i.test(subUrl)) {
+                    logWarn(`[r944] 登录子资源失败(${code}): ${info} ${redactUrlForLog(subUrl)}`);
+                  }
+                } catch (eSub) {}
                 return;
               }
               // 打印“真正失败的那条地址”：导航在 onPageBegin 之前就挂了时，
@@ -4653,6 +4872,12 @@ export struct BrowserLite {
               const code: number = event.response ? event.response.getResponseCode() : 0;
               if (isMain) { try { NavWebFetcher.onHttpError(code, event.request.getRequestUrl()); } catch (eNav) {} }
               if (!isMain) {
+                try {
+                  const subUrl2: string = event.request ? event.request.getRequestUrl() : '';
+                  if (!this.incognito && code >= 400 && /(passport|api|account)\.bilibili\.com|geetest\.(com|cn)/i.test(subUrl2)) {
+                    logWarn(`[r944] 登录子资源 HTTP ${code}: ${redactUrlForLog(subUrl2)}`);
+                  }
+                } catch (eSub2) {}
                 return;
               }
               if (code >= 400) {
@@ -4796,9 +5021,9 @@ export struct BrowserLite {
           .domStorageAccess(true)
           .databaseAccess(true)
           .mediaPlayGestureAccess(false)
-          .javaScriptAccess(this.effectiveJavascript())
+          .javaScriptAccess(this.siteSettingsTick >= 0 && this.effectiveJavascript())
           .imageAccess(this.effectiveImageAccess())
-          .zoomAccess(this.effectiveForceZoom())
+          .zoomAccess(this.effectiveForceZoom() || this.effectiveDesktopMode()) // r939 桌面可捏合缩放
           .darkMode(SettingsStore.getInstance().webDarkMode ? WebDarkMode.On : WebDarkMode.Off)
           .textZoomRatio(this.appliedTextSize)
           // r179 M-07：文字重排（窄屏自动放大过小文字）
@@ -4911,7 +5136,7 @@ export struct BrowserLite {
 
 
       // 快捷方式条（对应原 1DM 的快捷菜单条）
-      if (this.shortcuts.length > 0) {
+      if (this.currentUrl === 'about:blank' || this.currentUrl === SettingsStore.getInstance().homepageUrl) { // r939 快捷条只在空白/主页显示，不每页悬浮；零条也可加第一条
         Scroll() {
           Row({ space: 8 }) {
             ForEach(this.shortcuts, (item: ShortcutItem) => {
@@ -4936,6 +5161,25 @@ export struct BrowserLite {
           // 否则点快捷方式时网页也会收到同一笔点击
           .hitTestBehavior(HitTestMode.Default)
           .position({ x: 0, y: Math.max(this.topInsetVp, 36) + (this.addressBarAtBottom ? 0 : 56) }) // r578：避开顶部地址栏覆盖层
+      }
+
+      if (this.showSuggestions && this.suggestions.length > 0) {
+        Column() {
+          ForEach(this.suggestions, (item: string) => {
+            Row() {
+              SymbolGlyph($r('sys.symbol.magnifyingglass')).fontSize(16).fontColor([Theme.muted()])
+              Text(item).fontSize(15).fontColor(Theme.text()).layoutWeight(1).maxLines(1)
+                .textOverflow({ overflow: TextOverflow.Ellipsis }).margin({ left: 10 })
+            }.width('100%').height(44).padding({ left: 16, right: 16 })
+            .onClick(() => {
+              this.showSuggestions = false;
+              this.addressText = item;
+              this.goToAddress(item);
+            })
+          }, (item: string) => item)
+        }.width('92%').borderRadius(20).backgroundColor(Theme.surface())
+        .position({ x: '4%', y: Math.max(this.topInsetVp, 36) + (this.addressBarAtBottom ? 0 : 60) })
+        .hitTestBehavior(HitTestMode.Default)
       }
 
       // 底部栏：原生 Tabs（barPosition: End）承载底栏，TabBar 用沉浸光感材质。
@@ -5157,8 +5401,18 @@ export struct BrowserLite {
   }
   private initialWebSrc(): string { return this.currentUrl; }
   private userAgentForUrl(url: string): string {
+    // r938 passport 桌面 UA 优先于本站自定义 UA，首载即桌面版
+    if (BrowserLite.hostOf(url) === 'passport.bilibili.com') {
+      return SettingsStore.getInstance().getBrowserUserAgentFor(true, url);
+    }
     const site: SiteSettings | null = SiteSettingsStore.getInstance().getForUrl(url);
     if (site && site.userAgent.length > 0) { return site.userAgent; }
+    // r937：B站移动登录页 h5-app/passport/login 在 ArkWeb 报错
+    // (Cannot read properties of null reading 'code')，passport 子域
+    // 强制桌面 UA 走桌面登录页，登录 cookie 同域可被本地解析读到
+    if (BrowserLite.hostOf(url) === 'passport.bilibili.com') {
+      return SettingsStore.getInstance().getBrowserUserAgentFor(true, url);
+    }
     return SettingsStore.getInstance().getBrowserUserAgentFor(this.desktopMode, url);
   }
   private runBookmarklet(): void {
@@ -5194,6 +5448,13 @@ export struct BrowserLite {
       }
     }
     this.foundMediaLinks = []; this.grabItems = [];
+    // r940：Web 重挂载后 UA 基线作废，旧排队任务一并清掉防串到新 Web
+    this.controllerReady = false;
+    this.uaApplied = false;
+    this.uaHasPending = false;
+    this.uaPendingNavUrl = '';
+    this.uaNavInFlight = false;
+    if (this.uaFlushTimer !== -1) { clearTimeout(this.uaFlushTimer); this.uaFlushTimer = -1; }
     this.webReady = false;
     setTimeout(() => { this.webReady = true; }, 100);
   }
@@ -5254,16 +5515,31 @@ export struct BrowserLite {
     });
     this.mseHintController.open();
   }
-  private acceptDomImage(url: string): boolean {
-    const u: string = normalizeTwitterImageUrl(url);
-    if (!isImageLink(u) || isExcludedImageUrl(u) || isAdByUrl(u)) { return false; }
-    const key: string = imageDedupKey(u);
-    if (this.foundMediaLinks.some((l: GrabbedLink) => imageDedupKey(l.url) === key)) { return false; }
-    const link: GrabbedLink = new GrabbedLink(u, '', '', this.grabPageTitle(), 'image/' + imageFormatOf(u));
-    this.foundMediaLinks = [...this.foundMediaLinks, link];
+  /** r942：DOM 图片整批收录——去重键集合只建一次、foundMediaLinks
+   * 整批只赋一次值（旧口径每图 spread 赋值触发整树重建，一页 80 图
+   * 就是 80 次；且每图 some() 全表重算 imageDedupKey 是 O(n²)） */
+  private acceptDomImages(urls: string[]): void {
+    const seenKeys: Set<string> = new Set<string>();
+    for (const l of this.foundMediaLinks) {
+      seenKeys.add(imageDedupKey(l.url));
+    }
+    const created: GrabbedLink[] = [];
+    for (const url of urls) {
+      const u: string = normalizeTwitterImageUrl(url);
+      if (!isImageLink(u) || isExcludedImageUrl(u) || isAdByUrl(u)) { continue; }
+      const key: string = imageDedupKey(u);
+      if (seenKeys.has(key)) { continue; }
+      seenKeys.add(key);
+      created.push(new GrabbedLink(u, '', '', this.grabPageTitle(), 'image/' + imageFormatOf(u)));
+    }
+    if (created.length === 0) { return; }
+    this.foundMediaLinks = [...this.foundMediaLinks, ...created];
     this.trimFoundMediaLinks();
-    if (this.showGrabDialog) { this.addFoundMediaToGrabList(u, '', '', link.contentType, false); }
-    return true;
+    if (this.showGrabDialog) {
+      for (const link of created) {
+        this.addFoundMediaToGrabList(link.url, '', '', link.contentType, false);
+      }
+    }
   }
   private collectDomImageSources(): void {
     if (!SettingsStore.getInstance().sniffEnabled || !this.controllerReady) { return; }
@@ -5275,15 +5551,18 @@ export struct BrowserLite {
       if (payload.startsWith('"')) { try { payload = JSON.parse(payload) as string; } catch (e) { payload = ''; } }
       let urls: string[] = [];
       try { urls = JSON.parse(payload.length > 0 ? payload : '[]') as string[]; } catch (e) { urls = []; }
-      for (const u of urls) { this.acceptDomImage(u); }
+      this.acceptDomImages(urls);
     }).catch(() => {});
   }
   private startDouyuEarly(): void {
-    const roomId: string = DouyuLive.roomIdOf(this.currentUrl);
-    if (roomId.length === 0) { this.douyuRateLabel = ''; return; }
+    if (!DouyuLive.isRoomUrl(this.currentUrl)) { this.douyuRateLabel = ''; return; }
     const gen: number = ++this.liveRateGeneration;
     const urlAt: string = this.currentUrl;
-    DouyuLive.fetchRateCandidates(roomId).then((cands: DouyuRateCandidate[]) => {
+    // r950：别名房间先换数字号再拉档位
+    DouyuLive.resolveRoomId(urlAt).then((roomId: string) => {
+      if (roomId.length === 0 || gen !== this.liveRateGeneration ||
+        this.currentUrl !== urlAt) { return; }
+      DouyuLive.fetchRateCandidates(roomId).then((cands: DouyuRateCandidate[]) => {
       if (gen !== this.liveRateGeneration || this.currentUrl !== urlAt) { return; }
       for (const c of cands) {
         if (c.url.length === 0) { continue; }
@@ -5297,17 +5576,22 @@ export struct BrowserLite {
         }
         if (this.showGrabDialog) { this.addFoundMediaToGrabList(c.url, '', '', link.contentType, false); }
       }
+      }).catch(() => {});
     }).catch(() => {});
   }
   private startHuyaRateLabel(): void {
-    const roomId: string = HuyaLive.roomIdOf(this.currentUrl);
-    if (roomId.length === 0) { this.huyaRateLabel = ''; return; }
+    if (!HuyaLive.isRoomUrl(this.currentUrl)) { this.huyaRateLabel = ''; return; }
     const gen: number = ++this.liveRateGeneration;
     const urlAt: string = this.currentUrl;
-    HuyaLive.fetchRateInfo(roomId).then((info: HuyaRateInfo) => {
+    // r950：别名房间先换数字号再拉档位
+    HuyaLive.resolveRoomId(urlAt).then((roomId: string) => {
+      if (roomId.length === 0 || gen !== this.liveRateGeneration ||
+        this.currentUrl !== urlAt) { return; }
+      HuyaLive.fetchRateInfo(roomId).then((info: HuyaRateInfo) => {
       if (gen !== this.liveRateGeneration || this.currentUrl !== urlAt) { return; }
       this.huyaRateLabel = info.topName.length > 0 ? info.topName : (info.names.length > 0 ? info.names[0] : '');
       if (this.huyaRateLabel.length > 0) { this.grabHint = `虎牙最高画质：${this.huyaRateLabel}`; }
+      }).catch(() => {});
     }).catch(() => {});
   }
   private grabSourceMatches(src: GrabSourceSnapshot | null): boolean {
@@ -5319,6 +5603,10 @@ export struct BrowserLite {
   }
   private startShareGrab(): boolean {
     if (!ShareParser.isContentUrl(this.currentUrl)) { return false; }
+    // r929：B站本地无解析、靠解析服务器；服务器未配置时不劫持抓取，
+    // 落回原页面嗅探抓取（其余平台本地可解析，口径不变）
+    if (ShareParser.detectPlatform(this.currentUrl) === 'bilibili' &&
+      SettingsStore.getInstance().parseServerBase().length === 0) { return false; }
     this.openShareGrabResult(this.currentUrl);
     return true;
   }
@@ -5403,7 +5691,8 @@ export struct BrowserLite {
               return false;
             }
             if (!ShareParser.youtubeLoginPresent()) {
-              promptAction.showToast({ message: '请先在 App 浏览器登录已满 18 岁的 YouTube 账号后重试' });
+              logLoginHint(LOGIN_HINT_YOUTUBE_AGE);
+              promptAction.showToast({ message: LOGIN_HINT_YOUTUBE_AGE });
               return false;
             }
             logInfo(`ShareParse youtube 用户选档录制 quality=${rc.recordQuality}p label=${rc.label}`);
@@ -5452,7 +5741,7 @@ export struct BrowserLite {
     const site: SiteSettings | null = SiteSettingsStore.getInstance().getForUrl(this.currentUrl);
     const blockPopups: boolean = site && site.popupBlock !== null ? site.popupBlock : settings.blockPopups;
     try {
-      if (blockPopups) {
+      if (blockPopups && !/(^|\.)bilibili\.com$/i.test(BrowserLite.hostOf(this.currentUrl))) { // r944 B站不封 window.open
         this.webController.runJavaScript(AdBlocker.popupBlockScript).catch(() => {
           // 忽略
         });
@@ -5709,17 +5998,35 @@ export struct BrowserLite {
    *  - 顶部沉浸交给 ArkUI：Web 铺满整屏，状态栏那条用 35% 的页面顶栏色薄纱压一下亮度。
    */
   private injectTopInset(): void {
+    // r942：原生节流——同 URL+几何 2 秒内只注一次（首绘/onPageEnd/
+    // SPA 历史回调常在同一秒连发三次，整段脚本重跑含全页扫描）；
+    // 几何（避让高/地址栏位置/桌面模式）变了不受节流影响
+    const throttleKey: string = this.currentUrl + '|' + this.topInsetVp + '|' +
+      (this.addressBarAtBottom ? 'b' : 't') + '|' +
+      (this.effectiveDesktopMode() ? 'd' : 'm');
+    const nowMs: number = Date.now();
+    if (throttleKey === this.lastTopInsetKey && nowMs - this.lastTopInsetAt < 2000) {
+      return;
+    }
+    this.lastTopInsetKey = throttleKey;
+    this.lastTopInsetAt = nowMs;
+    this.topInsetInjectCount++;
+    if (!this.incognito) {
+      logInfo(`[r942] injectTopInset #${this.topInsetInjectCount} url=${redactUrlForLog(this.currentUrl)}`);
+    }
     try {
       const script: string =
         `(function(){` +
         `var TOP=${this.topInsetVp};` +
         `window.__onedmTopPx=TOP;` +
         `window.__onedmDesktop=${this.effectiveDesktopMode() ? 'true' : 'false'};` + // r836：桌面模式不改写视口宽度
+        // r942：style 值未变不写（setProperty 同值也触发样式失效/重排）
+        `function __setImp(el,prop,val){try{if(el&&el.style.getPropertyValue(prop)!==val){el.style.setProperty(prop,val,'important');}}catch(e){}}` +
 
         // r578：地址栏悬浮覆盖后，页面顶部 56vp 会被盖住；给 body 补等高 padding
         // （CSS px 按 innerWidth/screen.width 换算，真机 480/366≈1.31，56vp≈73px），
         // 初始内容在地址栏下方，滚动时流过其下；地址栏放底部时不补。
-        `try{var __addrVp=${this.addressBarAtBottom ? 0 : 56};var __ratio=(window.screen&&window.screen.width>0)?(window.innerWidth/window.screen.width):1;if(!(__ratio>0.5&&__ratio<3)){__ratio=1;}var __pad=Math.round(__addrVp*__ratio);var __st=document.getElementById('onedm-top-pad');if(!__st){__st=document.createElement('style');__st.id='onedm-top-pad';(document.head||document.documentElement).appendChild(__st);}__st.textContent=__pad>0?('body{padding-top:'+__pad+'px !important;}'):'';}catch(e){}` +
+        `try{var __addrVp=${this.addressBarAtBottom ? 0 : 56};var __ratio=(window.screen&&window.screen.width>0)?(window.innerWidth/window.screen.width):1;if(!(__ratio>0.5&&__ratio<3)){__ratio=1;}var __pad=Math.round(__addrVp*__ratio);var __st=document.getElementById('onedm-top-pad');if(!__st){__st=document.createElement('style');__st.id='onedm-top-pad';(document.head||document.documentElement).appendChild(__st);}var __padCss=__pad>0?('body{padding-top:'+__pad+'px !important;}'):'';if(__st.textContent!==__padCss){__st.textContent=__padCss;}}catch(e){}` +
         // r577：滚动期 defer——注入脚本的 DOM 扫描（主题探测/夹宽）全是强制重排，
         // 滚动中跑会占渲染主线程、页面跟不上手指。被动 scroll 监听记最后滚动时刻，
         // 扫描类工作一律等停稳 600ms 后再跑。
@@ -5736,8 +6043,10 @@ export struct BrowserLite {
         `try{` +
         `var topPx=window.__onedmTopPx;if(typeof topPx!=='number'){topPx=TOP;}` +
         `var topBg=null;` +
-        `var els=document.querySelectorAll('header,nav,[role="banner"],[class*="header"],[class*="Header"],[id*="header"],[class*="nav"]');` +
-        `var lim=els.length<12?els.length:12;` +
+        // r942：选择器收窄——[class*="header"] 等子串匹配要扫全 DOM，
+        // 只留语义标签/role（顶栏绝大多数是 header/nav/banner）
+        `var els=document.querySelectorAll('header,nav,[role="banner"]');` +
+        `var lim=els.length<8?els.length:8;` +
         `for(var i=0;i<lim;i++){` +
         `var el=els[i];var cs=window.getComputedStyle(el);if(!cs){continue;}` +
         `var pos=cs.position;if(pos!=='fixed'&&pos!=='sticky'){continue;}` +
@@ -5753,7 +6062,7 @@ export struct BrowserLite {
         `}` +
         // 宽页面纠正：有些站没有 viewport 或写死宽度，会用 980px 布局导致需要左右拖。
         // 只在“确实比窗口宽 15% 以上”时补一条标准 viewport，不影响 Google 这类本来正常的页面。
-        `function fixPageWidth(){` +
+        `function fixPageWidth(){if(window.__onedmDesktop){return;}` + // r941 桌面本就宽，跳过宽度诊断全页扫描
         `try{` +
         `var iw=window.innerWidth||0;if(iw<=0){return;}` +
         `var de=document.documentElement;` +
@@ -5780,9 +6089,9 @@ export struct BrowserLite {
         // meta 没问题但页面还是超宽（有元素定宽溢出，pornhub 就是这种）：直接禁掉横向滚动。
         // 站点自己常写 `html{overflow-x:visible}`，普通赋值压不住，必须 setProperty(...,'important')；
         // 同时给 html/body 加 max-width:100vw，防止个别定宽块把整页撑宽。
-        `if(tooWide||wideVp||((document.body&&document.body.scrollWidth||0)>iw*1.05)){` +
-        `try{var de2=document.documentElement;if(de2){de2.style.setProperty('overflow-x','hidden','important');de2.style.setProperty('max-width','100vw','important');}}catch(e){}` +
-        `try{if(document.body){document.body.style.setProperty('overflow-x','hidden','important');document.body.style.setProperty('max-width','100vw','important');}}catch(e){}` +
+        `if(!window.__onedmDesktop&&(tooWide||wideVp||((document.body&&document.body.scrollWidth||0)>iw*1.05))){` + // r939 桌面模式允许横滑
+        `try{var de2=document.documentElement;if(de2){__setImp(de2,'overflow-x','hidden');__setImp(de2,'max-width','100vw');}}catch(e){}` +
+        `try{if(document.body){__setImp(document.body,'overflow-x','hidden');__setImp(document.body,'max-width','100vw');}}catch(e){}` +
         `}` +
         // 宽度诊断（r138 的办法，r145 重上，r150：视口太宽也报，带屏幕宽和 meta 内容）：
         // 页面超宽或布局视口比屏幕宽时，把最宽的几个元素报回原生日志，下次看日志就知道是谁把页面撑宽了。
@@ -5807,7 +6116,7 @@ export struct BrowserLite {
         // 滚动就发生在那个容器上）。只夹“比视口宽”且不是浮层的元素；站内横向轮播只夹宽度、不动 overflow-x，
         // 保留它内部的横向滑动，只是不让它把整页撑宽。
         `function clampOverflow(){` +
-        `try{` +
+        `if(window.__onedmDesktop){return;}try{` + // r939
         `var vw=document.documentElement.clientWidth||window.innerWidth||0;if(vw<=0||!document.body){return;}` +
         `if(document.documentElement.scrollWidth<=vw+4&&document.body.scrollWidth<=vw+4){return;}` + // r578：未溢出不扫全页
         // r835：播放器保护——含 video 的容器被夹宽+overflow-x:hidden 会把站点 JS 按原宽排的
@@ -5820,29 +6129,31 @@ export struct BrowserLite {
         `if(__prot.length>0&&__isProt(el)){continue;}` +
         `var r=el.getBoundingClientRect();if(r.width<=vw+4&&el.scrollWidth<=vw+4){continue;}` +
         `var cs=window.getComputedStyle(el);if(!cs){continue;}` +
-        `if(cs.position==='fixed'){el.style.setProperty('max-width','100vw','important');continue;}` +
+        `if(cs.position==='fixed'){__setImp(el,'max-width','100vw');continue;}` +
         // r149：fixed 也夹宽（只夹 max-width，不动 overflow）——之前完全跳过 fixed，
         // 定宽的固定横幅/悬浮条成了漏网之鱼；诊断没报（文档 scrollWidth 不超），说明滑的不是文档本身。
-        `if(cs.position==='absolute'){el.style.setProperty('max-width','100vw','important');continue;}` +
+        `if(cs.position==='absolute'){__setImp(el,'max-width','100vw');continue;}` +
         `if(cs.overflowX==='auto'||cs.overflowX==='scroll'){` +
         // 横向轮播行本身不能比视口宽（否则它把整页撑宽），但只夹宽度、不动 overflow-x，保留它内部的横向滑动
-        `if(r.width>vw+4){el.style.setProperty('max-width','100vw','important');}` +
+        `if(r.width>vw+4){__setImp(el,'max-width','100vw');}` +
         `continue;}` +
-        `el.style.setProperty('max-width','100vw','important');` +
-        `el.style.setProperty('overflow-x','hidden','important');` +
+        `__setImp(el,'max-width','100vw');` +
+        `__setImp(el,'overflow-x','hidden');` +
         `}` +
         `}catch(e){}` +
         `}` +
         `function run(force){var n=Date.now();if(!force){if(__onedmScrolling()){return;}` +
         `if(n-(window.__onedmThemeLastAt||0)<2000){return;}}window.__onedmThemeLastAt=n;detectPageTheme();}` +
-        `run(true);` +
+        // r942：run(true) 改正常节流——每次注入都强制主题探测
+        // （querySelectorAll+逐个 getComputedStyle/rect 强制重排）
+        `run();` +
         // 整页横向滚动的底线：不管后面加载什么、宽修复跑没跑到，文档本身永远不能左右平移；
         // 站内轮播（overflow-x:auto/scroll 的元素）内部滑动不受影响。
         // r149：再加 touch-action:pan-y（只允许纵向手势）——r148 日志里宽度诊断一次没报，
         // 说明滑的不是文档本身（scrollWidth 没超），是固定/内层元素或手势把页面带偏了；
         // touch-action 直接从手势层面禁掉文档横滑，站内横向轮播（自己就是滚动容器）不受影响。
-        `try{var de0=document.documentElement;if(de0){de0.style.setProperty('overflow-x','hidden','important');de0.style.setProperty('touch-action','pan-y','important');}}catch(e){}` +
-        `try{if(document.body){document.body.style.setProperty('overflow-x','hidden','important');document.body.style.setProperty('touch-action','pan-y','important');}}catch(e){}` +
+        `try{var de0=document.documentElement;if(de0&&!window.__onedmDesktop){__setImp(de0,'overflow-x','hidden');__setImp(de0,'touch-action','pan-y');}else if(de0){__setImp(de0,'overflow-x','auto');__setImp(de0,'touch-action','pan-x pan-y');}}catch(e){}` + // r939 桌面横滑
+        `try{if(document.body&&!window.__onedmDesktop){__setImp(document.body,'overflow-x','hidden');__setImp(document.body,'touch-action','pan-y');}else if(document.body){__setImp(document.body,'overflow-x','auto');__setImp(document.body,'touch-action','pan-x pan-y');}}catch(e){}` +
         `setTimeout(run,300);setTimeout(run,1200);` +
         `setTimeout(fixPageWidth,400);setTimeout(fixPageWidth,1000);setTimeout(fixPageWidth,2200);setTimeout(fixPageWidth,3500);setTimeout(fixPageWidth,6000);` +
         `setTimeout(function(){fixPageWidth();clampOverflow();},1500);setTimeout(clampOverflow,4000);` +
@@ -5870,10 +6181,10 @@ export struct BrowserLite {
         // 每次 DOM 变化 debounce 300ms 就全页扫描，滚动不跟手的元凶。
         `window.__onedmObsRun=function(){window.__onedmObsTimer=null;` +
         `if(__onedmScrolling()){window.__onedmObsTimer=setTimeout(window.__onedmObsRun,700);return;}` +
-        `run();try{var iw2=window.innerWidth||0;var de2=document.documentElement;var sw2=de2?de2.scrollWidth:0;var w2=iw2>0&&sw2>iw2*1.02;if(!w2&&document.body){w2=document.body.scrollWidth>iw2*1.02;}var scrW2=(window.visualViewport&&window.visualViewport.width)||iw2;if(!w2&&scrW2>0){w2=iw2>scrW2*1.1;}` +
+        `run();if(window.__onedmDesktop){return;}try{var iw2=window.innerWidth||0;var de2=document.documentElement;var sw2=de2?de2.scrollWidth:0;var w2=iw2>0&&sw2>iw2*1.02;if(!w2&&document.body){w2=document.body.scrollWidth>iw2*1.02;}var scrW2=(window.visualViewport&&window.visualViewport.width)||iw2;if(!w2&&scrW2>0){w2=iw2>scrW2*1.1;}` +
         `var n2=Date.now();var lastClamp=window.__onedmClampLastAt||0;var lastSw=window.__onedmClampLastSw||0;` +
         `if(w2&&(n2-lastClamp>5000||Math.abs(sw2-lastSw)>iw2*0.1)){window.__onedmClampLastAt=n2;window.__onedmClampLastSw=sw2;fixPageWidth();clampOverflow();}}catch(e){}};` +
-        `var obs=new MutationObserver(function(){if(window.__onedmObsTimer){return;}window.__onedmObsTimer=setTimeout(window.__onedmObsRun,300);});` +
+        `var obs=new MutationObserver(function(){if(window.__onedmObsTimer){return;}window.__onedmObsTimer=setTimeout(window.__onedmObsRun,1000);});` +
         `try{if(document.documentElement){obs.observe(document.documentElement,{childList:true,subtree:true});}}catch(e){}` +
         `window.__onedmObserver=obs;` +
         `}` +
@@ -5882,8 +6193,8 @@ export struct BrowserLite {
         // r841：控件区闪一下就被自动隐藏淡掉（用户真机确认），强制顶部/底部
         // 控件不透明且无淡出过渡，分辨率胶囊补半透明黑底白字；黑块广告位
         // class 随机化，改按结构塌陷（mobileContainer 内 videoShow 之前的高容器）。
-        `try{var __adSt=document.getElementById('onedm-ad-collapse');if(!__adSt){__adSt=document.createElement('style');__adSt.id='onedm-ad-collapse';(document.head||document.documentElement).appendChild(__adSt);}__adSt.textContent='.watchpageAd{display:none !important;}.mgp_top-controls,.mgp_bottom-controls{opacity:1 !important;visibility:visible !important;transition:none !important;}.mgp_quality-btn-pill{background:rgba(0,0,0,0.55) !important;color:#fff !important;}.mgp_top-controls{z-index:9999 !important;}.playerWrapper{margin-top:84px !important;}.mgp_btn-quality,.mgp_btn-settings{opacity:1 !important;visibility:visible !important;z-index:9999 !important;}';}catch(e){}` +
-        `function __onedmCollapseAd(){try{var mc=document.getElementById('mobileContainer');var vs=document.getElementById('videoShow');if(!mc||!vs){return;}var kids=mc.children;for(var i=0;i<kids.length;i++){var k=kids[i];if(k===vs){break;}var r=k.getBoundingClientRect();if(r.height>=100&&r.width>=280&&!k.querySelector('video')){k.style.display='none';}}}catch(e){}}` +
+        `try{var __adSt=document.getElementById('onedm-ad-collapse');if(!__adSt){__adSt=document.createElement('style');__adSt.id='onedm-ad-collapse';(document.head||document.documentElement).appendChild(__adSt);}var __adCss='.watchpageAd{display:none !important;}.mgp_top-controls,.mgp_bottom-controls{opacity:1 !important;visibility:visible !important;transition:none !important;}.mgp_quality-btn-pill{background:rgba(0,0,0,0.55) !important;color:#fff !important;}.mgp_top-controls{z-index:9999 !important;}.playerWrapper{margin-top:84px !important;}.mgp_btn-quality,.mgp_btn-settings{opacity:1 !important;visibility:visible !important;z-index:9999 !important;}';if(__adSt.textContent!==__adCss){__adSt.textContent=__adCss;}}catch(e){}` +
+        `function __onedmCollapseAd(){try{var mc=document.getElementById('mobileContainer');var vs=document.getElementById('videoShow');if(!mc||!vs){return;}var kids=mc.children;for(var i=0;i<kids.length;i++){var k=kids[i];if(k===vs){break;}var r=k.getBoundingClientRect();if(r.height>=100&&r.width>=280&&!k.querySelector('video')&&k.style.display!=='none'){k.style.display='none';}}}catch(e){}}` +
         `setTimeout(__onedmCollapseAd,1200);setTimeout(__onedmCollapseAd,3500);` +
         `})();`;
       this.webController.runJavaScript(script).catch(() => {
@@ -6142,15 +6453,20 @@ export struct BrowserLite {
       }
       return;
     }
+    if (this.pendingMediaQueue.length >= 80 && !domSrc && playlistText.length === 0) { this.sniffSuppressedCount++; return; } // r941 队列封顶
     this.pendingMediaQueue.push({ url, type: mediaType, headers: headersJson, playlist: playlistText, contentType, domVideo: domSrc, gen: this.sniffGeneration });
     if (this.mediaDialogScheduled) {
       return;
     }
     this.mediaDialogScheduled = true;
-    setTimeout(() => {
-      this.mediaDialogScheduled = false;
-      const queue: PendingMedia[] = this.pendingMediaQueue;
-      this.pendingMediaQueue = [];
+    setTimeout(() => { this.flushPendingMedia(); }, 0);
+  }
+
+  /** r942：嗅探队列冲刷每 tick 至多 10 条、余下续排下一 tick——
+   * 旧口径 setTimeout(0) 一次冲完至多 80+ 条（逐条捕获库 add、
+   * 抓取列表合并、清单拉取），正落在页面加载/滚动期堵主线程 */
+  private flushPendingMedia(): void {
+      const queue: PendingMedia[] = this.pendingMediaQueue.splice(0, 10);
       // r577：本批新建链接先攒着，整批只给 foundMediaLinks 赋一次值——
       // 旧口径每条 spread 赋值触发整树重建，嗅探密集时滚动期抢主线程。
       const createdBatch: GrabbedLink[] = [];
@@ -6256,7 +6572,12 @@ export struct BrowserLite {
         this.sniffSummaryLogged = true;
         logInfo(`本页嗅探到视频另有 ${this.sniffSuppressedCount} 条未逐条记录（重复或已满 40 条上限，抓取结果里仍有）`);
       }
-    }, 0);
+      // r942：队列还有余量续排下一 tick；冲完才清调度标记
+      if (this.pendingMediaQueue.length > 0) {
+        setTimeout(() => { this.flushPendingMedia(); }, 0);
+      } else {
+        this.mediaDialogScheduled = false;
+      }
   }
 
   /**
@@ -7222,7 +7543,14 @@ export struct BrowserLite {
     }
     // 目标站点需要的 UA 和当前下发的不一样（例如刚从 missav 切到 google）就先换掉：
     // 光在 onPageShow 里设置不够——同一个 Web 组件内的导航不会重新走一遍挂载流程。
-    this.ensureUserAgentFor(url);
+    // r940：UA 要变时先排队切 UA、延时后再导航。setCustomUserAgent 本身会
+    // Reload 当前页，与 loadUrl 同帧叠加会撞 ArkWeb 导航重入守卫崩溃
+    // （冷启动恢复标签 APP_CRASH 实证）。
+    if (this.ensureUserAgentFor(url)) {
+      this.uaPendingNavUrl = url;
+      this.scheduleUaFlush(60);
+      return;
+    }
     // 地址里的中文/空格先编码：直接从系统浏览器复制来的地址常常是解码后的中文，
     // 原样交给 Web 组件可能加载失败（白屏），编码后才是合法 URL。
     this.webController.loadUrl(encodeUrlForLoad(url));
@@ -7247,6 +7575,15 @@ export struct BrowserLite {
   /** 本页子资源失败数、广告拦截数：日志只记汇总，别逐条刷屏（实机一页能刷上百条） */
   private subFailCount: number = 0;
   private adBlockCount: number = 0;
+  private cosmeticJsCache: string = ''; // r941 化妆品注入脚本缓存，免每页拼选择器
+  private cosmeticCacheKey: string = '';
+  /** r942：化妆品已注入的页面+规则键，onPageShow 回同页不重注 */
+  private cosmeticInjectedUrl: string = '';
+  private cosmeticInjectedKey: string = '';
+  /** r942：injectTopInset 原生节流（同 URL+几何 2 秒内只注一次）与累计次数诊断 */
+  private lastTopInsetKey: string = '';
+  private lastTopInsetAt: number = 0;
+  private topInsetInjectCount: number = 0;
   private adBlockLogged: number = 0;
   /** 本页已记过日志的嗅探地址（去重）与条数（折叠，别让日志被刷满） */
   private sniffLogSeen: Set<string> = new Set<string>();
@@ -7279,24 +7616,99 @@ export struct BrowserLite {
   /** 上次真正下发的 UA（setCustomUserAgent 会重载当前页，UA 没变就别重复调） */
   private appliedUa: string = '';
   private uaApplied: boolean = false;
+  /** r940 UA 下发队列：导航在途时只排队，页面稳定后再切，防 ArkWeb
+   * SetUserAgentOverride→Reload 撞导航重入守卫 NativeCrash。 */
+  private uaNavInFlight: boolean = false;
+  private uaPendingValue: string = '';
+  private uaHasPending: boolean = false;
+  private uaPendingNavUrl: string = '';
+  private uaFlushTimer: number = -1;
+  private uaQueuedAt: number = 0;
+  private uaLastAppliedAt: number = 0;
+  private uaApplying: boolean = false;
 
-  private applyUserAgent(force: boolean = false): void {
-    if (!this.controllerReady) {
-      // 控制器还没挂上：这时候设 UA 必失败（日志里那条 W 就是它）。挂载回调里会再设一次。
+  private queueUserAgent(ua: string): boolean {
+    if (this.uaApplied && ua === this.appliedUa) {
+      this.uaHasPending = false;
+      return false;
+    }
+    if (!this.uaHasPending || this.uaPendingValue !== ua) {
+      this.uaQueuedAt = Date.now();
+    }
+    this.uaPendingValue = ua;
+    this.uaHasPending = true;
+    this.scheduleUaFlush(60);
+    return true;
+  }
+
+  private scheduleUaFlush(delayMs: number): void {
+    if (!this.uaHasPending || this.uaFlushTimer !== -1) {
       return;
     }
-    const ua: string = this.userAgentForUrl(this.currentUrl);
-    if (!force && this.uaApplied && ua === this.appliedUa) {
+    this.uaFlushTimer = setTimeout(() => {
+      this.uaFlushTimer = -1;
+      this.flushUserAgent();
+    }, delayMs);
+  }
+
+  private flushUserAgent(): void {
+    if (!this.uaHasPending || !this.controllerReady || this.uaApplying) {
       return;
     }
-    this.uaApplied = true;
-    this.appliedUa = ua;
+    const now: number = Date.now();
+    // 导航在途先等 onPageEnd；超过 10 秒仍未结束才兜底下发，避免 UA 永久不生效
+    if (this.uaNavInFlight && now - this.uaQueuedAt < 10000) {
+      this.scheduleUaFlush(500);
+      return;
+    }
+    // 两次下发至少隔 1 秒，快速连切不叠 Reload
+    const sinceLast: number = now - this.uaLastAppliedAt;
+    if (this.uaLastAppliedAt > 0 && sinceLast < 1000) {
+      this.scheduleUaFlush(1000 - sinceLast);
+      return;
+    }
+    const ua: string = this.uaPendingValue;
+    this.uaHasPending = false;
+    if (this.uaApplied && ua === this.appliedUa) {
+      this.flushPendingNav();
+      return;
+    }
+    this.uaApplying = true;
     try {
       this.webController.setCustomUserAgent(ua);
-      logInfo(`浏览器 UA: ${ua.length > 0 ? ua.substring(0, 60) : '系统默认'}`);
+      this.uaApplied = true;
+      this.appliedUa = ua;
+      this.uaLastAppliedAt = Date.now();
+      logInfo(`[r940] 浏览器 UA 已下发: ${ua.length > 0 ? ua.substring(0, 60) : '系统默认'}`);
     } catch (e) {
       logWarn(`设置 UA 失败: ${(e as Error).message}`);
     }
+    this.uaApplying = false;
+    // setCustomUserAgent 自带 Reload，待导航延时再发，不与切 UA 同帧叠加
+    if (this.uaPendingNavUrl.length > 0) {
+      setTimeout(() => { this.flushPendingNav(); }, 350);
+    }
+  }
+
+  private flushPendingNav(): void {
+    const url: string = this.uaPendingNavUrl;
+    if (url.length === 0) {
+      return;
+    }
+    this.uaPendingNavUrl = '';
+    try {
+      this.loadUrlApp(url);
+    } catch (e) {
+      logWarn(`UA 切换后导航失败: ${(e as Error).message}`);
+    }
+  }
+
+  private applyUserAgent(force: boolean = false): void {
+    if (!this.controllerReady) {
+      return;
+    }
+    // r940：force 也不重复下发相同 UA——相同值下发只会白 Reload 且有崩溃风险
+    this.queueUserAgent(this.userAgentForUrl(this.currentUrl));
   }
 
   /** 上次下发的安全 DNS 配置（'OFF' = 已经关掉） */
@@ -7356,10 +7768,10 @@ export struct BrowserLite {
   }
 
   /** 按目标地址切 UA（装载/导航/回退时都走这里，保证 UA 与站点匹配） */
-  private ensureUserAgentFor(url: string): void {
+  /** 返回 true = UA 要变且已排队，调用方须延后导航（见 loadUrlApp） */
+  private ensureUserAgentFor(url: string): boolean {
     if (url.length === 0 || !this.controllerReady) {
-      // 未挂载时先记下不设，等 onControllerAttached 用 force 补一次
-      return;
+      return false;
     }
     // r372 开关普查：本站设置的“桌面模式”此前只在保存本站设置那一刻靠
     // toggleDesktopMode 翻一次会话模式，之后导航到已设过的站点不会自动应用
@@ -7373,18 +7785,7 @@ export struct BrowserLite {
     } catch (e) {
       // 忽略，按会话模式走
     }
-    const ua: string = this.userAgentForUrl(url);
-    if (this.uaApplied && ua === this.appliedUa) {
-      return;
-    }
-    this.uaApplied = true;
-    this.appliedUa = ua;
-    try {
-      this.webController.setCustomUserAgent(ua);
-      logInfo(`浏览器 UA 已按站点切换: ${ua.length > 0 ? ua.substring(0, 60) : '系统默认'} ← ${this.urlForLog(url)}`);
-    } catch (e) {
-      logWarn(`设置 UA 失败: ${(e as Error).message}`);
-    }
+    return this.queueUserAgent(this.userAgentForUrl(url));
   }
 
   private goToAddress(input: string): void {
@@ -7471,7 +7872,7 @@ export struct BrowserLite {
     // 媒体与时长串进新页（与 scheduleDomVideoCollect 的同款守卫）
     const urlAtProbe: string = this.currentUrl;
     const js: string = `(function(){var r={t:'',b:'',u:[],v:[]};try{r.t=document.title||'';}catch(e){}` +
-      `try{r.b=document.body?document.body.innerText.slice(0,400):'';}catch(e){}` +
+      `try{r.b=document.body?(document.body.textContent||'').slice(0,400):'';}catch(e){}` +
       `try{var l=performance.getEntriesByType('resource')||[];for(var i=0;i<l.length;i++){var u=l[i].name||'';` +
       `if(/\.(m3u8|mp4)(\?|#|$)/i.test(u)&&r.u.length<20){r.u.push(u);}}}catch(e){}` +
       // 页面里真正在播的视频：时长用来分辨正片（几千秒）和广告/预览（几十秒），
@@ -7671,6 +8072,7 @@ export struct BrowserLite {
 
   /** 当前站的 JavaScript 是否开启（本站设置优先，其次全局） */
   private effectiveJavascript(): boolean {
+    if (/(^|\.)bilibili\.com$/i.test(BrowserLite.hostOf(this.currentUrl))) { return true; } // r944 登录需 JS
     const site: SiteSettings | null = SiteSettingsStore.getInstance().getForUrl(this.currentUrl);
     if (site && site.javascript !== null) {
       return site.javascript;
@@ -7707,6 +8109,7 @@ export struct BrowserLite {
 
   /** r183 M-25：当前站是否加载图片（本站省流量开着就不加载；其次全局图片开关与数据节省） */
   private effectiveImageAccess(): boolean {
+    if (/(^|\.)bilibili\.com$/i.test(BrowserLite.hostOf(this.currentUrl))) { return true; } // r944 二维码/验证码图
     // r254：底部菜单“无图”开着就不加载图片（会话内有效）
     if (this.noImageMode) {
       return false;
@@ -7715,16 +8118,22 @@ export struct BrowserLite {
     if (site && site.saveData === true) {
       return false;
     }
+    if (site && site.saveData === false) {
+      return SettingsStore.getInstance().imagesEnabled; // r938 本站关压全局省流量
+    }
     return SettingsStore.getInstance().imagesEnabled && !SettingsStore.getInstance().dataSaver;
   }
 
   /** r183 M-25：当前站是否强制允许文本选择/右键菜单（本站设置任一开着就注入） */
-  private effectiveForceSelection(): boolean {
+  private effectiveForceTextSelection(): boolean {
     const site: SiteSettings | null = SiteSettingsStore.getInstance().getForUrl(this.currentUrl);
-    if (!site) {
-      return false;
-    }
-    return site.forceTextSelection === true || site.forceContextMenu === true;
+    if (site && site.forceTextSelection !== null) { return site.forceTextSelection; }
+    return SettingsStore.getInstance().allowSelectionCopyPaste;
+  }
+  private effectiveForceContextMenu(): boolean {
+    const site: SiteSettings | null = SiteSettingsStore.getInstance().getForUrl(this.currentUrl);
+    if (site && site.forceContextMenu !== null) { return site.forceContextMenu; }
+    return SettingsStore.getInstance().allowSelectionCopyPaste;
   }
 
   /** 当前站是否被屏蔽（按站点设置） */
@@ -7891,9 +8300,25 @@ export struct BrowserLite {
     await SiteSettingsStore.getInstance().set(host, site);
     this.showSiteSettings = false;
     promptAction.showToast({ message: '本站设置已保存' });
-    // 桌面模式变了就按新模式重载
-    if (site.desktopMode !== null && site.desktopMode !== this.desktopMode) {
-      this.toggleDesktopMode();
+    // r937：保存即生效——JS/图片/缩放/弹窗/广告/捕获等此前改完不重载，
+    // 当前页看不出变化像没反应。同步桌面模式后统一重载当前页。
+    this.siteSettingsTick++;
+    if (site.desktopMode !== null) {
+      this.desktopMode = site.desktopMode;
+    }
+    this.applyUserAgent(true);
+    try {
+      if (site.blockWebsite === true) {
+        // r938 屏蔽保存后当前页立即消失
+        this.currentUrl = 'about:blank';
+        this.addressText = 'about:blank';
+        this.webController.loadUrl('about:blank');
+        promptAction.showToast({ message: '该网站已被屏蔽（按站点设置）' });
+      } else {
+        this.loadUrlApp(this.currentUrl);
+      }
+    } catch (e) {
+      // 忽略
     }
   }
 
@@ -8293,29 +8718,89 @@ export struct BrowserLite {
     });
   }
 
-  private injectCosmeticFilter(): void {
+  private injectCosmeticFilter(force: boolean = false): void {
     if (!this.controllerReady) {
       return;
     }
     const s: SettingsStore = SettingsStore.getInstance();
+    // r943 登录页不注入化妆品：订阅选择器曾把域名部分剥掉全局生效，
+    // 别站的 .login/.captcha 类规则会藏掉登录/验证码元素（B站二次
+    // 校验空白）。passport 页整页跳过；www 页内登录弹窗靠下方
+    // 关键词过滤保住登录元素。
+    if (/(^|\.)bilibili\.com$/i.test(BrowserLite.hostOf(this.currentUrl))) { // r944 B站全域不注入化妆品，保登录弹窗
+      return;
+    }
     if (!s.cosmeticFilterEnabled) {
-      try {
-        this.webController.runJavaScript(`(function(){var st=document.getElementById('__onedm-cosmetic');if(st)st.remove();})();`).catch(() => {});
-      } catch (e) {
-        // 忽略
+      // r942：只在真注入过时才发移除脚本，回页反复发无谓 JS
+      if (this.cosmeticInjectedUrl.length > 0) {
+        this.cosmeticInjectedUrl = '';
+        this.cosmeticInjectedKey = '';
+        try {
+          this.webController.runJavaScript(`(function(){var st=document.getElementById('__onedm-cosmetic');if(st)st.remove();})();`).catch(() => {});
+        } catch (e) {
+          // 忽略
+        }
       }
       return;
     }
-    const selectors: string[] = COSMETIC_BUILTIN_SELECTORS.concat(s.customCosmeticRules)
-      .concat(FilterSourceStore.getInstance().getEnabledCosmeticSelectors());
+    // r942：内置+自定义+订阅合并去重，总上限 500，扩展语法
+    // （:has/:contains 等）剔除——5000 条选择器 <style> 是每页
+    // 样式重算爆炸的主因（APP_FREEZE）
+    const selectors: string[] = [];
+    const seen: Set<string> = new Set<string>();
+    const addAll = (list: string[]): void => {
+      for (const sel of list) {
+        if (selectors.length >= 500) {
+          return;
+        }
+        const clean: string = sel.trim();
+        // r943 含登录/验证码语义的选择器永不注入：存量订阅数据是
+        // 剥掉域名后的裸选择器，别站规则（如 .geetest_holder、
+        // #captcha、.login-box）全局生效会藏掉本页登录弹窗元素。
+        const lowerSel: string = clean.toLowerCase();
+        if (clean.length === 0 || clean.length > 200 || seen.has(clean) ||
+          isExtendedCosmeticSelector(clean) ||
+          lowerSel.includes('captcha') || lowerSel.includes('geetest') ||
+          lowerSel.includes('login') || lowerSel.includes('passport') ||
+          lowerSel.includes('qrcode') || lowerSel.includes('verify')) {
+          continue;
+        }
+        seen.add(clean);
+        selectors.push(clean);
+      }
+    };
+    addAll(COSMETIC_BUILTIN_SELECTORS);
+    addAll(s.customCosmeticRules);
+    addAll(FilterSourceStore.getInstance().getEnabledCosmeticSelectors());
     if (selectors.length === 0) {
       return;
     }
-    const css: string = selectors.join(',') + '{display:none !important;}';
-    const safe: string = css.replace(/\\/g, '\\\\').replace(/'/g, "\\'").replace(/\n/g, ' ');
-    const js: string = `(function(){var st=document.getElementById('__onedm-cosmetic');if(!st){st=document.createElement('style');st.id='__onedm-cosmetic';(document.head||document.documentElement).appendChild(st);}st.textContent='${safe}';})();`;
+    let totalLen: number = 0;
+    for (const sel of selectors) {
+      totalLen += sel.length;
+    }
+    const cacheKey: string = selectors.length + ':' + totalLen + ':' +
+      (selectors[0] ?? '') + ':' + (selectors[selectors.length - 1] ?? '');
+    // r942：onPageShow 回到同页且规则未变不重注（<style> 还在文档里）
+    if (!force && this.currentUrl === this.cosmeticInjectedUrl &&
+      cacheKey === this.cosmeticInjectedKey) {
+      return;
+    }
+    if (cacheKey !== this.cosmeticCacheKey || this.cosmeticJsCache.length === 0) {
+      const css: string = selectors.join(',') + '{display:none !important;}';
+      const safe: string = css.replace(/\\/g, '\\\\').replace(/'/g, "\\'").replace(/\n/g, ' ');
+      // r942：JS 侧 textContent 相同不重写（重写触发全页样式重算）
+      this.cosmeticJsCache = `(function(){var st=document.getElementById('__onedm-cosmetic');if(!st){st=document.createElement('style');st.id='__onedm-cosmetic';(document.head||document.documentElement).appendChild(st);}var css='${safe}';if(st.textContent!==css){st.textContent=css;}})();`;
+      this.cosmeticCacheKey = cacheKey;
+    }
+    const js: string = this.cosmeticJsCache;
     try {
       this.webController.runJavaScript(js).catch(() => {});
+      this.cosmeticInjectedUrl = this.currentUrl;
+      this.cosmeticInjectedKey = cacheKey;
+      if (!this.incognito) {
+        logInfo(`[r942] 化妆品注入 selectors=${selectors.length} url=${redactUrlForLog(this.currentUrl)}`);
+      }
     } catch (e) {
       // 忽略
     }
@@ -8384,11 +8869,11 @@ export struct BrowserLite {
 
   /** r182 M-24：允许复制粘贴选择（全局）——设置开着时注入强制选择脚本 */
   private injectSelectionCopyPaste(): void {
-    if (!this.controllerReady || !SettingsStore.getInstance().allowSelectionCopyPaste) {
+    if (!this.controllerReady || (!this.effectiveForceTextSelection() && !this.effectiveForceContextMenu())) {
       return;
     }
     try {
-      this.webController.runJavaScript(SELECTION_SCRIPT).catch(() => {});
+      this.webController.runJavaScript(SELECTION_SCRIPT.replace('__SEL__', this.effectiveForceTextSelection() ? '1' : '0').replace('__CTX__', this.effectiveForceContextMenu() ? '1' : '0')).catch(() => {});
     } catch (e) {
       // 忽略
     }
@@ -8397,6 +8882,15 @@ export struct BrowserLite {
   /** r182 M-27：全局 Cookie 开关——关着时清掉全部 Cookie（ArkWeb 没有禁 Cookie 的开关，清掉是现有 API 能做的最接近的） */
   private applyCookieSetting(): void {
     if (SettingsStore.getInstance().cookiesEnabled) {
+      // r943 登录/验证码域进 ITP 豁免名单：www 页内登录弹窗跨域
+      // 请求 passport，智能跟踪防护若开启会拦第三方 Cookie，
+      // 二维码/验证码接口随之失败。ITP 默认关，此为防误伤兜底。
+      try {
+        webview.WebviewController.addIntelligentTrackingPreventionBypassingList(
+          ['passport.bilibili.com', 'api.bilibili.com', 'account.bilibili.com', 'www.bilibili.com', 'bilibili.com', 'geetest.com', 'geetest.cn', 'api.geetest.com', 'static.geetest.com']);
+      } catch (e) {
+        // 忽略：低版本不支持时不影响浏览
+      }
       return;
     }
     try {

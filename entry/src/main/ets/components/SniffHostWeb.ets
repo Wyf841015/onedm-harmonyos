@@ -16,6 +16,7 @@
  */
 import webview from '@ohos.web.webview';
 import { SniffHost } from '../services/SniffHost';
+import { CdpFetcher } from '../services/CdpFetcher';
 import { SettingsStore } from '../services/SettingsStore';
 import { WebViewFetcher } from '../services/WebViewFetcher';
 import { logInfo, logWarn } from '../utils/Logger';
@@ -80,13 +81,17 @@ export struct SniffHostWeb {
       .onControllerAttached(() => {
         try {
           const ua: string = SettingsStore.getInstance().getBrowserUserAgent(false);
-          if (ua.length > 0) {
+          // r940：与应用级 UA 相同就不重复下发（下发会 Reload，启动期无谓且有风险）
+          if (ua.length > 0 &&
+            ua !== SettingsStore.getInstance().getEffectiveUserAgent(false)) {
             this.controller.setCustomUserAgent(ua);
           }
         } catch (e) {
           logWarn(`旁听：宿主 UA 设置失败: ${(e as Error).message}`);
         }
         SniffHost.setController(this.controller, this.slot);
+        // r883：手册时机——Web 组件挂载后再开一次调试（端点未应答时）
+        CdpFetcher.reenableDebugging('宿主Web挂载');
       })
       .onPageBegin((event: OnPageBeginEvent) => {
         if (!SniffHost.isActiveController(this.controller)) {

@@ -27,6 +27,7 @@ import { DeleteConfirmDialog, SpeedLimitDialog } from '../components/TaskDialogs
 import { HashUtil, HashControl, HASH_CANCELLED } from '../services/HashUtil';
 import { NavStore } from '../services/NavStore';
 import { PlayerQueue, PlayerQueueItem } from '../services/PlayerQueue';
+import { UiActivity } from '../utils/UiActivity';
 
 /** r491：定时开始时间的显示文案（如「12/3 23:00」，与首页卡片同口径） */
 function formatScheduleTime(atMs: number): string {
@@ -94,6 +95,8 @@ export struct TaskDetails {
   private hashControl: HashControl | null = null;
   /** 状态栏高度（r255 同款：顶栏 top 留出状态栏，防与状态栏重叠） */
   @StorageProp('topInsetVp') topInsetVp: number = 48;
+  /** r892：回前台信号——后台停掉的活同步节拍靠它重启 */
+  @StorageProp('appForegroundTick') @Watch('onAppForegroundTick') appForegroundTick: number = 0;
   private engine: DownloadEngine = DownloadEngine.getInstance();
   /** r566：1 秒活同步节拍——与首页同因：只靠进度事件时事件间隙内
    * 字节/分片/速度整段冻结；节拍把活对象对齐进 @State task 触发重
@@ -242,8 +245,12 @@ export struct TaskDetails {
    * 旧口径进页即起表、非下载中每拍空转 return（Batch 0 实测
    * task-details-1s 满格唤醒）；现按状态启停：进页/状态或进度
    * 事件后调本方法对齐，暂停/完成/失败即停表，恢复下载再起。 */
+  private onAppForegroundTick(): void {
+    this.syncLiveTick();
+  }
+
   private syncLiveTick(): void {
-    const downloading: boolean =
+    const downloading: boolean = UiActivity.isForeground() &&
       this.task !== null && this.task.status === TaskStatus.DOWNLOADING;
     if (!downloading) {
       this.stopLiveTick();
@@ -252,7 +259,8 @@ export struct TaskDetails {
     if (this.liveTickTimer < 0) {
       this.liveTickTimer = setInterval((): void => {
         const cur: DownloadTaskInfo | null = this.task;
-        if (!cur || cur.status !== TaskStatus.DOWNLOADING) {
+        // r892：切后台停表（此前详情页挂后台每秒克隆重绘），回前台重启
+        if (!UiActivity.isForeground() || !cur || cur.status !== TaskStatus.DOWNLOADING) {
           this.stopLiveTick();
           return;
         }
@@ -1237,7 +1245,7 @@ export struct TaskDetails {
             this.openDeleteConfirm();
           })
         }
-      }.padding({ left: 16, right: 16, top: Math.max(this.topInsetVp, 36) + 12, bottom: 8 }).width('100%')
+      }.padding({ left: 16, right: 16, top: Math.max(this.topInsetVp, 36) + 56, bottom: 8 }).width('100%')
 
       if (!this.task) {
         Text('加载中…').fontSize(15).fontColor(Theme.text())
@@ -1476,7 +1484,7 @@ export struct TaskDetails {
             }.padding(16).width('100%')
             .backgroundColor(Theme.surface()).borderRadius(12)
           }.padding({ left: 16, right: 16, bottom: 24 })
-        }.layoutWeight(1).width('100%')
+        }.layoutWeight(1).width('100%').edgeEffect(EdgeEffect.Spring, { alwaysEnabled: true }) // r885 云测滑动边界
       }
 
       // r401：失败重试重抓直链的隐藏 Web 宿主（常驻挂载，Web 自带 position

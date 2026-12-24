@@ -10,6 +10,7 @@
  */
 import promptAction from '@ohos.promptAction';
 import pasteboard from '@ohos.pasteboard';
+import preferences from '@ohos.data.preferences';
 import window from '@ohos.window';
 import display from '@ohos.display';
 import displaySync from '@ohos.graphics.displaySync';
@@ -39,15 +40,20 @@ import { PageMediaProbe, PageMediaCandidate, PageMediaResult } from '../services
 import { GenericPageSniff, GenericPageSniffResult } from '../services/GenericPageSniff';
 import { OneDriveShare } from '../services/OneDriveShare';
 import { PikPakShare } from '../services/PikPakShare';
+import { QuarkShare } from '../services/QuarkShare';
+import { BaiduShare } from '../services/BaiduShare';
+import { WeixinChannelsShare } from '../services/WeixinChannelsShare';
 import { extOfFile } from '../services/FilePostProcess';
-import { formatSize, guessFileName, isTwitterStatusUrl, maskUrlPassword } from '../utils/UrlUtils';
+import { formatSize, guessFileName, maskUrlPassword } from '../utils/UrlUtils';
 import { HttpClient } from '../utils/HttpClient';
 import { RegrabHost, RegrabResult, RegrabFn } from '../components/RegrabHost';
 import { CdpFetcher, CapturedPlaylist } from '../services/CdpFetcher';
 import { CdpPassiveSniffer } from '../services/CdpPassiveSniffer';
 import { buildMsBarContent, MsBarParams, MultiSelectBarHost, MS_BAR_SWAP_DELAY_MS } from '../components/MultiSelectBarDialog';
 import { logInfo, logWarn, redactUrlForLog } from '../utils/Logger';
+import { LOGIN_HINT_BAIDU, LOGIN_HINT_YOUTUBE_AGE, logLoginHint } from '../utils/LoginHints';
 import { UiActivity } from '../utils/UiActivity';
+import { ClipboardReader } from '../services/ClipboardReader';
 import { calcMenuWidth } from '../utils/MenuWidth';
 import { NewDownloadDialog, DeleteConfirmDialog, ShareParseDialog, ShareResultDialog, SpeedLimitDialog, MirrorUrlDialog, QualitySelectDialog, ShareParsePanel } from '../components/TaskDialogs';
 import { FileThumbnail } from '../components/FileThumbnail';
@@ -170,6 +176,93 @@ interface DirectProbeInfo {
   height: number;
 }
 
+/** r886：剪贴板自动提示的识别结果（label 直接标在提示里） */
+interface ClipboardLinkInfo {
+  url: string;
+  label: string;
+  host: string;
+}
+
+/** r886：剪贴板链接去重指纹——只存双哈希，不把原链接（含签名/提取码）落盘 */
+function clipboardLinkHash(url: string): string {
+  let h1: number = 2166136261;
+  let h2: number = 5381;
+  for (let i: number = 0; i < url.length; i++) {
+    const c: number = url.charCodeAt(i);
+    h1 = Math.imul(h1 ^ c, 0x1000193);
+    h2 = Math.imul(h2, 33) ^ c;
+  }
+  return `${(h1 >>> 0).toString(16)}_${(h2 >>> 0).toString(16)}_${url.length}`;
+}
+
+/** r886：抠小写 hostname（去 userinfo 与端口；非法地址回空串） */
+function clipboardHostOf(url: string): string {
+  const m: RegExpExecArray | null = /^[a-z][a-z0-9+.-]*:\/\/([^/?#]+)/i.exec(url);
+  if (m === null) {
+    return '';
+  }
+  let authority: string = m[1];
+  const at: number = authority.lastIndexOf('@');
+  if (at >= 0) {
+    authority = authority.substring(at + 1);
+  }
+  if (authority.startsWith('[')) {
+    const close: number = authority.indexOf(']');
+    return close > 0 ? authority.substring(1, close).toLowerCase() : '';
+  }
+  const colon: number = authority.indexOf(':');
+  return (colon >= 0 ? authority.substring(0, colon) : authority).toLowerCase();
+}
+
+/** r886：抠 URL 路径（不含查询与片段） */
+function clipboardPathOf(url: string): string {
+  const schemeEnd: number = url.indexOf('://');
+  if (schemeEnd < 0) {
+    return '';
+  }
+  const rest: string = url.substring(schemeEnd + 3);
+  const slash: number = rest.indexOf('/');
+  if (slash < 0) {
+    return '/';
+  }
+  return rest.substring(slash).split('#')[0].split('?')[0];
+}
+
+/** r886：直链扩展名 → 提示里的类型名；非直链回空串 */
+function clipboardDirectLabel(ext: string): string {
+  if (ext === 'm3u8') {
+    return 'HLS 流';
+  }
+  if (ext === 'mpd') {
+    return 'DASH 流';
+  }
+  if (['hap', 'apk', 'aab', 'ipa', 'exe', 'msi', 'dmg', 'pkg', 'deb', 'rpm', 'appimage']
+    .includes(ext)) {
+    return '安装包直链';
+  }
+  if (['zip', 'rar', '7z', 'tar', 'gz', 'tgz', 'bz2', 'xz', 'zst', 'iso', 'img', 'bin']
+    .includes(ext)) {
+    return '压缩包直链';
+  }
+  if (['mp4', 'mkv', 'mov', 'webm', 'm4v', 'ts', 'm2ts', 'avi', 'wmv', 'flv', 'mpg',
+    'mpeg', '3gp', 'rmvb', 'vob'].includes(ext)) {
+    return '视频直链';
+  }
+  if (['mp3', 'm4a', 'aac', 'flac', 'wav', 'ogg', 'opus', 'wma', 'ape', 'mid', 'midi']
+    .includes(ext)) {
+    return '音频直链';
+  }
+  if (['jpg', 'jpeg', 'png', 'gif', 'webp', 'bmp', 'svg', 'heic', 'heif', 'avif', 'tif',
+    'tiff', 'ico'].includes(ext)) {
+    return '图片直链';
+  }
+  if (['pdf', 'doc', 'docx', 'xls', 'xlsx', 'ppt', 'pptx', 'txt', 'csv', 'md', 'epub',
+    'mobi', 'azw3', 'chm', 'srt', 'ass', 'vtt'].includes(ext)) {
+    return '文档直链';
+  }
+  return looksLikeDirectFileUrl(`https://example.invalid/file.${ext}`) ? '文件直链' : '';
+}
+
 @Component
 export struct HomeTab {
   /** 顶部安全区高度（vp）：沉浸式下顶栏避让状态栏用，照抄 BrowserLite 同款写法 */
@@ -182,8 +275,9 @@ export struct HomeTab {
    * 故让底色表达式显式读本计数，主题监听里自增，底色随之即时重算。 */
   @State themeTick: number = 0;
   @State loading: boolean = true;
-  /** 剪贴板里检测到的链接（提示下载用） */
-  @State clipboardUrl: string = '';
+  /** r886：剪贴板自动提示当前链接与识别类型（弹窗内容直读） */
+  @State clipboardPromptUrl: string = '';
+  @State clipboardPromptLabel: string = '';
   /** 分段：'downloading' 下载中 / 'completed' 已完成 */
   @State segment: string = 'downloading';
   /** r808：首页改单列表切换（去掉双页 Swiper）——下载中/已完成共用
@@ -284,6 +378,7 @@ export struct HomeTab {
    * listBottom：List 本体全局纵区段（List.onAreaChange 实测，0 = 未知、
    * 自动滚动不启用）；autoTimer：边缘滚动定时器 id（-1 = 未跑） */
   private dragSelFingerY: number = 0;
+  private dragSelTouchDownY: number = -1; // r894 落指 Y（刷选锚点）
   private dragSelListTop: number = 0;
   private dragSelListBottom: number = 0;
   private dragSelAutoDs: displaySync.DisplaySync | null = null; // r859 按帧驱动
@@ -422,6 +517,9 @@ export struct HomeTab {
    * aboutToAppear 不重跑，监听就此丢失、卡片冻在加载快照上（r378 真机实证：
    * 引擎在后台照常下载，卡片一直停在已暂停 + 旧字节数、无分片数） */
   @StorageProp('homeShownTick') @Watch('onHomeShown') homeShownTick: number = 0;
+  /** r886：应用回前台信号（EntryAbility.onForeground 自增）——复制链接后
+   * 重新打开 App 时据此查剪贴板并自动提示；冷启动由 aboutToAppear 兜底 */
+  @StorageProp('appForegroundTick') @Watch('onAppForegroundSignal') appForegroundTick: number = 0;
   /** r382：通知点击动作桥（EntryAbility.captureNotifyAction 在点完成/失败通知时
    * 写 'notifyOpenAction'）——本页 Watch 收到非空值就消费一次（开文件/进详情，
    * 见 consumePendingNotifyAction）；冷启动时 Watch 不补发，靠 aboutToAppear 里
@@ -438,6 +536,14 @@ export struct HomeTab {
   /** Phase 4：添加备用源弹窗控制器（长按菜单用） */
   private mirrorController: CustomDialogController | null = null;
   private lastHomeShownTick: number = 0;
+  private lastAppForegroundTick: number = 0;
+  /** r886：剪贴板自动提示会话态——检查串行化、空读重试、弹窗占用与
+   * 本进程已提示指纹（持久指纹另存 preferences，见 rememberClipboardLink） */
+  private clipboardCheckTimer: number = -1;
+  private clipboardCheckInFlight: boolean = false;
+  private clipboardCheckPending: boolean = false;
+  private clipboardPromptOpen: boolean = false;
+  private clipboardSeenMemory: Set<string> = new Set<string>();
   private lastMultiSignal: number = 0;
   private lastMoreSignal: number = 0;
   private lastSelectAllSignal: number = 0;
@@ -453,6 +559,8 @@ export struct HomeTab {
   /** r312：分享解析（抖音/小红书/YouTube）的结果与接棒标记（解析弹窗关闭后据此打开结果弹窗） */
   @State shareResult: ShareParseResult | null = null;
   private shareParseOk: boolean = false;
+  /** r886：分享解析/结果弹窗是否开着（剪贴板提示避让，防双弹窗叠） */
+  private shareDialogOpen: boolean = false;
   /** r751：分享解析会话（四平台分流抽到 ShareParseSession，隐藏 Web 提取函数
    * 由解析弹窗注册进会话字段）；shareParseGeneration 绑定弹窗会话——旧解析
    * 迟到返回不得覆盖新弹窗的 shareResult（593修复 2373） */
@@ -521,6 +629,8 @@ export struct HomeTab {
     // 赋值了新数组——监听改完数据后同样补一次整体赋值（slice 浅拷贝，任务
     // 对象本身已是替换过的克隆），与 resync 走同一条触发路径。
     this.tasks = this.tasks.slice();
+    // r894：状态迁移可能让选中任务离开当前分段，裁剪不可见选中
+    if (this.multiSelect && this.selectedTaskIds.length > 0) { this.syncVisibleSelection(); }
     // r475：任务态可能刚进入 DOWNLOADING，校准停滞节拍定时器启停
     this.syncStallTickTimer();
   };
@@ -545,6 +655,8 @@ export struct HomeTab {
     this.syncSegmentButton();
     // r386：同 progressListener——改完数据后整体赋值一次，触发列表重绘
     this.tasks = this.tasks.slice();
+    // r894：同 progressListener，裁剪迁移后不可见的选中
+    if (this.multiSelect && this.selectedTaskIds.length > 0) { this.syncVisibleSelection(); }
     // r475：状态迁移可能让 DOWNLOADING 集合增减，校准停滞节拍定时器启停
     this.syncStallTickTimer();
   };
@@ -570,7 +682,8 @@ export struct HomeTab {
    * themeTick 字段注），只刷 tasks 时底色不在依赖集里、切深色后页底冻浅色。 */
   private themeListener: () => void = () => {
     this.themeTick++;
-    this.tasks = this.engine.getAllTasks();
+    // r894：删除在途卡片不得被主题切换全量赋值推回
+    this.tasks = this.engine.getAllTasks().filter((t: DownloadTaskInfo) => !this.deletingTaskIds.has(t.id));
     this.tasksVersion++;
     this.syncSegmentButton();
   };
@@ -579,6 +692,7 @@ export struct HomeTab {
   private moreController: CustomDialogController | null = null;
   private addSheetController: CustomDialogController | null = null;
   private editorController: CustomDialogController | null = null;
+  private clipboardPromptController: CustomDialogController | null = null;
   private shareParseController: CustomDialogController | null = null;
   private shareResultController: CustomDialogController | null = null;
   /** r759：录制防重复提交 */
@@ -948,7 +1062,8 @@ export struct HomeTab {
 
   /** r379：与引擎全量对齐（任务整表重取 + 版本自增 + 分段计数回发布） */
   private resyncFromEngine(): void {
-    this.tasks = this.engine.getAllTasks();
+    // r894：同 themeListener，过滤删除在途卡片
+    this.tasks = this.engine.getAllTasks().filter((t: DownloadTaskInfo) => !this.deletingTaskIds.has(t.id));
     this.tasksVersion++;
     this.syncSegmentButton();
     // r475：全量对齐后任务态已是最新，校准停滞节拍定时器启停（aboutToAppear
@@ -982,6 +1097,20 @@ export struct HomeTab {
     // 无待处理请求时同值直接返回）——浏览器派发下载跳首页时请求切到
     // 「下载中」，靠这一路在 Home 重新可见时落定
     this.onHomeSegmentRequestSignal();
+    // r886：回首页时补查剪贴板（回前台时若被其他弹窗挡住、或在其他页签
+    // 复制后切回来，都在这里补提示；同一链接靠指纹去重不重复弹）
+    this.scheduleClipboardCheck(450, 0, 0);
+  }
+
+  /** r886：应用回前台——延后查剪贴板（等窗口聚焦/外部分享先消费完，
+   * 剪贴板在未聚焦时可能读空，空读在 checkClipboard 内再重试一次） */
+  private onAppForegroundSignal(): void {
+    if (this.appForegroundTick === this.lastAppForegroundTick) {
+      return;
+    }
+    this.lastAppForegroundTick = this.appForegroundTick;
+    this.syncStallTickTimer(); // r888 回前台重启停滞节拍（后台已停）
+    this.scheduleClipboardCheck(650, 0, 0);
   }
 
   /** r382：通知点击动作到达（AppStorage 'notifyOpenAction' 被 EntryAbility 写入） */
@@ -1069,7 +1198,12 @@ export struct HomeTab {
       this.openEditor('ftp', url);
       return;
     }
-    if (ShareParser.detectPlatform(url).length > 0) {
+    // r929/r933：B站/斗鱼/虎牙只有内容页（视频/直播间）转解析，
+    // 首页/分区等普通页保留原嗅探分流；其余平台口径不变
+    const incomingPlatform: string = ShareParser.detectPlatform(url);
+    if (incomingPlatform.length > 0 &&
+      ((incomingPlatform !== 'bilibili' && incomingPlatform !== 'douyu' &&
+        incomingPlatform !== 'huya') || ShareParser.isContentUrl(url))) {
       this.openShareParse(url);
       return;
     }
@@ -1131,7 +1265,8 @@ export struct HomeTab {
     this.engine.cleanupOldTasks().catch(() => {
       // 忽略
     });
-    this.checkClipboard();
+    // r886：冷启动查剪贴板自动提示（延后等首帧与窗口聚焦）
+    this.scheduleClipboardCheck(650, 0, 0);
     // r751：首批渲染分批补齐 + Regrab 宿主延后挂载（首帧不被隐藏 Web 拖慢）
     const visibleCount: number = this.visibleTasks().length;
     if (this.renderLimit === 0 && visibleCount > 30) {
@@ -1402,7 +1537,9 @@ export struct HomeTab {
       const sec: number = Math.floor(task.liveRecordedSec);
       const mm: string = `${Math.floor(sec / 60)}`.padStart(2, '0');
       const ss: string = `${sec % 60}`.padStart(2, '0');
-      return `直播录制中 ${mm}:${ss}·${this.formatSizeCompact(task.downloadedSize)}`;
+      // r933：与斗鱼 HLS 卡面同格式「直播录制中 00:12 · 1.6MB」
+      // （速度行尾「 · 415KB/s」），字号同降 11.5 防省略号吃掉时长大小
+      return `录制中 ${mm}:${ss}·${this.formatSizeCompact(task.downloadedSize)}`;
     }
     let base = '';
     // r616：独立音轨/合并阶段副标题换阶段文案（音轨 X/总数），不再停「分片 100/100」
@@ -1561,7 +1698,9 @@ export struct HomeTab {
    * 运行条件：本页签可见（homeTabShown）且任务表里有 DOWNLOADING 任务。
    * 不满足即停表清句柄，无残留 */
   private syncStallTickTimer(): void {
-    const shouldRun: boolean = this.homeTabShown &&
+    // r888：后台不跑——homeTabShown 在切后台时仍为 true，此前每秒整表
+    // 重绘+逐任务克隆在后台空转耗电发烫；回前台由 onAppForegroundSignal 重启
+    const shouldRun: boolean = this.homeTabShown && UiActivity.isForeground() &&
       this.tasks.some((t: DownloadTaskInfo) => t.status === TaskStatus.DOWNLOADING);
     if (shouldRun && this.stallTickTimer < 0) {
       this.stallTickTimer = setInterval(() => {
@@ -1579,7 +1718,7 @@ export struct HomeTab {
    * （r386 实证路径），卡面随之按当前时刻重算 hlsDisplaySpeed。不改任务
    * 数据、不发 AppStorage（分段计数未变，syncSegmentButton 无需跟随） */
   private onStallTick(): void {
-    if (!this.homeTabShown ||
+    if (!this.homeTabShown || !UiActivity.isForeground() ||
       !this.tasks.some((t: DownloadTaskInfo) => t.status === TaskStatus.DOWNLOADING)) {
       this.syncStallTickTimer();
       return;
@@ -1599,12 +1738,15 @@ export struct HomeTab {
         continue;
       }
       if (live.downloadedSize !== cur.downloadedSize || live.speed !== cur.speed ||
-        live.status !== cur.status || live.totalSize !== cur.totalSize) {
+        live.status !== cur.status || live.totalSize !== cur.totalSize ||
+        live.isLiveRecording || cur.isLiveRecording) {
         const updated: DownloadTaskInfo = cur.clone();
         updated.downloadedSize = live.downloadedSize;
         updated.speed = live.speed;
         updated.status = live.status;
         updated.totalSize = live.totalSize;
+        updated.isLiveRecording = live.isLiveRecording;
+        updated.liveRecordedSec = live.liveRecordedSec;
         this.tasks.splice(i, 1, updated);
         changed = true;
         if (live.downloadedSize !== cur.downloadedSize) {
@@ -2020,7 +2162,7 @@ export struct HomeTab {
     if (this.dragSelListBottom <= this.dragSelListTop) {
       return [0, 0];
     }
-    const topEnd: number = this.dragSelListTop + 64;
+    const topEnd: number = this.dragSelListTop + this.barSpacerH() + 64; // r894 顶部区从标题栏底缘算
     if (y < topEnd) {
       const depth: number = Math.min(64, Math.max(0, topEnd - y));
       return [-1, 2 + 12 * depth / 64];
@@ -2122,7 +2264,9 @@ export struct HomeTab {
     // 经 List，List 触摸 Down 的清守卫够不着它，见 dragSelTapToggle）
     this.dragSelClickGuard = '';
     this.dragSelFingerY = globalY;
-    const idx: number = this.dragSelNearestIndexAt(globalY);
+    // r894：锚点取落指行而非手势识别行（快速起手识别时已跨行）
+    const anchorY: number = this.dragSelTouchDownY >= 0 ? this.dragSelTouchDownY : globalY;
+    const idx: number = this.dragSelNearestIndexAt(anchorY);
     const visible: DownloadTaskInfo[] = this.visibleTasks();
     const id: string = idx >= 0 && idx < visible.length ? visible[idx].id : '';
     logInfo(`dragSelBegin seg=${this.segment} hit=${id.length > 0 ? id : 'none'} y=${Math.round(globalY)}`);
@@ -2139,7 +2283,7 @@ export struct HomeTab {
     this.dragSelBase = this.selectedTaskIds.slice();
     this.dragSelBaseSet = new Set<string>(this.dragSelBase);
     this.dragSelLastLo = -1; this.dragSelLastHi = -1; this.dragSelLastAnchor = -1;
-    this.dragSelApplyTo(idx);
+    this.dragSelApplyTo(this.dragSelNearestIndexAt(globalY));
     this.dragSelAutoUpdate();
   }
 
@@ -2227,7 +2371,7 @@ export struct HomeTab {
    * 才删对应任务记录；相册未删掉（系统弹窗取消/权限未授权等）的任务
    * 保留并提示，保证相册与软件内状态一致。多选部分成功只删成功的。
    */
-  private async deleteTasksWithGallery(ids: string[]): Promise<void> {
+  private async deleteTasksWithGallery(ids: string[]): Promise<string[]> {
     // 593修复(1992/1998/2009)：先快照 id→路径，删除前按可见集复核；
     // 同步删开关关时不删相册副本；deleteTask 逐个 await 并记账失败
     const visibleIds: Set<string> = new Set<string>();
@@ -2295,7 +2439,10 @@ export struct HomeTab {
       }
       this.logDeleteTask(id);
       try {
-        await this.engine.deleteTask(id);
+        const residual: string = await this.engine.deleteTask(id);
+        if (residual.length > 0) {
+          keptChanged++;
+        }
       } catch (e) {
         deleteFailed++;
         keptIds.push(id);
@@ -2328,7 +2475,7 @@ export struct HomeTab {
       notes.push(`相册副本未删除，已保留 ${keptGallery} 个任务`);
     }
     if (keptChanged > 0) {
-      notes.push(`文件路径已变化，已保留 ${keptChanged} 个任务`);
+      notes.push(`文件已保留 ${keptChanged} 个任务（路径变化/被引用/已被替换）`);
     }
     if (deleteFailed > 0) {
       notes.push(`任务删除失败 ${deleteFailed} 个`);
@@ -2336,10 +2483,13 @@ export struct HomeTab {
     if (notes.length > 0) {
       promptAction.showToast({ message: notes.join('；') });
     }
+    // r894：回保留/失败的任务 id，批量删调用方据此恢复选中可重试
+    return keptIds;
   }
 
   /** 删除选中任务（多选底部栏，删前先弹确认） */
   private deleteSelectedTasks(): void {
+    if (this.showDeleteConfirm) { return; } // r894 防叠确认窗
     const ids: string[] = this.selectedTaskIds.slice();
     if (ids.length === 0) {
       return;
@@ -2363,9 +2513,20 @@ export struct HomeTab {
         taskName: this.deleteTaskName,
         onConfirm: () => {
           this.closeDeleteConfirm();
-          this.deleteTasksWithGallery(ids).catch((e: Error) => {
+          this.deleteTasksWithGallery(ids).then((keptIds: string[]) => {
+            // r894：有保留/失败项恢复选中+多选态可直接重试，
+            // 不再删失败还要重新逐个勾选
+            if (keptIds.length > 0 && this.selectedTaskIds.length === 0 && !this.multiSelect) {
+              this.selectedTaskIds = keptIds;
+              this.multiSelect = true;
+            }
+          }).catch((e: Error) => {
             // r782 P0：删除失败不再静默吞（假成功），提示用户
             promptAction.showToast({ message: `删除失败：${e.message}` });
+            if (this.selectedTaskIds.length === 0 && !this.multiSelect) {
+              this.selectedTaskIds = ids;
+              this.multiSelect = true;
+            }
           });
           this.selectedTaskIds = [];
           this.multiSelect = false;
@@ -2539,29 +2700,292 @@ export struct HomeTab {
 
   // ---------------- 新建下载 ----------------
 
-  /** 剪贴板检测：有 http(s) 链接就提示下载（鸿蒙剪贴板仅前台可读，进应用时查一次） */
-  private checkClipboard(): void {
-    if (!SettingsStore.getInstance().clipboardCheck) {
+  /**
+   * r886：剪贴板自动提示调度——冷启动、回前台、回首页三处触发，延后等
+   * 窗口聚焦再读（鸿蒙剪贴板仅前台可读，未聚焦时可能读空）。检查串行化：
+   * 已有检查在跑时只记 pending，跑完补查一次；已有定时器不重复排。
+   */
+  private scheduleClipboardCheck(delayMs: number, emptyAttempt: number,
+    deferAttempt: number): void {
+    if (!SettingsStore.getInstance().clipboardCheck || this.clipboardPromptOpen) {
       return;
     }
-    try {
-      const systemPasteboard = pasteboard.getSystemPasteboard();
-      systemPasteboard.getData().then((data: pasteboard.PasteData) => {
-        const text: string = data.getPrimaryText();
-        if (text.length === 0) {
-          return;
-        }
-        const trimmed: string = text.trim();
-        if ((trimmed.startsWith('http://') || trimmed.startsWith('https://')) &&
-          !this.tasks.some((t: DownloadTaskInfo) => t.url === trimmed)) {
-          this.clipboardUrl = trimmed;
-        }
-      }).catch(() => {
-        // 读不到剪贴板就忽略
-      });
-    } catch (e) {
-      // 忽略
+    if (this.clipboardCheckInFlight) {
+      this.clipboardCheckPending = true;
+      return;
     }
+    if (this.clipboardCheckTimer >= 0) {
+      return;
+    }
+    this.clipboardCheckTimer = setTimeout(() => {
+      this.clipboardCheckTimer = -1;
+      this.checkClipboard(emptyAttempt, deferAttempt).catch((e: Error) => {
+        logWarn(`[r886] clipboard check failed: ${e.message}`);
+      });
+    }, delayMs);
+  }
+
+  /**
+   * r886：查剪贴板并自动弹下载提示。所有可解析链接都提示并标明类型：
+   * 抖音/小红书/YouTube/推特内容、夸克/百度/PikPak/OneDrive 分享、
+   * HLS/DASH、各类直链、FTP 与普通网页（可嗅探）。只弹提示不解析不下载，
+   * 点「下载」才进既有解析流。同一链接靠持久指纹只提示一次（忽略或下载
+   * 后回前台/重启都不再弹）；已有同链接任务也不弹。
+   */
+  private async checkClipboard(emptyAttempt: number, deferAttempt: number): Promise<void> {
+    if (!SettingsStore.getInstance().clipboardCheck || this.clipboardCheckInFlight ||
+      this.clipboardPromptOpen || !UiActivity.isForeground()) {
+      return;
+    }
+    this.clipboardCheckInFlight = true;
+    let retryEmpty: boolean = false;
+    let defer: boolean = false;
+    try {
+      // r891：按华为官方流程读（hasData/detectPatterns 先判有链接，
+      // 再申请 READ_PASTEBOARD 授权后 getData）——无权限时 getData
+      // 读回空，正是此前一直识别不到的根因
+      const text: string = await ClipboardReader.readLinkText(
+        getContext(this) as common.UIAbilityContext);
+      if (text.trim().length === 0) {
+        // 窗口刚聚焦时剪贴板可能读空，隔 600ms 重试一次（与解析框预填同口径）
+        retryEmpty = emptyAttempt < 1;
+        return;
+      }
+      const info: ClipboardLinkInfo | null = this.classifyClipboardLink(text);
+      if (info === null) {
+        return;
+      }
+      if (this.clipboardPromptBlocked()) {
+        // 已有弹窗/外部分享在处理：不叠窗、不记指纹，稍后重试（上限约 30 秒，
+        // 之后等下次回前台/回首页再查）
+        defer = true;
+        return;
+      }
+      const hash: string = clipboardLinkHash(info.url);
+      if (this.clipboardSeenMemory.has(hash) ||
+        (await this.loadClipboardSeenHashes()).includes(hash)) {
+        this.clipboardSeenMemory.add(hash);
+        logInfo(`[r886] clipboard prompt skip seen type=${info.label} host=${info.host}`);
+        return;
+      }
+      const existing: boolean = this.engine.getAllTasks()
+        .some((t: DownloadTaskInfo) => t.url === info.url) ||
+        this.tasks.some((t: DownloadTaskInfo) => t.url === info.url);
+      if (existing) {
+        await this.rememberClipboardLink(hash);
+        logInfo(`[r886] clipboard prompt skip existing type=${info.label} host=${info.host}`);
+        return;
+      }
+      // 先记指纹再弹窗：点空白/侧滑忽略后同一链接也不再重复弹
+      await this.rememberClipboardLink(hash);
+      this.openClipboardPrompt(info);
+    } catch (e) {
+      retryEmpty = emptyAttempt < 1;
+      logWarn(`[r886] clipboard read failed: ${(e as Error).message}`);
+    } finally {
+      this.clipboardCheckInFlight = false;
+      if (retryEmpty) {
+        this.scheduleClipboardCheck(600, emptyAttempt + 1, deferAttempt);
+      } else if (defer && deferAttempt < 20) {
+        this.scheduleClipboardCheck(1500, emptyAttempt, deferAttempt + 1);
+      } else if (this.clipboardCheckPending) {
+        this.clipboardCheckPending = false;
+        this.scheduleClipboardCheck(350, 0, 0);
+      }
+    }
+  }
+
+  /** r886：剪贴板提示避让——已有本页弹窗/多选/外部分享待处理时不叠窗 */
+  private clipboardPromptBlocked(): boolean {
+    return this.clipboardPromptOpen || this.showEditor || this.qualityBusy ||
+      this.shareDialogOpen || this.multiSelect || this.showDeleteConfirm ||
+      this.showExit || EntryAbility.pendingSharedUrl.length > 0 ||
+      EntryAbility.pendingNotifyAction.length > 0 ||
+      (AppStorage.get<string>('sharedInUrl') ?? '').length > 0;
+  }
+
+  /** r886：从剪贴板文本抠链接并识别类型（分享文案混排也能抠，见 extractShareUrl） */
+  private classifyClipboardLink(text: string): ClipboardLinkInfo | null {
+    let url: string = ShareParser.extractShareUrl(text);
+    if (url.length === 0) {
+      const ftpMatch: RegExpExecArray | null = /ftp:\/\/[^\s"'<>]+/i.exec(text);
+      if (ftpMatch === null) {
+        return null;
+      }
+      url = ftpMatch[0];
+      const badTail: string = '，。！？；：、）】」』…·';
+      while (url.length > 0 && badTail.indexOf(url.charAt(url.length - 1)) >= 0) {
+        url = url.substring(0, url.length - 1);
+      }
+      url = `ftp://${url.substring(url.indexOf('://') + 3)}`;
+    }
+    url = this.rewrite24vids(url);
+    const host: string = clipboardHostOf(url);
+    if (host.length === 0) {
+      return null;
+    }
+    const platform: string = ShareParser.detectPlatform(url);
+    let platformName: string = '';
+    if (platform === 'douyin') {
+      platformName = '抖音';
+    } else if (platform === 'xhs') {
+      platformName = '小红书';
+    } else if (platform === 'youtube') {
+      platformName = 'YouTube';
+    } else if (platform === 'twitter') {
+      platformName = '推特';
+    } else if (platform === 'bilibili') {
+      platformName = 'B站';
+    } else if (platform === 'douyu') {
+      platformName = '斗鱼';
+    } else if (platform === 'huya') {
+      platformName = '虎牙';
+    }
+    if (platformName.length > 0 && ShareParser.isContentUrl(url)) {
+      // r933：斗鱼/虎牙房间页标明直播（非房间页下方落「网页（可嗅探）」）
+      const label: string = (platform === 'douyu' || platform === 'huya') ?
+        `${platformName}直播` : platformName;
+      return { url: url, label: label, host: host };
+    }
+    const path: string = clipboardPathOf(url);
+    if (BaiduShare.isShareHost(host) && /^\/s\/1?[A-Za-z0-9_-]+/.test(path)) {
+      return { url: url, label: '百度网盘', host: host };
+    }
+    if (QuarkShare.isShareHost(host) && /^\/s\/[A-Za-z0-9_-]+/.test(path)) {
+      return { url: url, label: '夸克网盘', host: host };
+    }
+    if (WeixinChannelsShare.isShareUrl(url)) {
+      return { url: url, label: '微信视频号', host: host };
+    }
+    if (PikPakShare.isShareHost(host) && /^\/s\/[A-Za-z0-9_-]+/.test(path)) {
+      return { url: url, label: 'PikPak', host: host };
+    }
+    if (OneDriveShare.isShareHost(host) && path.length > 1) {
+      return { url: url, label: 'OneDrive', host: host };
+    }
+    const ext: string = extOfFile(path.substring(path.lastIndexOf('/') + 1));
+    const directLabel: string = clipboardDirectLabel(ext);
+    if (url.startsWith('ftp://')) {
+      return {
+        url: url,
+        label: directLabel.length > 0 ? `FTP ${directLabel}` : 'FTP 链接',
+        host: host
+      };
+    }
+    if (directLabel.length > 0) {
+      return { url: url, label: directLabel, host: host };
+    }
+    if (platformName.length > 0) {
+      return { url: url, label: `${platformName}网页（可嗅探）`, host: host };
+    }
+    return { url: url, label: '网页链接（可嗅探）', host: host };
+  }
+
+  /** r886：读持久已提示指纹（只存哈希数组，不存原链接） */
+  private async loadClipboardSeenHashes(): Promise<string[]> {
+    try {
+      const prefs: preferences.Preferences = await preferences.getPreferences(
+        getContext(this) as common.UIAbilityContext, 'onedm_clipboard_prompt');
+      const value: preferences.ValueType = await prefs.get('seen_hashes', '[]');
+      if (typeof value !== 'string') {
+        return [];
+      }
+      const parsed: string[] = JSON.parse(value) as string[];
+      const out: string[] = [];
+      if (Array.isArray(parsed)) {
+        for (const item of parsed) {
+          if (typeof item === 'string' && item.length > 0) {
+            out.push(item);
+          }
+        }
+      }
+      return out;
+    } catch (e) {
+      return [];
+    }
+  }
+
+  /** r886：记已提示指纹（内存 + 持久各一份，持久只留最近 200 条） */
+  private async rememberClipboardLink(hash: string): Promise<void> {
+    this.clipboardSeenMemory.add(hash);
+    try {
+      const seen: string[] = await this.loadClipboardSeenHashes();
+      if (seen.includes(hash)) {
+        return;
+      }
+      seen.push(hash);
+      const kept: string[] = seen.length > 200 ? seen.slice(seen.length - 200) : seen;
+      const prefs: preferences.Preferences = await preferences.getPreferences(
+        getContext(this) as common.UIAbilityContext, 'onedm_clipboard_prompt');
+      await prefs.put('seen_hashes', JSON.stringify(kept));
+      await prefs.flush();
+    } catch (e) {
+      // 持久失败时内存指纹仍保证本进程不重复弹
+      logWarn(`[r886] clipboard seen persist failed: ${(e as Error).message}`);
+    }
+  }
+
+  /** r886：弹剪贴板下载提示（居中 92% 真材质窗，无取消钮，点空白/侧滑忽略） */
+  private openClipboardPrompt(info: ClipboardLinkInfo): void {
+    this.clipboardPromptUrl = info.url;
+    this.clipboardPromptLabel = info.label;
+    this.clipboardPromptOpen = true;
+    logInfo(`[r886] clipboard prompt type=${info.label} host=${info.host}`);
+    this.clipboardPromptController?.close();
+    this.clipboardPromptController = new CustomDialogController({
+      builder: GlassDialog({
+        showCancel: false,
+        contentBuilder: () => {
+          this.clipboardPromptContent();
+        },
+        onDismiss: () => {
+          this.clipboardPromptOpen = false;
+          this.clipboardPromptController = null;
+        }
+      }),
+      alignment: DialogAlignment.Center,
+      keyboardAvoidMode: KeyboardAvoidMode.NONE,
+      autoCancel: true,
+      onWillDismiss: (action: DismissDialogAction) => {
+        if (action.reason === DismissReason.PRESS_BACK) {
+          action.dismiss();
+        }
+      },
+      customStyle: false,
+      backgroundColor: Color.Transparent,
+      cornerRadius: 24,
+      width: '92%',
+      maskColor: 'rgba(0, 0, 0, 0.22)',
+      openAnimation: { duration: 0 },
+      closeAnimation: { duration: 0 },
+      backgroundBlurStyle: Theme.dialogBlurStyle(),
+      systemMaterial: Theme.materialOrFallback()
+    });
+    this.clipboardPromptController.open();
+  }
+
+  /** r886：剪贴板提示内容——标题、识别类型、链接与全宽下载钮 */
+  @Builder
+  private clipboardPromptContent() {
+    Column({ space: 12 }) {
+      Text('检测到可下载链接')
+        .fontSize(18).fontWeight(FontWeight.Bold).fontColor(Theme.text())
+        .width('100%').textAlign(TextAlign.Start)
+      Text(`类型：${this.clipboardPromptLabel}`)
+        .fontSize(15).fontWeight(FontWeight.Medium).fontColor(Theme.text())
+        .width('100%').textAlign(TextAlign.Start)
+      Text(this.clipboardPromptUrl)
+        .fontSize(13).fontColor(Theme.muted()).width('100%')
+        .maxLines(3).textOverflow({ overflow: TextOverflow.Ellipsis })
+      Text('点“解析”开始解析，解析后可选择画质或文件；不会自动下载。')
+        .fontSize(13).fontColor(Theme.muted()).width('100%')
+      Button('解析').border({ width: 1, color: Theme.controlBorder() })
+        .width('100%').height(48).borderRadius(24).fontSize(15)
+        .backgroundColor(Theme.dialogBtnBg()).fontColor(Theme.text()).focusable(false)
+        .onClick(() => {
+          this.downloadClipboardPrompt();
+        })
+    }.padding(16).width('100%').backgroundColor(Color.Transparent)
   }
 
 
@@ -2578,32 +3002,52 @@ export struct HomeTab {
     return rewritten;
   }
 
-  /** 下载剪贴板里的链接 */
-  private async downloadClipboardUrl(): Promise<void> {
-    const url: string = this.rewrite24vids(this.clipboardUrl);
-    this.clipboardUrl = '';
+  /**
+   * r886：点剪贴板提示的「下载」才开始解析——先关净提示窗再进解析流，
+   * 防双弹窗重影。平台内容走分享解析自动解析出候选；其余（网盘/直链/
+   * HLS/DASH/FTP/普通网页）走与 + 号新建下载完全相同的 confirmAddDownload
+   * 分流（画质/候选确认后才建任务，绝不自动下载）。
+   */
+  private downloadClipboardPrompt(): void {
+    const url: string = this.clipboardPromptUrl;
+    const label: string = this.clipboardPromptLabel;
     if (url.length === 0) {
       return;
     }
-    const platform: string = ShareParser.detectPlatform(url);
-    // 推特与抖音/小红书/YouTube 同走分享解析（fx+gql 竞速出全部候选，含图片）；
-    // 旧 TwitterResolver 只认视频，图片推文必失败后跳可见浏览器，已撤
-    if (platform === 'douyin' || platform === 'xhs' || platform === 'youtube' ||
-      isTwitterStatusUrl(url)) {
+    this.clipboardPromptController?.close();
+    setTimeout(() => {
+      this.startClipboardDownload(url, label).catch((e: Error) => {
+        logWarn(`[r886] clipboard download failed: ${e.message}`);
+        promptAction.showToast({ message: `解析失败：${e.message}` });
+      });
+    }, 150);
+  }
+
+  private async startClipboardDownload(url: string, label: string): Promise<void> {
+    logInfo(`[r886] clipboard download clicked type=${label} host=${clipboardHostOf(url)}`);
+    if (ShareParser.isContentUrl(url)) {
       this.openShareParse(url, true);
       return;
     }
+    if (this.qualityBusy) {
+      promptAction.showToast({ message: '正在解析其他链接，请稍后再试' });
+      return;
+    }
+    const pathOnly: string = url.split('#')[0].split('?')[0].toLowerCase();
+    this.editorMode = url.startsWith('ftp://') ? 'ftp'
+      : (pathOnly.endsWith('.m3u8') ? 'm3u8' : 'url');
+    this.editorUrl = url;
+    this.editorFileName = '';
+    // showEditor 是画质/页面解析会话的存活标记（probe* 据此判取消）；
+    // 本路不开编辑器弹窗，只借它作会话标记，画质窗交接时 closeEditor 会清掉
+    this.showEditor = true;
     try {
-      const task: DownloadTaskInfo = await this.engine.addTask(url, undefined, undefined, undefined,
-        undefined, undefined, undefined, undefined, getContext(this) as common.UIAbilityContext);
-      promptAction.showToast({ message: '已开始下载' });
-      this.switchToDownloading(); // r851 源头对齐分段
-      this.engine.startTask(task.id).catch((e: Error) => {
-        logWarn(`下载失败: ${e.message}`);
-      });
-    } catch (e) {
-      logWarn(`新建下载失败: ${(e as Error).message}`);
-      promptAction.showToast({ message: `新建下载失败: ${(e as Error).message}` });
+      await this.confirmAddDownload();
+    } finally {
+      if (!this.qualityBusy && this.pendingQualityOpen === null &&
+        this.qualityController === null) {
+        this.showEditor = false;
+      }
     }
   }
 
@@ -2745,9 +3189,9 @@ export struct HomeTab {
       return '';
     }
     const platform: string = ShareParser.detectPlatform(url);
-    if (this.editorMode !== 'm3u8' &&
-      (platform === 'douyin' || platform === 'xhs' || platform === 'youtube' ||
-        isTwitterStatusUrl(url))) {
+    // r886：只认内容页转分享解析；平台首页/搜索等普通页落下面的网页嗅探
+    // （剪贴板提示点下载也走本分流，非内容页不能在这里返回空转）
+    if (this.editorMode !== 'm3u8' && ShareParser.isContentUrl(url)) {
       logInfo(`新建下载平台链接同弹窗转解析 platform=${platform}`);
       // 键盘手动控制（用户明确要求）：同一弹窗内切解析段，链接输入框
       // 不销毁、焦点不转移，键盘不自动收起也不自动弹出。
@@ -2768,7 +3212,10 @@ export struct HomeTab {
     }
     // r812：PikPak 分享页跳过 HEAD 直链判定，直接进适配器
     const hostMatch2: RegExpExecArray | null = /^https?:\/\/([^/?#]+)/i.exec(url);
-    if (hostMatch2 !== null && PikPakShare.isShareHost(hostMatch2[1].toLowerCase())) {
+    if (hostMatch2 !== null && (PikPakShare.isShareHost(hostMatch2[1].toLowerCase()) ||
+      QuarkShare.isShareHost(hostMatch2[1].toLowerCase()) ||
+      BaiduShare.isShareHost(hostMatch2[1].toLowerCase()) ||
+      WeixinChannelsShare.isShareUrl(url))) {
       await this.probePageQualityAndAdd(url, fileName);
       return '';
     }
@@ -3101,6 +3548,16 @@ export struct HomeTab {
         lazyFailed++;
         continue;
       }
+      if (QuarkShare.isLazyUrl(candidate.url) &&
+        !await QuarkShare.fetchDirectLink(candidate)) {
+        lazyFailed++;
+        continue;
+      }
+      if (BaiduShare.isLazyUrl(candidate.url) &&
+        !await BaiduShare.fetchDirectLink(candidate)) {
+        lazyFailed++;
+        continue;
+      }
       if (await this.createPageCandidateTask(candidate, title)) {
         added++;
       }
@@ -3108,11 +3565,14 @@ export struct HomeTab {
     this.closeEditor();
     if (added > 0) {
       promptAction.showToast({ message: lazyFailed > 0
-        ? `已开始下载 ${added} 个，${lazyFailed} 个取直链失败（非视频需登录转存）`
+        ? `已开始下载 ${added} 个，${lazyFailed} 个取直链失败（可能需登录或提取码）`
         : `已开始下载 ${added} 个` });
     } else {
+      if (lazyFailed > 0) {
+        logLoginHint(LOGIN_HINT_BAIDU);
+      }
       promptAction.showToast({ message: lazyFailed > 0
-        ? '取直链失败：非视频文件需登录 PikPak 转存后下载'
+        ? `取直链失败：${LOGIN_HINT_BAIDU}（其他网盘可能需登录或提取码）`
         : '新建下载失败，请重试' });
     }
   }
@@ -3397,6 +3857,66 @@ export struct HomeTab {
     const hostMatch: RegExpExecArray | null = /^https?:\/\/([^/?#]+)/i.exec(url);
     const host: string = hostMatch !== null ? hostMatch[1].toLowerCase() : '';
     try {
+      if (WeixinChannelsShare.isShareUrl(url)) {
+        promptAction.showToast({ message: '正在解析微信视频号…' });
+        const resolved: PageMediaResult | null = await WeixinChannelsShare.resolve(url,
+          (): boolean => generation !== this.qualityGeneration || !this.showEditor);
+        if (generation !== this.qualityGeneration || !this.showEditor) {
+          return;
+        }
+        if (resolved !== null && resolved.candidates.length > 0) {
+          this.releaseQualityBusy(generation);
+          await this.openPageQualityOptions(resolved, generation);
+          return;
+        }
+        logWarn('[r922] wxsph resolve failed, fallback dialog');
+        this.releaseQualityBusy(generation);
+        if (resolved !== null && resolved.noteText.length > 0) {
+          promptAction.showToast({ message: resolved.noteText });
+        }
+        this.openFallbackDialog(url);
+        return;
+      }
+      if (BaiduShare.isShareHost(host)) {
+        promptAction.showToast({ message: '正在解析百度网盘分享链接…' });
+        const resolved: PageMediaResult | null = await BaiduShare.resolve(url,
+          (): boolean => generation !== this.qualityGeneration || !this.showEditor);
+        if (generation !== this.qualityGeneration || !this.showEditor) {
+          return;
+        }
+        if (resolved !== null && resolved.candidates.length > 0) {
+          this.releaseQualityBusy(generation);
+          await this.openPageQualityOptions(resolved, generation);
+          return;
+        }
+        logWarn('[r881] baidu resolve failed, fallback dialog');
+        this.releaseQualityBusy(generation);
+        if (resolved !== null && resolved.noteText.length > 0) {
+          promptAction.showToast({ message: resolved.noteText });
+        }
+        this.openFallbackDialog(url);
+        return;
+      }
+      if (QuarkShare.isShareHost(host)) {
+        promptAction.showToast({ message: '正在解析夸克网盘分享链接…' });
+        const resolved: PageMediaResult | null = await QuarkShare.resolve(url,
+          (): boolean => generation !== this.qualityGeneration || !this.showEditor);
+        if (generation !== this.qualityGeneration || !this.showEditor) {
+          return;
+        }
+        if (resolved !== null && resolved.candidates.length > 0) {
+          this.releaseQualityBusy(generation);
+          await this.openPageQualityOptions(resolved, generation);
+          return;
+        }
+        logWarn('[r880] quark resolve failed, fallback dialog');
+        this.releaseQualityBusy(generation);
+        if (resolved !== null && resolved.noteText.length > 0) {
+          promptAction.showToast({ message: resolved.noteText });
+        }
+        this.openFallbackDialog(url);
+        return;
+      }
       if (PikPakShare.isShareHost(host)) {
         promptAction.showToast({ message: '正在解析 PikPak 分享链接…' });
         const resolved: PageMediaResult | null = await PikPakShare.resolve(url,
@@ -3486,6 +4006,19 @@ export struct HomeTab {
         if (generation !== this.qualityGeneration || !this.showEditor) {
           return;
         }
+        this.releaseQualityBusy(generation);
+        await this.openPageQualityOptions(result, generation);
+        return;
+      }
+      // 静态候选已有安装包/压缩包（如 GitHub Releases 资产）：候选已齐，
+      // 不再等通用嗅探满 8 秒，直接出弹窗，大小后台回填
+      if (reason === 'non-media-only' && result !== null &&
+        result.candidates.some((c: PageMediaCandidate): boolean => {
+          const k: string = PageMediaProbe.kindOf(c);
+          return k === 'installer' || k === 'archive';
+        })) {
+        cancelSpeculative();
+        logInfo('[r879] static installer/archive candidates ready, skip generic sniff');
         this.releaseQualityBusy(generation);
         await this.openPageQualityOptions(result, generation);
         return;
@@ -3666,6 +4199,7 @@ export struct HomeTab {
     this.shareResult = null;
     this.shareParseOk = false;
     this.sharePrefillText = presetText;
+    this.shareDialogOpen = true;
     this.shareParseController?.close();
     this.shareParseController = new CustomDialogController({
       builder: ShareParseDialog({
@@ -3695,8 +4229,11 @@ export struct HomeTab {
         onDismiss: () => {
           if (this.shareParseOk) {
             this.shareParseOk = false;
-            // 关净解析窗再开候选窗，防同帧关开重影叠现
+            // 关净解析窗再开候选窗，防同帧关开重影叠现（shareDialogOpen
+            // 保持 true 交接给候选窗，剪贴板提示不插队）
             setTimeout(() => { this.openShareResult(); }, 150);
+          } else {
+            this.shareDialogOpen = false;
           }
         }
       }),
@@ -3753,8 +4290,10 @@ export struct HomeTab {
   private openShareResult(): void {
     const r: ShareParseResult | null = this.shareResult;
     if (!r) {
+      this.shareDialogOpen = false;
       return;
     }
+    this.shareDialogOpen = true;
     this.shareResultController?.close();
     this.shareResultController = new CustomDialogController({
       builder: ShareResultDialog({
@@ -3775,6 +4314,9 @@ export struct HomeTab {
           }
           return ShareCandidateDispatcher.dispatchAllShareCandidates(r,
             getContext(this) as common.UIAbilityContext, indices);
+        },
+        onDismiss: () => {
+          this.shareDialogOpen = false;
         }
       }),
       alignment: DialogAlignment.Center,
@@ -3811,7 +4353,8 @@ export struct HomeTab {
         return false;
       }
       if (!ShareParser.youtubeLoginPresent()) {
-        promptAction.showToast({ message: '请先在 App 浏览器登录已满 18 岁的 YouTube 账号后重试' });
+        logLoginHint(LOGIN_HINT_YOUTUBE_AGE);
+        promptAction.showToast({ message: LOGIN_HINT_YOUTUBE_AGE });
         return false;
       }
       if (this.ytRecordStarting) {
@@ -4417,7 +4960,7 @@ export struct HomeTab {
       })
       Row({ space: 12 }) {
         SymbolGlyph($r('sys.symbol.play_circle')).fontSize(20).fontColor([Theme.text()])
-        Text('抖音/小红书/YouTube/推特').fontSize(16).fontColor(Theme.text()).layoutWeight(1)
+        Text('抖音/小红书/YouTube/推特/B站/斗鱼/虎牙直播').fontSize(16).fontColor(Theme.text()).layoutWeight(1)
         SymbolGlyph($r('sys.symbol.chevron_right')).fontSize(14).fontColor([Theme.muted()])
       }.padding(16).width('100%')
       .backgroundColor(Theme.dialogBtnBg()).borderRadius(16) // r825 选择下载方式行半透明白，同弹窗按钮
@@ -4566,9 +5109,9 @@ export struct HomeTab {
       promptAction.showToast({ message: '无法打开所在位置' });
       return;
     }
-    const slash: number = publicPath.lastIndexOf('/');
-    const folderPath: string = slash > 0 ? publicPath.substring(0, slash) : publicPath;
-    const folderUri: string = MediaHelper.toDocumentUri(folderPath);
+    // r894：与文件页文件夹钮同口径——fileUri 传文件本身的文档 URI，
+    // 系统文件管理器打开 Download/OneDM 并定位该文件
+    const folderUri: string = MediaHelper.toDocumentUri(publicPath);
     try {
       await ctx.startAbility({
         bundleName: 'com.huawei.hmos.filemanager',
@@ -4760,9 +5303,10 @@ export struct HomeTab {
             // 降 11.5 后约 200vp 贴线全显，常见例（41.0MB / 388 分片 /
             // 173K/s）约 181vp 有余量。位置、卡高、进度条均不动
             Text(this.taskMetaText(task))
-              .fontSize(task.isM3u8 && task.status !== TaskStatus.COMPLETED ? 11.5 : 12)
+              .fontSize(task.isLiveRecording ? 11 :
+                ((task.isM3u8) && task.status !== TaskStatus.COMPLETED ? 11.5 : 12))
               .fontColor(Theme.muted())
-              .maxLines(1).textOverflow({ overflow: TextOverflow.Ellipsis })
+              .maxLines(1).textOverflow({ overflow: TextOverflow.Clip })
               .layoutWeight(1).textAlign(TextAlign.Start)
             // r455：速度独立成行尾 Text（无 layoutWeight、按固有宽全显），
             // 副文案再长也只截 taskMetaText 的尾（分片数），速度永不被截
@@ -4773,7 +5317,8 @@ export struct HomeTab {
             // 与 taskMetaText 同走节拍依赖，下载中每秒随节拍刷新
             if (this.taskSpeedText(task).length > 0) {
               Text(`·${this.taskSpeedText(task)}`)
-                .fontSize(task.isM3u8 && task.status !== TaskStatus.COMPLETED ? 11.5 : 12)
+                .fontSize((task.isM3u8 || task.isLiveRecording) &&
+                  task.status !== TaskStatus.COMPLETED ? 11.5 : 12)
                 .fontColor(Theme.muted()).maxLines(1)
             }
           }.width('100%')
@@ -4861,25 +5406,8 @@ export struct HomeTab {
    * bottomBuilder（MainTabs 的 homeBarSearchRow，关键词经 'homeKeyword'
    * 桥回本页落 searchKeyword）；原行内容/度量已逐项搬进栏内行。 */
 
-  /** r422：剪贴板行本体（原 build 布局流打头形态抽出）——旧形态的行内左右
-   * padding 16 由宿主横向 16 承担，本行不再自带。 */
-  @Builder
-  private clipboardRow() {
-    Row({ space: 8 }) {
-      Text(`剪贴板有链接：${this.clipboardUrl}`)
-        .layoutWeight(1)
-        .maxLines(1)
-        .textOverflow({ overflow: TextOverflow.Ellipsis })
-        .fontSize(13)
-        .fontColor(Theme.text())
-      Button('下载').border({ width: 1, color: Theme.controlBorder() }).padding({ left: 18, right: 18 }).height(48).borderRadius(24).onClick(() => {
-        this.downloadClipboardUrl();
-      }).backgroundColor(Theme.dialogBtnBg()) /* r821 弹窗按钮白底 */.fontColor(Theme.text())
-      Button('忽略').border({ width: 1, color: Theme.controlBorder() }).padding({ left: 18, right: 18 }).height(48).borderRadius(24).onClick(() => {
-        this.clipboardUrl = '';
-      }).backgroundColor(Theme.dialogBtnBg()) /* r821 弹窗按钮白底 */.fontColor(Theme.text())
-    }
-  }
+  /** r886：旧剪贴板提示行已撤——改打开应用自动弹窗（见 checkClipboard），
+   * 行与弹窗并存会重复提示且忽略后行还在 */
 
   /** r448：多选拖选条带——列表右缘 64vp 透明覆盖列（仅多选态挂载，
    * 与 List 同 Stack 叠放、右对齐正盖选择圈列）：条带内的触摸全归
@@ -4893,6 +5421,11 @@ export struct HomeTab {
       .width(64) // r832 收回右缘勾选列（推翻 r804 整行刷选）：主体/尾部下滑归原生滚动，照系统文件管理分区
       .height('100%')
       .backgroundColor(Color.Transparent)
+      .onTouch((event: TouchEvent) => {
+        if (event.type === TouchType.Down && event.touches.length > 0) {
+          this.dragSelTouchDownY = event.touches[0].windowY;
+        }
+      })
       .priorityGesture(
         GestureGroup(GestureMode.Exclusive,
           TapGesture({ count: 1 })
@@ -4930,17 +5463,8 @@ if (this.loading) {
   Text('加载中…').textAlign(TextAlign.Center).layoutWeight(1).fontColor(Theme.text())
     .padding({ top: this.barSpacerH() + 8 })
 } else if (this.visibleTasks().length === 0) {
-  // r422：空态分支置顶条件行（零任务时剪贴板提示是新用户主入
-  // 口），与列表分支共用构建器；包裹 padding 复现旧布局流的横
-  // 向 16 与行下 8，顶距 barSpacerH() + 8 避开标题栏。
-  // r430：搜索无匹配时输入行在标题栏常驻（栏内行），本分支不再
-  // 需要置顶搜索行
+  // r886：剪贴板提示改自动弹窗，空态不再置顶剪贴板行
   Column() {
-    if (this.clipboardUrl.length > 0) {
-      Column() {
-        this.clipboardRow()
-      }.padding({ left: 16, right: 16, bottom: 8 }).width('100%')
-    }
     Column({ space: 12 }) {
       SymbolGlyph($r('sys.symbol.inbox')).fontSize(64).fontColor([Theme.muted()])
       Text(this.searchKeyword.trim().length > 0 ? '没有匹配的任务'
@@ -4962,15 +5486,7 @@ if (this.loading) {
     ListItem() {
       Column().width('100%').height(this.barSpacerH())
     }
-    // r422：条件行作列表首部 ListItem（本体见 clipboardRow；
-    // 横向 16 由 List padding 承担，行距由 List space 8 给出，
-    // 与旧布局流的 8 间距一致）。r430：搜索行已迁标题栏常驻，
-    // 本处只剩剪贴板行
-    if (this.clipboardUrl.length > 0) {
-      ListItem() {
-        this.clipboardRow()
-      }
-    }
+    // r886：剪贴板提示改自动弹窗，列表首部不再挂剪贴板行
     // r355 改稳定 id key 是误判——数据对象是普通类（非 @Observed）时，
     // V1 ForEach 对同 key 的项直接复用、item builder 不重跑，新克隆对象
     // 永远进不了卡片，进度事件再勤卡片也不动（r387 诊断日志实证）。

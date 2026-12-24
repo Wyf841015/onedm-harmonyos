@@ -130,6 +130,7 @@ export struct Aria2Settings {
     s.aria2Split = this.split;
     s.aria2MinSplitSizeMB = this.minSplitSizeMB;
     s.aria2MaxOverallDownloadLimitKBps = this.maxOverallDownloadLimitKBps;
+    s.speedLimitKBps = this.maxOverallDownloadLimitKBps; // r938 同步原生限速
     s.aria2MaxDownloadLimitKBps = this.maxDownloadLimitKBps;
     s.aria2Continue = this.continueDownload;
     s.aria2FileAllocation = this.fileAllocation;

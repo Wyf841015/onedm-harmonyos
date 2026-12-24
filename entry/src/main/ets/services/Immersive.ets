@@ -52,7 +52,8 @@ export class Immersive {
     try {
       const win: window.Window = await window.getLastWindow(context);
       await win.setWindowSystemBarProperties({
-        statusBarContentColor: Immersive.isStatusBarIconWhite() ? '#FFFFFF' : '#000000'
+        statusBarContentColor: Immersive.isStatusBarIconWhite() ? '#FFFFFF' : '#000000',
+        navigationBarContentColor: Immersive.isStatusBarIconWhite() ? '#FFFFFF' : '#000000' // r885 云测UX导航栏适配
       });
     } catch (e) {
       logWarn(`同步状态栏图标颜色失败: ${(e as Error).message}`);
@@ -67,7 +68,8 @@ export class Immersive {
       const win: window.Window = await window.getLastWindow(context);
       const dark: boolean = isPageDark ?? SettingsStore.getInstance().webDarkMode;
       await win.setWindowSystemBarProperties({
-        statusBarContentColor: dark ? '#FFFFFF' : '#000000'
+        statusBarContentColor: dark ? '#FFFFFF' : '#000000',
+        navigationBarContentColor: dark ? '#FFFFFF' : '#000000' // r885
       });
     } catch (e) {
       logWarn(`同步状态栏图标颜色失败: ${(e as Error).message}`);
@@ -193,7 +195,8 @@ export class Immersive {
       await win.setWindowSystemBarProperties({
         statusBarColor: '#00000000',
         navigationBarColor: '#00000000',
-        statusBarContentColor: Immersive.isStatusBarIconWhite() ? '#FFFFFF' : '#000000'
+        statusBarContentColor: Immersive.isStatusBarIconWhite() ? '#FFFFFF' : '#000000',
+        navigationBarContentColor: Immersive.isStatusBarIconWhite() ? '#FFFFFF' : '#000000' // r885 云测UX导航栏适配
       });
     } catch (e) {
       Immersive.immersiveActive = false;
@@ -240,7 +243,8 @@ export class Immersive {
       await win.setWindowSystemBarProperties({
         statusBarColor: color,
         navigationBarColor: color,
-        statusBarContentColor: Immersive.isStatusBarIconWhite() ? '#FFFFFF' : '#000000'
+        statusBarContentColor: Immersive.isStatusBarIconWhite() ? '#FFFFFF' : '#000000',
+        navigationBarContentColor: Immersive.isStatusBarIconWhite() ? '#FFFFFF' : '#000000' // r885 云测UX导航栏适配
       });
     } catch (e) {
       logWarn(`设置状态栏透明失败: ${(e as Error).message}`);

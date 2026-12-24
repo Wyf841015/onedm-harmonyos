@@ -1198,20 +1198,37 @@ export class GenericPageSniff {
               }
             } catch (e) {}
           }
+          // GitHub Releases 资产在折叠 details 的延迟片段里，先展开触发加载，
+          // 后续轮询即可扫到 .hap/.apk（静态 DOM 只有源码 zip/gz）
+          try {
+            var detailsList = doc.querySelectorAll('details:not([open])');
+            for (var di = 0; di < detailsList.length && di < 8; di++) {
+              if (detailsList[di].querySelector('include-fragment')) {
+                detailsList[di].open = true;
+              }
+            }
+          } catch (e) {}
           var anchors = doc.querySelectorAll('a[href]');
           var fileAdded = 0;
-          for (var ai = 0; ai < anchors.length && ai < 500 && fileAdded < 12; ai++) {
-            try {
-              var href = anchors[ai].href || '';
-              var apath = href.split(/[?#]/)[0].toLowerCase();
-              if (/\.(zip|rar|7z|tar|gz|bz2|xz|tgz|iso|apk|hap|app|exe|dmg|msi|pkg|deb|rpm)$/.test(apath)) {
-                var beforeFile = urls.length;
-                addUrl(href, doc);
-                if (urls.length > beforeFile) {
-                  fileAdded++;
+          // 安装包优先两遍扫，锚点上限放宽（Releases 页资产在 500 个链接之后）
+          for (var pass = 0; pass < 2 && fileAdded < 24; pass++) {
+            for (var ai = 0; ai < anchors.length && ai < 3000 && fileAdded < 24; ai++) {
+              try {
+                var href = anchors[ai].href || '';
+                var apath = href.split(/[?#]/)[0].toLowerCase();
+                var isInstaller = /\.(apk|hap|apks|aab|xapk|apkm|ipa|app|hsp|har|exe|dmg|msi|pkg|deb|rpm|appimage|msix|appx|msixbundle|appxbundle|flatpak|snap)$/.test(apath) ||
+                  apath.indexOf('/releases/download/') >= 0;
+                var isArchive = /\.(zip|rar|7z|tar|gz|bz2|xz|tgz|iso)$/.test(apath) &&
+                  apath.indexOf('/archive/refs/tags/') < 0;
+                if ((pass === 0 && isInstaller) || (pass === 1 && isArchive)) {
+                  var beforeFile = urls.length;
+                  addUrl(href, doc);
+                  if (urls.length > beforeFile) {
+                    fileAdded++;
+                  }
                 }
-              }
-            } catch (e) {}
+              } catch (e) {}
+            }
           }
         } catch (e) {
         }

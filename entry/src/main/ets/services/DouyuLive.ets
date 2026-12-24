@@ -13,7 +13,7 @@
 import util from '@ohos.util';
 import { HashUtil } from './HashUtil';
 import { HttpClient, RawHttpResponse } from '../utils/HttpClient';
-import { logInfo } from '../utils/Logger';
+import { logInfo, logWarn } from '../utils/Logger';
 
 /** multirates 里的一档：name 档位名，rate 接口档位号，bit 码率。 */
 export class DouyuRate {
@@ -43,12 +43,129 @@ function asText(v: Object | undefined): string {
   return v === undefined || v === null ? '' : `${v}`;
 }
 
+/** r933：一次斗鱼直播间查询结果（本地解析候选用，与服务器同口径）。 */
+export class DouyuLiveInfo {
+  error: string = '';
+  ended: boolean = false;
+  title: string = '';
+  author: string = '';
+  cover: string = '';
+  candidates: DouyuRateCandidate[] = [];
+}
+
 export class DouyuLive {
-  /** 从斗鱼房间页 URL 抠房间号（纯数字路径）；不是斗鱼房间页返回空串。 */
+  /** 从斗鱼房间页 URL 抠房间号（纯数字路径，裸域/www/m）；不是房间页返回空串。 */
   static roomIdOf(url: string): string {
     const m: RegExpExecArray | null =
-      new RegExp('^https?://(?:m|www)\\.douyu\\.com/(\\d+)(?:[/?#]|$)', 'i').exec(url);
+      new RegExp('^https?://(?:(?:m|www)\\.)?douyu\\.com/(\\d+)(?:[/?#]|$)', 'i').exec(url);
     return m ? m[1] : '';
+  }
+
+  /** r950：别名房间（douyu.com/yyf）单段别名；保留段/数字号返回空串。 */
+  static aliasOf(url: string): string {
+    const m: RegExpExecArray | null =
+      new RegExp('^https?://(?:(?:m|www)\\.)?douyu\\.com/([A-Za-z0-9_-]+)(?:[/?#]|$)', 'i').exec(url);
+    if (!m || /^\d+$/.test(m[1])) {
+      return '';
+    }
+    const reserved: string[] = ['g', 'directory', 'topic', 'search', 'member',
+      'app', 'cms', 'login', 'register', 'index', 'rank', 'activity', 'notice'];
+    const lower: string = m[1].toLowerCase();
+    return (reserved.includes(lower) || lower.startsWith('g_')) ? '' : m[1];
+  }
+
+  /** r950：数字号或别名房间页都算直播内容页（剪贴板/分流判定）。 */
+  static isRoomUrl(url: string): boolean {
+    return DouyuLive.roomIdOf(url).length > 0 || DouyuLive.aliasOf(url).length > 0;
+  }
+
+  /**
+   * r950：URL 换数字房间号——数字号直用；别名请求 www 房间页不跟
+   * 跳转，Location 即数字号页（yyf→45977 实测）；无跳转时扫正文
+   * room_id。抠不到返回空串，调用方如实报错不降级嗅探。
+   */
+  static async resolveRoomId(url: string): Promise<string> {
+    const numeric: string = DouyuLive.roomIdOf(url);
+    if (numeric.length > 0) {
+      return numeric;
+    }
+    const alias: string = DouyuLive.aliasOf(url);
+    if (alias.length === 0) {
+      return '';
+    }
+    try {
+      const resp: RawHttpResponse = await HttpClient.fetchRaw(
+        `https://www.douyu.com/${alias}`, 'GET', {
+          'Referer': 'https://www.douyu.com/',
+          'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) ' +
+            'AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0 Safari/537.36'
+        }, '', 0);
+      const loc: string = resp.headers['location'] ?? resp.headers['Location'] ?? '';
+      const fromLoc: string = DouyuLive.roomIdOf(loc);
+      if (fromLoc.length > 0) {
+        logInfo(`[r950] douyu alias=${alias} room=${fromLoc}`);
+        return fromLoc;
+      }
+      const text: string = new util.TextDecoder().decodeToString(new Uint8Array(resp.body));
+      const rm: RegExpExecArray | null =
+        new RegExp('"room_id"\\s*:\\s*"?([0-9]{3,})').exec(text);
+      if (rm) {
+        logInfo(`[r950] douyu alias=${alias} room=${rm[1]}`);
+        return rm[1];
+      }
+      logWarn(`[r950] douyu alias=${alias} resolve miss code=${resp.code}`);
+    } catch (e) {
+      logWarn(`[r950] douyu alias=${alias} resolve failed: ${(e as Error).message}`);
+    }
+    return '';
+  }
+
+  /** 房间页地址（候选/任务 referer 口径，与服务器一致）。 */
+  static roomUrl(roomId: string): string {
+    return `https://www.douyu.com/${roomId}`;
+  }
+
+  /**
+   * r933：查直播间并拉全部档位：open API 判开播并取标题/主播/封面，
+   * 再走 fetchRateCandidates 取流。已结束 ended=true；失败 error
+   * 带原因。不抛错。
+   */
+  static async fetchInfo(roomId: string): Promise<DouyuLiveInfo> {
+    const out: DouyuLiveInfo = new DouyuLiveInfo();
+    try {
+      const text: string = await HttpClient.fetchText(
+        `https://open.douyucdn.cn/api/RoomApi/room/${roomId}`, {
+          'Referer': DouyuLive.roomUrl(roomId),
+          'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 ' +
+            '(KHTML, like Gecko) Chrome/120.0 Safari/537.36'
+        });
+      const root: Record<string, Object> | null =
+        asRecord(JSON.parse(text) as Object);
+      const data: Record<string, Object> | null =
+        root ? asRecord(root['data']) : null;
+      if (!data) {
+        out.ended = true;
+        out.error = '斗鱼直播间不存在/未开播';
+        return out;
+      }
+      if (asText(data['room_status']) !== '1') {
+        out.ended = true;
+        out.error = '斗鱼直播已结束/未开播';
+        return out;
+      }
+      out.title = asText(data['room_name']).trim();
+      out.author = asText(data['owner_name']).trim();
+      out.cover = asText(data['room_thumb']);
+    } catch (e) {
+      out.error = `斗鱼房间信息获取失败：${(e as Error).message}`;
+      return out;
+    }
+    out.candidates = await DouyuLive.fetchRateCandidates(roomId);
+    if (out.candidates.length === 0) {
+      out.error = '斗鱼直播取流失败（可能未开播）';
+    }
+    logInfo(`[r933] douyu live info room=${roomId} rates=${out.candidates.length}`);
+    return out;
   }
 
   /**
@@ -170,7 +287,8 @@ export class DouyuLive {
     }
     const m: RegExpExecArray | null = new RegExp('(\\d{3,4})[pP]').exec(rate.name);
     const cand: DouyuRateCandidate = new DouyuRateCandidate();
-    cand.url = `${rtmpUrl}/${rtmpLive}`;
+    // r933：直链统一 https（明文 FLV 鸿蒙端拉不到数据，同 r932 口径）
+    cand.url = `${rtmpUrl}/${rtmpLive}`.replace(/^http:\/\//i, 'https://');
     cand.rateName = rate.name.length > 0 ? rate.name : '原画';
     cand.quality = m ? parseInt(m[1], 10) : 0;
     cand.bit = rate.bit;

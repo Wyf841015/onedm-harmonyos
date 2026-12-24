@@ -143,11 +143,11 @@ export struct History {
     Column() {
       Row({ space: 8 }) {
         Text('历史').fontSize(20).fontWeight(FontWeight.Bold).fontColor(Theme.text()).layoutWeight(1)
-        Button('清空').border({ width: 1, color: Theme.controlBorder() }).padding({ left: 18, right: 18 }).onClick(async () => {
+        Button('清空').border({ width: 1, color: Theme.controlBorder() }).padding({ left: 18, right: 18 }).height(40).borderRadius(20).onClick(async () => {
           await HistoryStore.getInstance().clear();
           await this.reload();
           promptAction.showToast({ message: '历史已清空' });
-        })/* r819 内容区假挂载删，统一玻璃回落 */.backgroundColor(Theme.glass()).fontColor(Theme.text()).backgroundEffect(Theme.glassEffect())}.padding({ left: 16, right: 16, top: 12, bottom: 12 }).width('100%')
+        })/* r819 内容区假挂载删，统一玻璃回落 */.backgroundColor(Theme.glass()).fontColor(Theme.text()).backgroundEffect(Theme.glassEffect())}.padding({ left: 16, right: 16, top: 56, bottom: 12 }).width('100%')
 
       Toggle({ type: ToggleType.Button, isOn: $$this.searchToggleOn }) {
         TextInput({ placeholder: '搜索历史', text: this.keyword }).height(40).width('100%')

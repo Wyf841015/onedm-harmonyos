@@ -36,7 +36,7 @@ import { MediaHelper } from './MediaHelper';
 import { PublicDownloadDir } from './PublicDownloadDir';
 import { ShareParser, ShareCandidate, ShareParseResult } from './ShareParser';
 import { TaskStatus, DownloadTaskInfo } from '../models/DownloadTask';
-import { sanitizeFileName } from '../utils/UrlUtils';
+import { sanitizeFileName, hostnameOf } from '../utils/UrlUtils';
 import { logInfo, logWarn } from '../utils/Logger';
 
 /** 文件名拆 [主名, 扩展名]（扩展名带点并转小写；无扩展名时第二项为空） */
@@ -345,6 +345,15 @@ export class ShareCandidateDispatcher {
       return 'skipped';
     }
     logInfo(`分享候选建任务 kind=${c.kind} file=${c.fileName}`);
+    // r925：抖音观测——候选形态只记 host/链形态/头类别，不打完整 URL
+    if (r.traceId.length > 0) {
+      const form: string = c.url.indexOf('aweme/v1/playwm/') >= 0 ? 'playwm' :
+        (c.url.indexOf('aweme/v1/play/') >= 0 ? 'play' : 'cdn');
+      logInfo(`[r925] douyin trace=${r.traceId} stage=enqueue idx=${index} kind=${c.kind} ` +
+        `host=${hostnameOf(c.url)} form=${form} live=${c.liveVideoUrl.length > 0 ? 1 : 0} ` +
+        `headers=${c.headers.indexOf('Windows') >= 0 ? 'desktop-ua' : (c.headers.length > 0 ? 'custom' : 'none')} ` +
+        `refererHost=${hostnameOf(c.referer)} size=${c.sizeBytes}${c.sizeEstimated ? '~' : ''}`);
+    }
     const fileExists = (p: string): boolean => {
       try {
         return fs.accessSync(p);
@@ -382,6 +391,10 @@ export class ShareCandidateDispatcher {
           c.referer, c.cookies, c.headers.length > 0 ? c.headers : undefined,
           undefined, undefined, undefined, ctx, c.audioUrl,
           undefined, undefined, undefined, knownSize > 0 ? knownSize : undefined);
+        task.traceId = r.traceId; // r925 观测串联（运行时字段）
+        if (r.traceId.length > 0) {
+          logInfo(`[r925] douyin trace=${r.traceId} stage=task-created idx=${index} task=${task.id}`);
+        }
         DownloadEngine.getInstance().startTask(task.id).catch((e: Error) => {
           logWarn(`下载失败: ${e.message}`);
         });
@@ -412,7 +425,11 @@ export class ShareCandidateDispatcher {
             videoFileName, c.referer, undefined,
             c.headers.length > 0 ? c.headers : undefined,
             undefined, undefined, undefined, ctx);
+          vtask.traceId = r.traceId; // r925
           logInfo(`实况视频一并下载: ${videoFileName}`);
+          if (r.traceId.length > 0) {
+            logInfo(`[r925] douyin trace=${r.traceId} stage=task-created idx=${index} live=1 task=${vtask.id} host=${hostnameOf(c.liveVideoUrl)}`);
+          }
           DownloadEngine.getInstance().startTask(vtask.id).catch((e: Error) => {
             logWarn(`下载失败: ${e.message}`);
           });
@@ -433,6 +450,9 @@ export class ShareCandidateDispatcher {
       } else {
         promptAction.showToast({ message: '已存在，未重复下载' });
       }
+    }
+    if (r.traceId.length > 0) {
+      logInfo(`[r925] douyin trace=${r.traceId} stage=enqueue-done idx=${index} outcome=${outcome}`);
     }
     return outcome;
   }

@@ -51,6 +51,12 @@ export const SEARCH_ENGINES: SearchEngine[] = [
 const PREFS_NAME = 'onedm_lite_settings';
 
 export class SettingsStore {
+  /** r948：内置默认解析服务器（Cloudflare）；用户未改地址时启用
+   * 三台竞速列表（见 ServerParseFallback.endpointsFor），改了地址
+   * 只用其填的那台，清空停用。正式版前随内置令牌一并删除。 */
+  static readonly DEFAULT_PARSE_SERVER_URL: string =
+    'https://wxsph.zuoshuo3.workers.dev';
+
   private static instance: SettingsStore | null = null;
   private prefs: preferences.Preferences | null = null;
 
@@ -213,6 +219,45 @@ export class SettingsStore {
   driveAccessToken: string = '';
   /** Google Drive OAuth 刷新令牌 */
   driveRefreshToken: string = '';
+  /**
+   * 解析服务器：地址内置默认值，令牌默认为空（公开版不带令牌）。
+   * 令牌为空走免令牌通道：仅免登录平台（抖音/小红书/推特/直播）
+   * 服务器竞速、每 IP 限流；B站/视频号只走本地。设置里填了令牌
+   * 则全平台服务器竞速。地址清空 = 服务器停用、只走本地。
+   * 令牌不进日志/备份。
+   */
+  wxsphServerUrl: string = SettingsStore.DEFAULT_PARSE_SERVER_URL;
+  wxsphServerToken: string = '';
+
+  /**
+   * 解析服务器根地址（r929 统一口径，供 /parse-any 服务器优先解析、/rules 规则源、
+   * 关于页 /version 检查更新共用）：剥尾部斜杠与误填的 /parse、/parse-any
+   * 端点后缀；地址清空、或非 http(s) 一律返回空串 = 服务器
+   * 功能停用，调用方各自沿用本地路径。令牌本身仍读 wxsphServerToken，
+   * 不进日志。
+   */
+  parseServerBase(): string {
+    let base: string = this.wxsphServerUrl.trim();
+    while (base.endsWith('/')) {
+      base = base.substring(0, base.length - 1);
+    }
+    if (base.endsWith('/parse-any')) {
+      base = base.substring(0, base.length - '/parse-any'.length);
+    } else if (base.endsWith('/parse')) {
+      base = base.substring(0, base.length - '/parse'.length);
+    }
+    if (base.length === 0 ||
+      !(base.startsWith('https://') || base.startsWith('http://'))) {
+      return '';
+    }
+    return base;
+  }
+
+  /** r948：当前解析服务器是否为内置默认（决定三台竞速还是单台） */
+  isDefaultParseServer(): boolean {
+    return this.parseServerBase() ===
+      SettingsStore.DEFAULT_PARSE_SERVER_URL;
+  }
 
   // ---- 搜索引擎与主页 ----
   /** 搜索引擎名（SEARCH_ENGINES 里的 name） */
@@ -458,7 +503,9 @@ export class SettingsStore {
       p.get('close_tab_after_capture', false),
       p.get('capture_page_title', true),
       p.get('smart_download', false),
-      p.get('custom_ua', DEFAULT_USER_AGENT)
+      p.get('custom_ua', DEFAULT_USER_AGENT),
+      p.get('wxsph_server_url', this.wxsphServerUrl),
+      p.get('wxsph_server_token', this.wxsphServerToken)
     ]);
     const storedUa: string = values[104] as string;
     this.customUserAgent = storedUa.length > 0 ? storedUa : DEFAULT_USER_AGENT;
@@ -642,6 +689,8 @@ export class SettingsStore {
     this.closeTabAfterCapture = values[101] as boolean;
     this.capturePageTitle = values[102] as boolean;
     this.smartDownload = values[103] as boolean;
+    this.wxsphServerUrl = values[105] as string;
+    this.wxsphServerToken = values[106] as string;
     // 全部加载成功后才标记就绪
     this.prefs = p;
     logInfo('SettingsStore 初始化完成');
@@ -800,6 +849,8 @@ export class SettingsStore {
     await this.putChanged(p, pending, 'close_tab_after_capture', this.closeTabAfterCapture);
     await this.putChanged(p, pending, 'capture_page_title', this.capturePageTitle);
     await this.putChanged(p, pending, 'smart_download', this.smartDownload);
+    await this.putChanged(p, pending, 'wxsph_server_url', this.wxsphServerUrl);
+    await this.putChanged(p, pending, 'wxsph_server_token', this.wxsphServerToken);
     await p.flush();
     pending.forEach((encoded: string, key: string) => {
       this.savedSnapshot.set(key, encoded);

@@ -30,8 +30,10 @@ const CANDIDATE_LIMIT: number = 12;
 const PROBE_LIMIT: number = 8;
 const DIRECT_EXTENSIONS: string[] = [
   'mp4', 'mkv', 'mov', 'webm', 'm4v', 'flv', 'avi', 'ts', 'm3u8', 'mpd', 'mp3', 'm4a', 'aac',
-  'flac', 'wav', 'ogg', 'opus', 'zip', 'rar', '7z', 'tar', 'gz', 'apk', 'pdf', 'jpg', 'jpeg',
-  'png', 'gif', 'webp', 'epub', 'iso', 'exe', 'dmg'
+  'flac', 'wav', 'ogg', 'opus', 'zip', 'rar', '7z', 'tar', 'gz', 'bz2', 'xz', 'tgz', 'apk',
+  'hap', 'apks', 'aab', 'xapk', 'apkm', 'ipa', 'app', 'hsp', 'har', 'pdf', 'jpg', 'jpeg',
+  'png', 'gif', 'webp', 'epub', 'iso', 'exe', 'dmg', 'msi', 'pkg', 'deb', 'rpm', 'appimage',
+  'msix', 'appx', 'msixbundle', 'appxbundle', 'flatpak', 'snap'
 ];
 const PAGE_EXTENSIONS: string[] = [
   'html', 'htm', 'shtml', 'php', 'asp', 'aspx', 'jsp', 'do', 'action', 'cfm', 'ashx', 'asmx'
@@ -40,9 +42,11 @@ const MEDIA_EXTENSIONS: string[] = ['mp4', 'webm', 'mov', 'm4v', 'flv', 'm3u8', 
 const AUDIO_EXTENSIONS: string[] = ['mp3', 'm4a', 'aac', 'ogg', 'oga', 'opus', 'wav', 'flac', 'weba'];
 const IMAGE_EXTENSIONS: string[] = ['jpg', 'jpeg', 'png', 'gif', 'webp', 'avif', 'bmp'];
 const ARCHIVE_EXTENSIONS: string[] = ['zip', 'rar', '7z', 'tar', 'gz', 'bz2', 'xz', 'tgz', 'iso'];
-const INSTALLER_EXTENSIONS: string[] = ['apk', 'hap', 'app', 'exe', 'dmg', 'msi', 'pkg', 'deb', 'rpm'];
+const INSTALLER_EXTENSIONS: string[] = ['apk', 'hap', 'apks', 'aab', 'xapk', 'apkm', 'ipa',
+  'app', 'hsp', 'har', 'exe', 'dmg', 'msi', 'pkg', 'deb', 'rpm', 'appimage',
+  'msix', 'appx', 'msixbundle', 'appxbundle', 'flatpak', 'snap'];
 const IMAGE_LIMIT: number = 12;
-const FILE_LIMIT: number = 12;
+const FILE_LIMIT: number = 24;
 const VIDEO_META: string[] = [
   'og:video', 'og:video:url', 'og:video:secure_url', 'twitter:player:stream',
   'og:audio', 'og:audio:url', 'og:audio:secure_url'
@@ -1120,9 +1124,15 @@ export class PageMediaProbe {
         media.push(candidates[i]);
       }
     }
+    // 安装包优先于压缩包（GitHub Releases 源码 zip/gz 不得挤掉 .hap/.apk）
+    const installers: PageMediaCandidate[] =
+      files.filter((c: PageMediaCandidate): boolean => PageMediaProbe.kindOf(c) === 'installer');
+    const archives: PageMediaCandidate[] =
+      files.filter((c: PageMediaCandidate): boolean => PageMediaProbe.kindOf(c) !== 'installer');
+    // 安装包/压缩包排在图片前：Releases 页资产不得被头像图埋掉
     return PageMediaProbe.sorted(media).slice(0, CANDIDATE_LIMIT)
-      .concat(images.slice(0, IMAGE_LIMIT))
-      .concat(files.slice(0, FILE_LIMIT));
+      .concat(installers.concat(archives).slice(0, FILE_LIMIT))
+      .concat(images.slice(0, IMAGE_LIMIT));
   }
 
   private static mergeKey(candidate: PageMediaCandidate): string {
@@ -1993,6 +2003,7 @@ export class PageMediaProbe {
     PageMediaProbe.scanMeta(capped, ctx);
     PageMediaProbe.scanText(capped, ctx);
     PageMediaProbe.scanPageAssets(capped, ctx);
+    await PageMediaProbe.scanDeferredAssetFragments(capped, ctx, ua, headers);
     PageMediaProbe.scanXhamsterSources(capped, ctx);
     const durationMatch: RegExpExecArray | null =
       /"(?:durationSec|duration_seconds|duration)"\s*:\s*(\d+(?:\.\d+)?)/.exec(capped);
@@ -2700,11 +2711,11 @@ export class PageMediaProbe {
     if (IMAGE_EXTENSIONS.includes(ext) || type.startsWith('image/')) {
       return 'image';
     }
+    if (INSTALLER_EXTENSIONS.includes(ext) || candidate.kind === 'installer') {
+      return 'installer';
+    }
     if (ARCHIVE_EXTENSIONS.includes(ext)) {
       return 'archive';
-    }
-    if (INSTALLER_EXTENSIONS.includes(ext)) {
-      return 'installer';
     }
     if (candidate.isAudio || AUDIO_EXTENSIONS.includes(ext) || type.startsWith('audio/')) {
       return 'audio';
@@ -3261,12 +3272,13 @@ export class PageMediaProbe {
    * 头部 256KB 解析 MP4 tkhd/avcC/hvcC（moov 在尾部时再拉尾部 256KB），
    * 复用 PageMediaDimensionParser。探不到保持 0，由弹窗兜底文案说明。
    */
-  static async probeDirectCandidate(candidate: PageMediaCandidate): Promise<void> {
+  static async probeDirectCandidate(candidate: PageMediaCandidate,
+    forGrab: boolean = false): Promise<void> {
     const headers: Record<string, string> = HttpClient.downloadHeaders(
       candidate.referer, candidate.cookies, candidate.headersJson, candidate.url);
     if (candidate.estimatedBytes <= 0) {
       try {
-        const info = await HttpClient.probe(candidate.url, headers, false);
+        const info = await HttpClient.probe(candidate.url, headers, forGrab);
         if (info.contentType.length > 0) {
           candidate.contentType = info.contentType;
         }
@@ -3818,10 +3830,42 @@ export class PageMediaProbe {
         ctx.assetImages++;
       }
     }
-    const aRe: RegExp = /<a\b(?:[^>"']|"[^"]*"|'[^']*')*>([\s\S]{0,200}?)<\/a>/gi;
-    for (let count: number = 0; count < SCAN_LIMIT && ctx.assetFiles < FILE_LIMIT; count++) {
+    // GitHub 资产链接内含 svg+span，内文常超 200 字；放宽并按安装包>压缩包>图片优先，
+    // 防源码包/图片先占满 FILE_LIMIT 把 .hap/.apk 挤掉
+    const aRe: RegExp = /<a\b(?:[^>"']|"[^"]*"|'[^']*')*>([\s\S]{0,2000}?)<\/a>/gi;
+    const anchorMatches: RegExpExecArray[] = [];
+    for (let count: number = 0; count < SCAN_LIMIT; count++) {
       const m: RegExpExecArray | null = aRe.exec(html);
       if (m === null) {
+        break;
+      }
+      anchorMatches.push(m);
+    }
+    anchorMatches.sort((a: RegExpExecArray, b: RegExpExecArray): number => {
+      const prio = (match: RegExpExecArray): number => {
+        const tagEnd: number = match[0].indexOf('>');
+        const tag: string = tagEnd > 0 ? match[0].substring(0, tagEnd + 1) : match[0];
+        const href: string = PageMediaProbe.attribute(tag, 'href');
+        const ext: string = PageMediaProbe.extension(
+          PageMediaProbe.absoluteUrl(ctx.pageUrl, href));
+        // GitHub 发布资产（/releases/download/，含 zip 包裹的 .hap）最优先，
+        // 源码包（/archive/refs/tags/）垫底
+        if (/\/releases\/download\//i.test(href)) {
+          return 0;
+        }
+        if (INSTALLER_EXTENSIONS.includes(ext)) {
+          return 1;
+        }
+        if (/\/archive\/refs\/tags\//i.test(href)) {
+          return 3;
+        }
+        return ARCHIVE_EXTENSIONS.includes(ext) ? 2 : 4;
+      };
+      return prio(a) - prio(b);
+    });
+    for (let count: number = 0; count < anchorMatches.length; count++) {
+      const m: RegExpExecArray = anchorMatches[count];
+      if (ctx.assetFiles >= FILE_LIMIT && ctx.assetImages >= IMAGE_LIMIT) {
         break;
       }
       const tagEnd: number = m[0].indexOf('>');
@@ -3838,7 +3882,8 @@ export class PageMediaProbe {
       const isArchive: boolean = ARCHIVE_EXTENSIONS.includes(ext);
       const isInstaller: boolean = INSTALLER_EXTENSIONS.includes(ext);
       const isImage: boolean = IMAGE_EXTENSIONS.includes(ext);
-      if (!isArchive && !isInstaller && !isImage) {
+      const isReleaseAsset: boolean = /\/releases\/download\//i.test(url);
+      if (!isArchive && !isInstaller && !isImage && !isReleaseAsset) {
         continue;
       }
       if (isImage && (ctx.assetImages >= IMAGE_LIMIT ||
@@ -3847,9 +3892,16 @@ export class PageMediaProbe {
       }
       const item: PageMediaCandidate = new PageMediaCandidate();
       item.url = url;
-      item.kind = isArchive ? 'archive' : isInstaller ? 'installer' : 'image';
+      // 发布资产 zip/rar 多为安装包包裹（如 HiSH entry-default.zip 内含 .hap），
+      // 按安装包呈现；直链安装包同理
+      item.kind = (isInstaller || /\/releases\/download\//i.test(url)) ?
+        'installer' : isArchive ? 'archive' : 'image';
       item.format = ext;
       item.title = PageMediaProbe.decodeTitle(m[1].replace(/<[^>]*>/g, ' '));
+      if (item.title.length === 0 && item.kind !== 'image') {
+        const seg: string[] = PageMediaProbe.pathOf(url).split('/');
+        item.title = seg.length > 0 ? seg[seg.length - 1] : '';
+      }
       item.referer = ctx.pageUrl;
       const before: number = ctx.items.length;
       PageMediaProbe.addCandidate(ctx, item);
@@ -3869,6 +3921,53 @@ export class PageMediaProbe {
         item.width = ctx.ogImageWidth;
         item.height = ctx.ogImageHeight;
         break;
+      }
+    }
+  }
+
+  /**
+   * GitHub Releases 资产是延迟片段（include-fragment expanded_assets），
+   * 静态 HTML/DOM 里没有 .hap 链接，只有源码 zip/gz。主动拉片段再扫资产。
+   */
+  private static async scanDeferredAssetFragments(html: string, ctx: ScanContext,
+    ua: string, headers: Record<string, string>): Promise<void> {
+    const urls: string[] = [];
+    const seen: Set<string> = new Set<string>();
+    const tagRe: RegExp = /<include-fragment\b(?:[^>"']|"[^"]*"|'[^']*')*>/gi;
+    let m: RegExpExecArray | null = tagRe.exec(html);
+    while (m !== null && urls.length < 3) {
+      const src: string = PageMediaProbe.attribute(m[0], 'src') ||
+        PageMediaProbe.attribute(m[0], 'data-src');
+      if (src.length > 0 && /expanded_assets|\/releases\/[^"']*\/assets/i.test(src)) {
+        const url: string = PageMediaProbe.absoluteUrl(ctx.pageUrl, src);
+        if (url.length > 0 && !seen.has(url)) {
+          seen.add(url);
+          urls.push(url);
+        }
+      }
+      m = tagRe.exec(html);
+    }
+    if (urls.length === 0) {
+      const bareRe: RegExp = /[^\s"'<>]*expanded_assets\/[^\s"'<>]+/gi;
+      let b: RegExpExecArray | null = bareRe.exec(html);
+      while (b !== null && urls.length < 3) {
+        const url: string = PageMediaProbe.absoluteUrl(ctx.pageUrl, b[0]);
+        if (url.length > 0 && !seen.has(url)) {
+          seen.add(url);
+          urls.push(url);
+        }
+        b = bareRe.exec(html);
+      }
+    }
+    for (let i: number = 0; i < urls.length; i++) {
+      try {
+        const fragment: string = await PageMediaProbe.readPage(urls[i], ua, headers);
+        const before: number = ctx.items.length;
+        PageMediaProbe.scanPageAssets(fragment.substring(0, HTML_LIMIT), ctx);
+        logInfo(`[${TAG}] 延迟资产片段扫描 added=${ctx.items.length - before} host=${hostnameOf(urls[i])}`);
+      } catch (e) {
+        logWarn(`[${TAG}] 延迟资产片段拉取失败 host=${hostnameOf(urls[i])} ` +
+          `err=${e instanceof Error ? e.message : 'unknown'}`);
       }
     }
   }

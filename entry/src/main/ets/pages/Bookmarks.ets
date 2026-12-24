@@ -146,7 +146,7 @@ export struct Bookmarks {
       // 顶栏（r309：补「清空」，与历史页同款样式与行为——逐条 remove 清光全部书签）
       Row({ space: 8 }) {
         Text('书签').fontSize(20).fontWeight(FontWeight.Bold).fontColor(Theme.text()).layoutWeight(1)
-        Button('清空').border({ width: 1, color: Theme.controlBorder() }).padding({ left: 18, right: 18 }).onClick(async () => {
+        Button('清空').border({ width: 1, color: Theme.controlBorder() }).padding({ left: 18, right: 18 }).height(40).borderRadius(20).onClick(async () => {
           const store: BookmarkStore = BookmarkStore.getInstance();
           const all: Bookmark[] = store.getAll('');
           // r751：逐条统计成败如实提示（原先任一条抛错整批中断且无提示）
@@ -165,7 +165,7 @@ export struct Bookmarks {
             message: failed > 0 ? `书签删除成功 ${done} 条，失败 ${failed} 条` : '书签已清空'
           });
         })/* r819 内容区假挂载删，统一玻璃回落 */.backgroundColor(Theme.glass()).fontColor(Theme.text()).backgroundEffect(Theme.glassEffect())
-      }.padding({ left: 16, right: 16, top: 12, bottom: 12 }).width('100%')
+      }.padding({ left: 16, right: 16, top: 56, bottom: 12 }).width('100%')
 
       // r309：搜索框（与历史页同款，输入即实时过滤）
       Toggle({ type: ToggleType.Button, isOn: $$this.searchToggleOn }) {

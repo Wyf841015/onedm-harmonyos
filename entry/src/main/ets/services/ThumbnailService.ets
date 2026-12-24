@@ -34,6 +34,8 @@ class ThumbJob {
   key: string = '';
   path: string = '';
   kind: ThumbKind = ThumbKind.VIDEO;
+  /** r890：预热单只读磁盘缓存，未命中不生成（生成留给列表可见时按需） */
+  prewarmOnly: boolean = false;
   resolve: (pixel: image.PixelMap | null) => void = () => {};
 }
 
@@ -406,6 +408,13 @@ export class ThumbnailService {
           ThumbnailService.putCache(job.key, pixel);
           ThumbnailService.pending.delete(job.key);
           job.resolve(pixel);
+        } else if (job.prewarmOnly) {
+          // r890：预热未命中直接收口。此前转生成队列，每次冷启动都对
+          // 抽帧必失败的大 MKV 重抽一遍（负缓存只在内存、进程死即忘），
+          // 是活动任务=0 仍发烫的主力；可见行按需生成不受影响
+          ThumbnailService.diskMiss++;
+          ThumbnailService.pending.delete(job.key);
+          job.resolve(null);
         } else {
           ThumbnailService.diskMiss++;
           ThumbnailService.queue.push(job);
@@ -451,6 +460,7 @@ export class ThumbnailService {
             job.key = key;
             job.path = it.path;
             job.kind = it.kind;
+            job.prewarmOnly = true;
             job.resolve = resolve;
             ThumbnailService.diskQueue.push(job);
           });

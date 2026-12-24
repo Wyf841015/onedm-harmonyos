@@ -6,6 +6,13 @@
  *   远程规则 version 更高且通过全量校验才覆盖沙箱并热切换内存规则；
  * - 云端损坏隔离：JSON.parse + 字段类型 + 正则预编译 + 长度/条数上限全校验，
  *   任一不过整包丢弃、沿用本地有效规则，绝不因云端改错一字导致启动闪退。
+ * - r929：解析服务器 GET /rules（Bearer 令牌，复用 SettingsStore
+ *   wxsphServerUrl/Token，清空即停用）作为第三远程源与现有双源并行、
+ *   先到先采用；响应包装格式 {ok,version,sniff,adBlock} 取 sniff 字段
+ *   再走同一 validateUntrusted 全量校验。服务器未配置/失败/校验不过
+ *   沿用现有双源与本地，绝不影响现有功能。adBlock.patterns 与
+ *   sniff.adBlockPatterns 以 sniff 为准（本次下发一致），不另建广告
+ *   规则通道——广告拦截订阅源已有 FilterSourceStore 远程更新。
  */
 import fs from '@ohos.file.fs';
 import http from '@ohos.net.http';
@@ -13,6 +20,7 @@ import util from '@ohos.util';
 import { logInfo, logWarn } from '../utils/Logger';
 import { hostnameOf, hostMatchesSuffix, isSensitiveHeaderName } from '../utils/UrlUtils';
 import { writeTextFully } from '../utils/FsIo';
+import { SettingsStore } from './SettingsStore';
 
 /** 站点覆盖规则：按域名匹配，stripCsp 开主文档 CSP 剥离，extraHeaders 合并入
  * 下载请求头快照（不覆盖已有头、永不覆盖 Cookie），customJs 页面加载后 IIFE 执行 */
@@ -45,6 +53,23 @@ const REMOTE_TIMEOUTS_MS: number[] = [15000, 8000];
 /** 各源是否重试一次（同序） */
 const REMOTE_RETRY: boolean[] = [true, false];
 const REMOTE_RETRY_DELAY_MS: number = 1000;
+/** r929：解析服务器 /rules 源超时（毫秒）；自有服务器响应快，不重试，
+ * 失败还有现有双源兜底，不拖住先到先采用判定 */
+const SERVER_RULE_TIMEOUT_MS: number = 10000;
+
+/** 一次远程拉取的源描述：label 只进日志（服务器源不打完整地址/令牌），
+ * authToken 仅服务器源非空，wrapped=true 时响应是 {ok,sniff,...} 包装格式 */
+interface SniffRemoteSource {
+  url: string;
+  label: string;
+  timeoutMs: number;
+  retry: boolean;
+  authToken: string;
+  wrapped: boolean;
+}
+/** r892：远程规则检查节流——6 小时内成功检查过就不再双源拉取，
+ * 免每次冷启动都联网唤醒（规则更新最迟延后 6 小时生效） */
+const REMOTE_CHECK_INTERVAL_MS: number = 6 * 60 * 60 * 1000;
 /** 规则文件大小上限：防云端误传大文件/二进制进内存与沙箱 */
 const MAX_RULE_BYTES: number = 256 * 1024;
 const MAX_LIST_ITEMS: number = 200;
@@ -118,7 +143,12 @@ export class SniffRuleManager {
     } catch (e) {
       logWarn(`嗅探规则本地载入异常，沿用兜底: ${(e as Error).message}`);
     }
-    // 后台热更新延迟启动，不抢首帧/启动关键路径
+    // 后台热更新延迟启动，不抢首帧/启动关键路径；r892 节流：
+    // 6 小时内成功检查过直接跳过，不再每次冷启动双源拉取
+    if (this.remoteCheckedRecently()) {
+      logInfo('嗅探规则 6 小时内已检查，跳过远程拉取');
+      return;
+    }
     setTimeout(() => {
       this.refreshRemote().catch((): void => {
       });
@@ -250,35 +280,92 @@ export class SniffRuleManager {
 
   // ---------- 远程热更新 ----------
 
+  /** 上次成功检查时刻戳文件（cachePath 同目录 .checked）是否在节流窗内 */
+  private remoteCheckedRecently(): boolean {
+    try {
+      if (this.cachePath.length === 0) {
+        return false;
+      }
+      const stampPath: string = `${this.cachePath}.checked`;
+      if (!fs.accessSync(stampPath)) {
+        return false;
+      }
+      const ageMs: number = Date.now() - fs.statSync(stampPath).mtime;
+      return ageMs >= 0 && ageMs < REMOTE_CHECK_INTERVAL_MS;
+    } catch (e) {
+      return false;
+    }
+  }
+
+  private markRemoteChecked(): void {
+    try {
+      if (this.cachePath.length === 0) {
+        return;
+      }
+      const file: fs.File = fs.openSync(`${this.cachePath}.checked`,
+        fs.OpenMode.CREATE | fs.OpenMode.WRITE_ONLY | fs.OpenMode.TRUNC);
+      try {
+        writeTextFully(file.fd, `${Date.now()}`);
+      } finally {
+        fs.closeSync(file);
+      }
+    } catch (e) {
+      // 戳写失败只影响节流，下次启动再拉一次
+    }
+  }
+
   private async refreshRemote(): Promise<void> {
     if (this.refreshing) {
       return;
     }
     this.refreshing = true;
-    // 双源并行、先到先采用：任一源先成功且 version 高于当前规则立即生效，
-    // 不等另一源（raw 源常 15 秒超时+重试，曾让热更新白等约 30 秒）；
-    // 另一源迟到若 version 更高再更新，不高于已采用则忽略；都失败沿用本地。
+    // r929：源清单 = 解析服务器 /rules（已配置才加，排最前）+ 现有双源。
+    // SettingsStore 在 EntryAbility 启动期已 await init、本方法又延迟 8 秒
+    // 才跑，读到的地址/令牌是落盘值；未配置（清空任一）不加服务器源，
+    // 行为与此前逐字一致。SettingsStore 只依赖 Logger，无循环 import。
+    const sources: SniffRemoteSource[] = [];
+    const settings: SettingsStore = SettingsStore.getInstance();
+    const serverBase: string = settings.parseServerBase();
+    if (serverBase.length > 0) {
+      sources.push({
+        url: `${serverBase}/rules`, label: 'parse-server',
+        timeoutMs: SERVER_RULE_TIMEOUT_MS, retry: false,
+        authToken: settings.wxsphServerToken.trim(), wrapped: true
+      });
+    }
+    for (let i: number = 0; i < REMOTE_RULE_SOURCES.length; i++) {
+      sources.push({
+        url: REMOTE_RULE_SOURCES[i], label: REMOTE_RULE_SOURCES[i],
+        timeoutMs: REMOTE_TIMEOUTS_MS[i] ?? 15000,
+        retry: REMOTE_RETRY[i] ?? false, authToken: '', wrapped: false
+      });
+    }
+    // 多源并行、先到先采用：任一源先成功且 version 高于当前规则立即生效，
+    // 不等其余源（raw 源常 15 秒超时+重试，曾让热更新白等约 30 秒）；
+    // 迟到源若 version 更高再更新，不高于已采用则忽略；都失败沿用本地。
     let settled: number = 0;
     let adopted: boolean = false;
     let sawCandidate: boolean = false;
     const onSettled = (): void => {
       settled++;
-      if (settled >= REMOTE_RULE_SOURCES.length) {
+      if (settled >= sources.length) {
         this.refreshing = false;
+        if (sawCandidate) {
+          this.markRemoteChecked();
+        }
         if (!adopted && !sawCandidate) {
-          logWarn('嗅探规则远程双源均未取得有效规则，沿用本地');
+          logWarn('嗅探规则远程各源均未取得有效规则，沿用本地');
         }
       }
     };
-    for (let i: number = 0; i < REMOTE_RULE_SOURCES.length; i++) {
-      const source: string = REMOTE_RULE_SOURCES[i];
-      const timeoutMs: number = REMOTE_TIMEOUTS_MS[i] ?? 15000;
-      const retry: boolean = REMOTE_RETRY[i] ?? false;
-      SniffRuleManager.fetchWithRetry(source, timeoutMs, retry)
+    for (const source of sources) {
+      SniffRuleManager.fetchWithRetry(source)
         .then((result: SniffFetchResult): void => {
           if (result.ok) {
-            const remote: SniffRules | null =
-              SniffRuleManager.validateUntrusted(result.text);
+            const ruleText: string | null = source.wrapped ?
+              SniffRuleManager.unwrapServerRules(result.text) : result.text;
+            const remote: SniffRules | null = ruleText === null ? null :
+              SniffRuleManager.validateUntrusted(ruleText);
             if (!remote) {
               logWarn(`嗅探规则远程校验不通过，丢弃该源: ${result.source}`);
             } else {
@@ -304,6 +391,36 @@ export class SniffRuleManager {
     }
   }
 
+  /**
+   * r929：解析服务器 /rules 包装响应拆包：{ok,version,sniff,adBlock}
+   * 取 sniff 字段序列化回规则文本，再走 validateUntrusted 全量校验；
+   * ok !== true 或 sniff 不是对象返回 null 丢弃该源。adBlock.patterns
+   * 不单独采用——以 sniff.adBlockPatterns 为准（本次下发一致），广告
+   * 拦截订阅源另有 FilterSourceStore 远程更新，不另建通道。
+   * 无 sniff 字段时原样返回文本（兼容服务器直发裸规则格式），
+   * 校验不过同样整包丢弃。
+   */
+  private static unwrapServerRules(text: string): string | null {
+    try {
+      const root: Record<string, Object> | null =
+        SniffRuleManager.asRecord(JSON.parse(text) as Object);
+      if (!root) {
+        return null;
+      }
+      if (root['sniff'] === undefined) {
+        return text;
+      }
+      if (root['ok'] !== true) {
+        return null;
+      }
+      const sniff: Record<string, Object> | null =
+        SniffRuleManager.asRecord(root['sniff']);
+      return sniff === null ? null : JSON.stringify(sniff);
+    } catch (e) {
+      return null;
+    }
+  }
+
   private writeCacheSync(text: string): boolean {
     try {
       const tmpPath: string = `${this.cachePath}.tmp`;
@@ -322,19 +439,18 @@ export class SniffRuleManager {
     }
   }
 
-  private static async fetchWithRetry(url: string,
-    timeoutMs: number, allowRetry: boolean): Promise<SniffFetchResult> {
-    const first: SniffFetchResult = await SniffRuleManager.fetchOnce(url, timeoutMs);
-    logInfo(`嗅探规则拉取 src=${url} attempt=1 ok=${first.ok} stage=${first.stage} ` +
+  private static async fetchWithRetry(source: SniffRemoteSource): Promise<SniffFetchResult> {
+    const first: SniffFetchResult = await SniffRuleManager.fetchOnce(source);
+    logInfo(`嗅探规则拉取 src=${source.label} attempt=1 ok=${first.ok} stage=${first.stage} ` +
       `code=${first.code} costMs=${first.costMs}`);
-    if (first.ok || !first.retryable || !allowRetry) {
+    if (first.ok || !first.retryable || !source.retry) {
       return first;
     }
     await new Promise<void>((resolve: () => void) => {
       setTimeout(resolve, REMOTE_RETRY_DELAY_MS);
     });
-    const second: SniffFetchResult = await SniffRuleManager.fetchOnce(url, timeoutMs);
-    logInfo(`嗅探规则拉取 src=${url} attempt=2 ok=${second.ok} stage=${second.stage} ` +
+    const second: SniffFetchResult = await SniffRuleManager.fetchOnce(source);
+    logInfo(`嗅探规则拉取 src=${source.label} attempt=2 ok=${second.ok} stage=${second.stage} ` +
       `code=${second.code} costMs=${second.costMs}`);
     return second;
   }
@@ -343,7 +459,9 @@ export class SniffRuleManager {
    * 流式拉取规则：响应头先查 Content-Length、数据块累计超上限立即中止，
    * 完整响应不先进内存才判大小（上限 MAX_RULE_BYTES）。
    */
-  private static fetchOnce(url: string, timeoutMs: number): Promise<SniffFetchResult> {
+  private static fetchOnce(source: SniffRemoteSource): Promise<SniffFetchResult> {
+    const url: string = source.url;
+    const timeoutMs: number = source.timeoutMs;
     const startedAt: number = Date.now();
     return new Promise<SniffFetchResult>(
       (resolve: (v: SniffFetchResult) => void) => {
@@ -371,7 +489,7 @@ export class SniffRuleManager {
           }
           settled = true;
           resolve({
-            source: url, ok: false, text: '', stage: stage, code: code,
+            source: source.label, ok: false, text: '', stage: stage, code: code,
             costMs: Date.now() - startedAt, retryable: retryable
           });
           cleanup();
@@ -413,13 +531,24 @@ export class SniffRuleManager {
         };
         request.on('headersReceive', onHeaders);
         request.on('dataReceive', onData);
-        request.requestInStream(url, {
+        // r929：仅解析服务器源带 Bearer 令牌，现有双源不带；令牌不进日志
+        const reqHeader: Record<string, string> = { 'Accept-Encoding': 'identity' };
+        if (source.authToken.length > 0) {
+          reqHeader['Authorization'] = `Bearer ${source.authToken}`;
+        }
+        const reqOptions: http.HttpRequestOptions = {
           method: http.RequestMethod.GET,
-          header: { 'Accept-Encoding': 'identity' },
+          header: reqHeader,
           expectDataType: http.HttpDataType.ARRAY_BUFFER,
           connectTimeout: timeoutMs,
           readTimeout: timeoutMs
-        }).then((code: number) => {
+        };
+        if (source.authToken.length > 0) {
+          // 带令牌的请求不跟重定向，防 Authorization 被带到跳转目标；
+          // 服务器若跳转则本源失败、落现有双源，不影响规则可用性
+          reqOptions.maxRedirects = 0;
+        }
+        request.requestInStream(url, reqOptions).then((code: number) => {
           if (settled) {
             return;
           }
@@ -431,7 +560,7 @@ export class SniffRuleManager {
           const text: string = new util.TextDecoder()
             .decodeToString(buffer.subarray(0, received));
           resolve({
-            source: url, ok: true, text: text, stage: 'ok', code: 200,
+            source: source.label, ok: true, text: text, stage: 'ok', code: 200,
             costMs: Date.now() - startedAt, retryable: false
           });
           cleanup();

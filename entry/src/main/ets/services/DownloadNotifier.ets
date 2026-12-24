@@ -20,6 +20,18 @@ import { logInfo, logWarn } from '../utils/Logger';
 /** 通知 ID 段：1000 起按任务序号分 */
 const NOTIFICATION_ID_BASE = 1000;
 
+/** r920：合并等待期间暂存的进度参数 */
+class PendingProgress {
+  fileName: string = '';
+  downloaded: number = 0;
+  total: number = -1;
+  speed: number = 0;
+  percentOverride: number = -1;
+  segmentText: string = '';
+  stageText: string = '下载中';
+  since: number = 0;
+}
+
 export class DownloadNotifier {
   private static instance: DownloadNotifier | null = null;
   /** 上次更新通知的时间（任务 ID → 毫秒），用于节流 */
@@ -47,7 +59,10 @@ export class DownloadNotifier {
   private liveViewDisabledThisSession: boolean = false;
   /** r769：实况窗已成功发布过的任务（更新失败时旧实况窗仍在，不退回自有防双条） */
   private liveViewActiveTasks: Set<string> = new Set<string>();
-
+  /** r920：长时任务申请在途时暂存的最新进度（等系统通知 id 到手合并发布，
+   * 不先发自有通知，避免与系统通用条双条并存） */
+  private pendingProgress: Map<string, PendingProgress> = new Map<string, PendingProgress>();
+  private pendingTimer: number = -1;
   static getInstance(): DownloadNotifier {
     if (!DownloadNotifier.instance) {
       DownloadNotifier.instance = new DownloadNotifier();
@@ -81,13 +96,33 @@ export class DownloadNotifier {
   /** 下载进度通知（每秒最多更新一次） */
   async notifyProgress(taskId: string, fileName: string, downloaded: number, total: number,
     speed: number = 0, percentOverride: number = -1, segmentText: string = '',
-    stageText: string = '下载中', forceUpdate: boolean = false): Promise<void> {
+    stageText: string = '下载中', forceUpdate: boolean = false,
+    allowOwn: boolean = false): Promise<void> {
     const settings: SettingsStore = SettingsStore.getInstance();
     if (!settings.notificationsEnabled || !settings.showPersistentNotification) {
       return;
     }
     // r575：进度合并进系统长时任务通知（同 id 实况窗发布原地更新），
     // 通知中心只留一条；保活未开/系统通知 id 未知时才退回应用自有通知。
+    // r920：长时任务已申请但系统通知 id 还没到手时暂存最新进度等合并，
+    // 不先发自有通知——此前自有进度条与系统「正在运行数据传输任务」
+    // 通用条双条并存约 2 秒。申请失败/超时 3 秒由 flush 退回自有。
+    if (!allowOwn && BackgroundRunner.notificationId() <= 0 &&
+      BackgroundRunner.isDesired()) {
+      const prev: PendingProgress | undefined = this.pendingProgress.get(taskId);
+      const pend: PendingProgress = new PendingProgress();
+      pend.fileName = fileName;
+      pend.downloaded = downloaded;
+      pend.total = total;
+      pend.speed = speed;
+      pend.percentOverride = percentOverride;
+      pend.segmentText = segmentText;
+      pend.stageText = stageText;
+      pend.since = prev !== undefined ? prev.since : Date.now();
+      this.pendingProgress.set(taskId, pend);
+      this.schedulePendingFlush();
+      return;
+    }
     const now: number = Date.now();
     const last: number = this.lastUpdate.get(taskId) ?? 0;
     let percent: number = percentOverride >= 0 ? Math.min(99, Math.floor(percentOverride))
@@ -99,8 +134,8 @@ export class DownloadNotifier {
     if (percent >= 0 && lastPct > percent) {
       percent = lastPct;
     }
-    // 节流：2 秒一次，或百分比变化 ≥1% 且距上次 ≥500ms（防高频 publish 唤醒面板）
-    if (!forceUpdate && now - last < 2000 && !(percent - lastPct >= 1 && now - last >= 500)) {
+    // 节流：1 秒一次，或百分比变化 ≥1% 且距上次 ≥500ms（r920 恢复托管前平滑口径）
+    if (!forceUpdate && now - last < 1000 && !(percent - lastPct >= 1 && now - last >= 500)) {
       return;
     }
     this.lastUpdate.set(taskId, now);
@@ -133,6 +168,35 @@ export class DownloadNotifier {
       // 不再通知中心只有长时任务一条；实况窗恢复后上行撤自有防双条
     }
     await this.publish(taskId, fileName, text, true, false, 'openHome', percent);
+  }
+
+  /** r920：合并等待轮询——系统 id 到手即以最新进度合并发布；
+   * 申请失败（desired 取消）或等待超 3 秒退回自有通知，不丢进度。 */
+  private schedulePendingFlush(): void {
+    if (this.pendingTimer >= 0) {
+      return;
+    }
+    this.pendingTimer = setTimeout((): void => {
+      this.pendingTimer = -1;
+      const entries: Array<[string, PendingProgress]> =
+        Array.from(this.pendingProgress.entries());
+      for (const entry of entries) {
+        const taskId: string = entry[0];
+        const pend: PendingProgress = entry[1];
+        const sysReady: boolean = BackgroundRunner.notificationId() > 0;
+        const giveUp: boolean = !BackgroundRunner.isDesired() ||
+          Date.now() - pend.since > 3000;
+        if (sysReady || giveUp) {
+          this.pendingProgress.delete(taskId);
+          this.notifyProgress(taskId, pend.fileName, pend.downloaded, pend.total,
+            pend.speed, pend.percentOverride, pend.segmentText, pend.stageText,
+            true, giveUp && !sysReady).catch((): void => {});
+        }
+      }
+      if (this.pendingProgress.size > 0) {
+        this.schedulePendingFlush();
+      }
+    }, 200);
   }
 
   /** 整任务重下重置时清单调地板（引擎 notifyBasis 判读到进度单位变小
@@ -227,6 +291,7 @@ export class DownloadNotifier {
     const id: number | undefined = this.notificationIds.get(taskId);
     // 先删发布代次：在途 publish 异步返回后校验不过，不会把已取消的通知再发出来
     this.publishGenerations.delete(taskId);
+    this.pendingProgress.delete(taskId);
     this.liveViewActiveTasks.delete(taskId);
     this.notificationIds.delete(taskId);
     this.lastUpdate.delete(taskId);

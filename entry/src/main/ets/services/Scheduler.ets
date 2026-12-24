@@ -45,6 +45,8 @@ export class Scheduler {
    * 30 秒常驻调度表每隔一拍执行（粒度仍 60 秒）；字段存同一函数
    * 引用供注销。null = 未注册。 */
   private poller: (() => void) | null = null;
+  /** r892：startPolling 意图标记；无启用定时任务时不注册进调度表 */
+  private pollingWanted: boolean = false;
   /** 正在检查中的标志：setInterval 不等待上一轮，没这个锁会重复建任务重复下载 */
   private checking: boolean = false;
 
@@ -134,6 +136,7 @@ export class Scheduler {
     const task: ScheduledTask = new ScheduledTask(url, fileName, runAt, repeat);
     this.tasks.push(task);
     await this.save();
+    this.syncPolling();
     return task;
   }
 
@@ -147,6 +150,7 @@ export class Scheduler {
     }
     this.tasks = this.tasks.filter((t) => t.id !== id);
     await this.save();
+    this.syncPolling();
   }
 
   async setEnabled(id: string, enabled: boolean): Promise<void> {
@@ -161,6 +165,7 @@ export class Scheduler {
     if (t) {
       t.enabled = enabled;
       await this.save();
+      this.syncPolling();
     }
   }
 
@@ -172,23 +177,32 @@ export class Scheduler {
    * 改挂 DownloadEngine 常驻调度表（每隔一拍），不再自起定时器；
    * 首次检查在注册后 30–60 秒内（旧口径恰 60 秒），只会更准时。 */
   startPolling(): void {
-    if (this.poller) {
-      return;
-    }
-    const poller = (): void => {
-      this.checkDue().catch((e: Error) => {
-        logWarn(`定时检查失败: ${e.message}`);
-      });
-    };
-    this.poller = poller;
-    DownloadEngine.getInstance().registerSchedulePoller(poller);
+    this.pollingWanted = true;
+    this.syncPolling();
   }
 
-  stopPolling(): void {
-    if (this.poller) {
+  /** r892：有启用定时任务才注册轮询；删完/禁用完即注销，
+   * 无定时任务时调度表整表停转，不再每 30 秒唤醒。 */
+  private syncPolling(): void {
+    const needed: boolean = this.pollingWanted &&
+      this.tasks.some((t: ScheduledTask) => t.enabled);
+    if (needed && !this.poller) {
+      const poller = (): void => {
+        this.checkDue().catch((e: Error) => {
+          logWarn(`定时检查失败: ${e.message}`);
+        });
+      };
+      this.poller = poller;
+      DownloadEngine.getInstance().registerSchedulePoller(poller);
+    } else if (!needed && this.poller) {
       DownloadEngine.getInstance().unregisterSchedulePoller(this.poller);
       this.poller = null;
     }
+  }
+
+  stopPolling(): void {
+    this.pollingWanted = false;
+    this.syncPolling();
   }
 
   /**
@@ -299,6 +313,7 @@ export class Scheduler {
       return started;
     } finally {
       this.checking = false;
+      this.syncPolling();
     }
   }
 }

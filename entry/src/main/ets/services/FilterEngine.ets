@@ -296,6 +296,28 @@ export function parseNetworkFilter(line: string): NetworkFilter | null {
   return f;
 }
 
+/** r942：uBlock/ABP 过程式（扩展）选择器判定——:has/:contains 等不是
+ * 标准 CSS，注进 <style> 轻则整组规则失效、重则引擎逐节点求值卡死渲染；
+ * 提取与注入两道都剔除。含 { } ; 的也丢（会冲破 CSS 块）。 */
+export function isExtendedCosmeticSelector(sel: string): boolean {
+  const low: string = sel.toLowerCase();
+  if (low.includes('{') || low.includes('}') || low.includes(';')) {
+    return true;
+  }
+  const markers: string[] = [
+    ':has(', ':contains(', ':has-text(', ':contains-text(', ':-abp-',
+    ':matches-css', ':matches-attr', ':matches-property', ':matches-media',
+    ':xpath(', ':nth-ancestor(', ':upward(', ':remove(', ':style(',
+    ':if(', ':if-not(', ':min-text-length(', ':watch-attr(', '+js('
+  ];
+  for (const m of markers) {
+    if (low.includes(m)) {
+      return true;
+    }
+  }
+  return false;
+}
+
 /** 从一整份规则文本里抽化妆品 ## 选择器（交给 M-06 化妆品过滤器） */
 export function extractCosmeticSelectors(text: string): string[] {
   const out: string[] = [];
@@ -306,13 +328,15 @@ export function extractCosmeticSelectors(text: string): string[] {
     if (line.length === 0 || line.startsWith('!') || line.startsWith('[')) {
       continue;
     }
-    // domain##selector / ##selector（#@# 是例外，不收）
+    // r943 只收通用 ##selector：domain##selector 是站点专属规则，
+    // 此前剥掉域名后全局注入，别站的登录/验证码隐藏规则会藏掉
+    // 本页元素（B站登录二次校验空白）。#@# 例外同样不收。
     const idx: number = line.indexOf('##');
-    if (idx < 0 || line.includes('#@#')) {
+    if (idx !== 0 || line.includes('#@#')) {
       continue;
     }
     const sel: string = line.substring(idx + 2).trim();
-    if (sel.length > 0 && !seen.has(sel)) {
+    if (sel.length > 0 && !seen.has(sel) && !isExtendedCosmeticSelector(sel)) {
       seen.add(sel);
       out.push(sel);
     }
@@ -343,7 +367,7 @@ const COMMON_SECOND_LEVEL_SUFFIXES: string[] = [
  * 与 UrlUtils.registrableDomain 同口径（那边另含托管平台后缀）。
  */
 function registrableOf(host: string): string {
-  const parts: string[] = (host ?? '').toLowerCase().split('.')
+  const parts: string[] = (host ?? '').split('.')
     .filter((p: string) => p.length > 0);
   if (parts.length <= 2) {
     return parts.join('.');
@@ -371,11 +395,11 @@ function hostOf(url: string): string {
   return '';
 }
 
-/** 域名 d 是否等于 host 或是 host 的父域（子域名继承） */
+/** 域名 d 是否等于 host 或是 host 的父域（子域名继承）。
+ * 前置条件：host（hostOf 产出）与 d（规则解析/快照恢复）均已小写，
+ * r942 起匹配热路径不再逐候选 toLowerCase。 */
 function domainMatches(host: string, d: string): boolean {
-  const h: string = host.toLowerCase();
-  const dd: string = d.toLowerCase();
-  return h === dd || h.endsWith('.' + dd);
+  return host === d || host.endsWith('.' + d);
 }
 
 export class FilterEngine {
@@ -387,6 +411,22 @@ export class FilterEngine {
   private genericByGram: Map<string, NetworkFilter[]> = new Map<string, NetworkFilter[]>();
   /** 规则总数 */
   ruleCount: number = 0;
+  /** r942 诊断：最近一次 match 的候选规则数（慢匹配日志用） */
+  lastMatchCandidates: number = 0;
+
+  /** r942：通用规则总数（gram 索引 + 无 gram 直扫），引擎就绪日志用 */
+  genericCount(): number {
+    let n: number = this.generic.length;
+    this.genericByGram.forEach((arr: NetworkFilter[]) => {
+      n += arr.length;
+    });
+    return n;
+  }
+
+  /** r942：无 gram 索引、每次 match 全量直扫的通用规则数 */
+  genericNoGramCount(): number {
+    return this.generic.length;
+  }
 
   /** 清空全部规则 */
   clear(): void {
@@ -485,8 +525,11 @@ export class FilterEngine {
     return true;
   }
 
-  /** 某条规则的模式是否命中请求 URL */
-  private patternOk(f: NetworkFilter, url: string, host: string): boolean {
+  /** 某条规则的模式是否命中请求 URL。lowerUrl/lowerPath 由 match
+   * 算一次传入（r942：旧口径每候选 url.toLowerCase() + 路径重切，
+   * 一页几百请求 × 上千候选就是主线程大头）。 */
+  private patternOk(f: NetworkFilter, url: string, host: string,
+    lowerUrl: string, lowerPath: string): boolean {
     if (f.simpleDomain.length > 0) {
       // ||域名^ 或 ||域名/路径：host 是该域或其子域，且路径前缀对得上
       if (!domainMatches(host, f.simpleDomain)) {
@@ -495,13 +538,10 @@ export class FilterEngine {
       if (f.simplePath.length === 0) {
         return true;
       }
-      const idx: number = url.indexOf('://');
-      const afterHost: number = idx >= 0 ? url.indexOf('/', idx + 3) : -1;
-      const path: string = afterHost >= 0 ? url.substring(afterHost) : '/';
-      return path.toLowerCase().startsWith(f.simplePath);
+      return lowerPath.startsWith(f.simplePath);
     }
     if (f.regexSource.length > 0) {
-      if (f.mustContain.length > 0 && !url.toLowerCase().includes(f.mustContain)) {
+      if (f.mustContain.length > 0 && !lowerUrl.includes(f.mustContain)) {
         return false;
       }
       if (!f.regex) {
@@ -529,6 +569,11 @@ export class FilterEngine {
     }
     const pageHost: string = hostOf(pageUrl);
     const isThirdParty: boolean = pageHost.length > 0 && registrableOf(host) !== registrableOf(pageHost);
+    // r942：lowerUrl/lowerPath 全程只算一次，gram 索引与 patternOk 共用
+    const lowerUrl: string = requestUrl.toLowerCase();
+    const schemeIdx: number = lowerUrl.indexOf('://');
+    const pathIdx: number = schemeIdx >= 0 ? lowerUrl.indexOf('/', schemeIdx + 3) : -1;
+    const lowerPath: string = pathIdx >= 0 ? lowerUrl.substring(pathIdx) : '/';
     // 候选规则：锚点域名索引（host 及各级父域）+ 通用规则
     const candidates: NetworkFilter[] = [];
     let rest: string = host;
@@ -549,7 +594,6 @@ export class FilterEngine {
       candidates.push(r);
     }
     // gram 索引的通用规则：只取 URL（小写）里实际出现的 4-gram 对应规则
-    const lowerUrl: string = requestUrl.toLowerCase();
     const seenGrams: Set<string> = new Set<string>();
     for (let i: number = 0; i + 4 <= lowerUrl.length; i++) {
       const gram: string = lowerUrl.substring(i, i + 4);
@@ -564,12 +608,20 @@ export class FilterEngine {
         }
       }
     }
+    this.lastMatchCandidates = candidates.length;
     let blocked: NetworkFilter | null = null;
     for (const f of candidates) {
-      if (!this.patternOk(f, requestUrl, host)) {
+      // r942：已命中拦截后只剩例外能翻盘，非例外候选整条跳过
+      // （旧口径把上千候选全跑完正则才返回）
+      if (blocked !== null && !f.isException) {
         continue;
       }
+      // r942：optionsOk（类型/第三方/域名集，纯查表）前置于 patternOk
+      // （正则），不适用的候选不跑正则
       if (!this.optionsOk(f, pageHost, isThirdParty, type)) {
+        continue;
+      }
+      if (!this.patternOk(f, requestUrl, host, lowerUrl, lowerPath)) {
         continue;
       }
       if (f.isException) {

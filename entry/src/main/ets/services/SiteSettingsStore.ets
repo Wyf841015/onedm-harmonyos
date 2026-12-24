@@ -200,6 +200,17 @@ export class SiteSettingsStore {
       if (this.settings.has(parent)) {
         return this.settings.get(parent) ?? null;
       }
+      // r937：本站设置多在 www.example.com 上存，passport/m 等兄弟
+      // 子域也要继承同一份（B站桌面模式在 www 设、passport 登录页
+      // 不生效实证）
+      const wwwParent: string = `www.${parent}`;
+      if (this.settings.has(wwwParent)) {
+        return this.settings.get(wwwParent) ?? null;
+      }
+    }
+    // www.example.com 本身也继承 example.com 上存的设置
+    if (host.startsWith('www.') && this.settings.has(host.substring(4))) {
+      return this.settings.get(host.substring(4)) ?? null;
     }
     return null;
   }

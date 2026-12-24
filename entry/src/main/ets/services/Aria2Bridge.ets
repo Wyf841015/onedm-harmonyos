@@ -107,9 +107,11 @@ export async function download(url: string, outPath: string,
   onProgress?: Aria2ProgressCallback, cancelKey?: string,
   onSessionWait?: Aria2SessionWaitCallback, perTaskLimitKBps?: number,
   parallelSmallStream?: boolean, fastTimeout?: boolean,
-  resumePartial?: boolean, singleConnection?: boolean): Promise<void> {
+  resumePartial?: boolean, singleConnection?: boolean,
+  connectionLimit?: number, retryWaitSec?: number): Promise<void> {
   await downloadOrThrow(url, outPath, headers, range, onProgress, cancelKey, onSessionWait,
-    perTaskLimitKBps, parallelSmallStream, fastTimeout, resumePartial, singleConnection);
+    perTaskLimitKBps, parallelSmallStream, fastTimeout, resumePartial, singleConnection,
+    connectionLimit, retryWaitSec);
 }
 
 /** r639：直链断点续传选项。native 会话默认 allow-overwrite=true：暂停时
@@ -126,6 +128,28 @@ function optionsWithSingleConnection(base: string): string {
     if (line.startsWith('split=')) { return 'split=1'; }
     if (line.startsWith('max-connection-per-server=')) {
       return 'max-connection-per-server=1';
+    }
+    return line;
+  }).join('\n');
+}
+
+/** r887：慢速自适应连接上限——split 与 max-connection-per-server
+ * 同时压到 limit（只压一处另一处仍会开满连接），retry-wait 抬到
+ * 退避值；只收紧不放宽用户设置（limit 大于设置时保持设置）。 */
+function optionsWithConnectionLimit(base: string, limit: number,
+  retryWaitSec: number): string {
+  return base.split('\n').map((line: string): string => {
+    if (line.startsWith('split=')) {
+      const cur: number = parseInt(line.substring(6), 10);
+      return `split=${isNaN(cur) ? limit : Math.min(cur, limit)}`;
+    }
+    if (line.startsWith('max-connection-per-server=')) {
+      const cur: number = parseInt(line.substring(26), 10);
+      return `max-connection-per-server=${isNaN(cur) ? limit : Math.min(cur, limit)}`;
+    }
+    if (line.startsWith('retry-wait=') && retryWaitSec > 0) {
+      const cur: number = parseInt(line.substring(11), 10);
+      return `retry-wait=${isNaN(cur) ? retryWaitSec : Math.max(cur, retryWaitSec)}`;
     }
     return line;
   }).join('\n');
@@ -307,15 +331,27 @@ async function downloadOrThrow(url: string, outPath: string,
   onProgress?: Aria2ProgressCallback, cancelKey?: string,
   onSessionWait?: Aria2SessionWaitCallback, perTaskLimitKBps?: number,
   parallelSmallStream?: boolean, fastTimeout?: boolean,
-  resumePartial?: boolean, singleConnection?: boolean): Promise<void> {
+  resumePartial?: boolean, singleConnection?: boolean,
+  connectionLimit?: number, retryWaitSec?: number): Promise<void> {
   // r473：占用记账——本调用在途期间计数在册（fetchArrayBuffer/fetchBytes
   // 也经此路，一并计入占用，但它们不带等待回调、不报等待）。
   const track: Aria2SessionTrack = aria2SessionEnter(onSessionWait);
+  // r936：记下 aria2 自报的 completedLength/totalLength 最大值，供
+  // 完成事件核对（native 只认 DOWNLOAD_COMPLETE 状态就报成功，服务器
+  // 提前断流时 aria2 也可能误判完成、completed 远小于 total）。
+  let lastCompleted: number = -1;
+  let maxTotal: number = -1;
   // 进度统一过一层包装：首次进度先翻等待标记，再透传给调用方原回调
   // （原回调为空也要挂包装，否则等待无从翻回）。
   const wrappedProgress: Aria2ProgressCallback =
     (completed: number, total: number): void => {
       track.firstProgress();
+      if (completed > lastCompleted) {
+        lastCompleted = completed;
+      }
+      if (total > maxTotal) {
+        maxTotal = total;
+      }
       if (onProgress) {
         onProgress(completed, total);
       }
@@ -353,11 +389,39 @@ async function downloadOrThrow(url: string, outPath: string,
     if (singleConnection) {
       options = optionsWithSingleConnection(options);
     }
+    // r887：慢速降连接上限（单连接路已是 1，不重复压）
+    if (!singleConnection && connectionLimit !== undefined && connectionLimit > 0) {
+      options = optionsWithConnectionLimit(options, connectionLimit,
+        retryWaitSec ?? 0);
+    }
     if (forceIPv4) {
       logInfo('Aria2 对该任务强制 IPv4（googlevideo 出口 IPv6 被封，r599）');
     }
     await aria2.downloadAria2(url, outPath, headersToString(headers), range ?? '',
       options, wrappedProgress, cancelKey ?? '');
+    // r936：完成事件核对——整文件下载（无 Range）且 aria2 报过
+    // totalLength 时，落盘大小必须达到 totalLength，否则是提前断流
+    // 被误判完成：抛短读错误，半成品保留由调用方续传/重试，绝不
+    // 按成功返回。只比落盘大小不比 lastCompleted：进度回调约
+    // 200ms 一报且无保证的末报，正常下完时 lastCompleted 可能滞后
+    // 于实际落盘，拿它判会误杀；落盘已达总量即放行。totalLength
+    // 从未报过（未知总量）不误杀；Range 分片的 totalLength 口径
+    // 不明（可能是整文件），不进核对，分片长度由调用方自查。
+    if ((range === undefined || range.length === 0) && maxTotal > 0) {
+      let landedSize: number = -1;
+      try {
+        landedSize = fs.statSync(outPath).size;
+      } catch (e) {
+        landedSize = -1;
+      }
+      if (landedSize >= 0 && landedSize < maxTotal) {
+        logWarn(`[r936] 大小不一致 downloaded=${landedSize} total=${maxTotal} ` +
+          `判失败重试（aria2 完成事件核对 completedLength=${lastCompleted} ` +
+          `totalLength=${maxTotal}）`);
+        throw new Error(`SHORT_READ: Aria2 下载不完整（已下 ${landedSize}，` +
+          `总大小 ${maxTotal}），保留半成品续传重试`);
+      }
+    }
   } catch (e) {
     dumpAria2LogTail(outPath);
     // ArkTS 不允许 throw 任意类型：是 Error 就原样抛，否则包成 Error（HlsDownloader 同款写法）。

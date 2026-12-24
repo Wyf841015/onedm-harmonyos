@@ -11,6 +11,7 @@ import util from '@ohos.util';
 import { HttpClient, RawHttpResponse } from '../utils/HttpClient';
 import { formatSize } from '../utils/UrlUtils';
 import { logInfo, logWarn } from '../utils/Logger';
+import { LOGIN_HINT_PIKPAK, logLoginHint } from '../utils/LoginHints';
 import { HashUtil } from './HashUtil';
 import { PageMediaCandidate, PageMediaResult } from './PageMediaProbe';
 import { QualityOption } from './QualityProbe';
@@ -332,6 +333,7 @@ export class PikPakShare {
     if (!PikPakShare.pushCandidate(fileInfo, candidate.fileName, '', holder) ||
       holder.candidates.length === 0) {
       logWarn(`[r812] pikpak lazy no link name=${candidate.fileName}（非视频需登录转存）`);
+      logLoginHint(LOGIN_HINT_PIKPAK);
       return false;
     }
     const got: PageMediaCandidate = holder.candidates[0];

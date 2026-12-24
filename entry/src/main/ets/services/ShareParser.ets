@@ -99,9 +99,14 @@
 import http from '@ohos.net.http';
 import webview from '@ohos.web.webview';
 import { logInfo, logWarn, redactLogText, redactUrlForLog } from '../utils/Logger';
+import { LOGIN_HINT_TWITTER, LOGIN_HINT_TWITTER_EXPIRED, LOGIN_HINT_YOUTUBE_AGE, logLoginHint } from '../utils/LoginHints';
 import { hostMatchesAny, hostnameOf, isSensitiveHeaderName } from '../utils/UrlUtils';
 import { ShareResolverRegistry, ShareResolver } from './ShareResolverRegistry';
 import { HashUtil } from './HashUtil';
+import { DouyinLive, DouyinLiveInfo } from './DouyinLive';
+import { DouyuLive, DouyuLiveInfo } from './DouyuLive';
+import { HuyaLive, HuyaLiveInfo } from './HuyaLive';
+import { BilibiliShare, BilibiliInfo } from './BilibiliShare';
 
 /** 一个可下载的媒体候选（视频或图片） */
 export class ShareCandidate {
@@ -143,6 +148,10 @@ export class ShareCandidate {
   recordWatchUrl: string = '';
   /** r773：候选缩略图（视频封面/图片预览），空则 UI 用配对图片或官方图标占位 */
   thumbnailUrl: string = '';
+  /** r931：直播流候选（抖音直播四档 FLV，同一路流不同画质）——
+   * 无总大小不探大小、弹窗默认只选最高档且档间互斥、派发后走
+   * LiveRecorder 录制。注意与 isLive（实况照片）语义完全不同。 */
+  liveStream: boolean = false;
 }
 
 /** r340：YouTube 字幕轨道（来自 player 响应的 captions 段；抖音/小红书不用） */
@@ -158,6 +167,8 @@ export class ShareCaptionTrack {
 
 /** 一次解析的完整结果 */
 export class ShareParseResult {
+  /** r925：抖音观测 traceId（会话层生成，串解析→候选→入队→下载；其余平台恒空，纯日志零行为） */
+  traceId: string = '';
   platform: string = '';
   title: string = '';
   referer: string = '';
@@ -624,6 +635,28 @@ export class ShareParser {
       const shown: string = platform === 'xhs' ? 'xiaohongshu' : platform;
       logInfo(`ShareParse platform=${shown} host=${ShareParser.hostOf(url)}`);
     }
+    if (platform === 'bilibili') {
+      // r936：B站本地解析（BilibiliShare，移植服务器 parseBilibili）；
+      // ShareParseSession 仍服务器优先，失败/未配置落到这里兜底，
+      // 直达调用（剪贴板/浏览器抓取分流）同样走本地。
+      return await ShareParser.bilibiliResult(url);
+    }
+    if (platform === 'douyu' || platform === 'huya') {
+      // r933：斗鱼/虎牙直播本地解析（服务器优先在 ShareParseSession，
+      // 走到这里是本地兜底/直达）；非房间页明确报错不进嗅探假装解析
+      // r950：别名房间先换数字号（虎牙抠 profileRoom、斗鱼跟
+      // Location），抠不到如实报错不降级嗅探
+      const roomId: string = platform === 'douyu' ?
+        await DouyuLive.resolveRoomId(url) : await HuyaLive.resolveRoomId(url);
+      if (roomId.length === 0) {
+        throw new Error(platform === 'douyu' ?
+          '斗鱼解析失败：不是直播间链接，可在浏览器打开后用抓取下载' :
+          '虎牙解析失败：不是直播间链接，可在浏览器打开后用抓取下载');
+      }
+      return platform === 'douyu' ?
+        await ShareParser.douyuLiveResult(roomId) :
+        await ShareParser.huyaLiveResult(roomId);
+    }
     if (platform === 'douyin') {
       // r313：抖音不在这里解析——纯 HTTP 拿不到作品数据（见文件头注释），
       // 由 HomeTab 先调 douyinShareTarget 跟跳短链、再交给弹窗里的隐藏 Web 提取。
@@ -636,7 +669,7 @@ export class ShareParser {
     if (resolver) {
       return await resolver.resolve(url);
     }
-    throw new Error('暂不支持该链接，目前支持抖音 / 小红书 / YouTube / 推特');
+    throw new Error('暂不支持该链接，目前支持抖音 / 小红书 / YouTube / 推特 / B站 / 斗鱼直播 / 虎牙直播');
   }
 
   /** 从任意粘贴文本里抠出第一个 http(s) 链接（分享文案前后都混着文字；scheme 大小写不敏感） */
@@ -700,13 +733,18 @@ export class ShareParser {
   }
 
   /**
-   * 按域名认平台：'douyin' | 'xhs' | 'youtube' | 'twitter' | ''（不认识）。
+   * 按域名认平台：'douyin' | 'xhs' | 'youtube' | 'twitter' | 'bilibili' |
+   * 'douyu' | 'huya' | ''（不认识）。
    * r751（审查 :550）：只认解析后的 hostname 与目标根域名相等或为其合法子域，
    * 路径/查询里含平台域名字样不再命中，也不会把不可信页面交给隐藏 Web。
    */
   static detectPlatform(url: string): string {
     const host: string = ShareParser.hostOf(url);
     if (hostMatchesAny(host, ['douyin.com', 'iesdouyin.com'])) {
+      return 'douyin';
+    }
+    // r931：抖音直播 reflow 页（短链跟跳落点 / 直接分享的直播链接）
+    if (host === 'webcast.amemv.com') {
       return 'douyin';
     }
     // 小红书：主站、官方短链 xhslink.com / .cn（r497）、海外落点 rednote.com（r498）
@@ -718,6 +756,21 @@ export class ShareParser {
     }
     if (hostMatchesAny(host, ['x.com', 'twitter.com'])) {
       return 'twitter';
+    }
+    // r929 识别、r936 本地解析：B站主站（含 m/www/live 等子域）与
+    // 官方短链 b23.tv；ShareParseSession 服务器优先、本地兜底。
+    // 内容页判定见 isContentUrl。
+    if (hostMatchesAny(host, ['bilibili.com', 'b23.tv'])) {
+      return 'bilibili';
+    }
+    // r933：斗鱼/虎牙直播——识别只为房间页走服务器优先+本地兜底
+    // 解析（同抖音直播候选界面）；内容页判定见 isContentUrl，
+    // 首页/分区等普通页仍按网页嗅探
+    if (hostMatchesAny(host, ['douyu.com'])) {
+      return 'douyu';
+    }
+    if (hostMatchesAny(host, ['huya.com'])) {
+      return 'huya';
     }
     return '';
   }
@@ -747,6 +800,10 @@ export class ShareParser {
       if (host === 'v.douyin.com') {
         return segs.length >= 1;
       }
+      // r931：直播链接是内容页（live.douyin.com/<房间号> 与 reflow 页）
+      if (DouyinLive.roomIdOf(url).length > 0) {
+        return true;
+      }
       if (segs.length >= 2 && (segs[0] === 'video' || segs[0] === 'note') &&
         /^[0-9]+$/.test(segs[1])) {
         return true;
@@ -775,6 +832,26 @@ export class ShareParser {
       }
       return segs.length >= 2 &&
         (segs[0] === 'shorts' || segs[0] === 'live' || segs[0] === 'embed');
+    }
+    if (platform === 'bilibili') {
+      // 官方短链 b23.tv/<code> 一律内容页；主站只认视频/番剧播放页，
+      // 首页/搜索/分区等普通页仍按网页嗅探（剪贴板提示不误报）
+      if (hostMatchesAny(host, ['b23.tv'])) {
+        return segs.length >= 1;
+      }
+      if (segs.length >= 2 && segs[0] === 'video' &&
+        (/^BV[0-9A-Za-z]+$/.test(segs[1]) || /^av[0-9]+$/i.test(segs[1]))) {
+        return true;
+      }
+      return segs.length >= 3 && segs[0] === 'bangumi' && segs[1] === 'play';
+    }
+    if (platform === 'douyu') {
+      // r950：别名房间（douyu.com/yyf）同算直播内容页
+      return DouyuLive.isRoomUrl(url);
+    }
+    if (platform === 'huya') {
+      // r950：别名房间（huya.com/chuhe）同算直播内容页，剪贴板标虎牙直播
+      return HuyaLive.isRoomUrl(url);
     }
     // twitter
     if (segs.length >= 3 && segs[1] === 'status' && /^[0-9]+$/.test(segs[2])) {
@@ -1189,6 +1266,153 @@ export class ShareParser {
     }
     logInfo(`ShareParse douyin resolved id=${out.itemId.length > 0 ? out.itemId : '-'}`);
     return out;
+  }
+
+  /**
+   * r931：抖音直播本地解析——room_id 调免登录 reflow/info 接口出
+   * 四档 FLV 录制候选（与服务器候选同口径：label「直播 <档位>」、
+   * fileName「抖音直播_<主播>_<标题>_<档位>.flv」、referer=reflow
+   * 页、liveStream=true）。已结束/接口失败抛中文 Error，不进隐藏
+   * Web 轮询（此前直播链接在 Web 轨白等 25 秒超时）。
+   */
+  static async douyinLiveResult(roomId: string): Promise<ShareParseResult> {
+    const referer: string = DouyinLive.reflowUrl(roomId);
+    const info: DouyinLiveInfo = await DouyinLive.fetchInfo(roomId, referer);
+    if (info.error.length > 0 || info.rates.length === 0) {
+      throw new Error(info.error.length > 0 ? info.error : '抖音直播解析失败');
+    }
+    const result: ShareParseResult = new ShareParseResult();
+    result.platform = '抖音';
+    result.title = info.title.length > 0 ? info.title : '抖音直播';
+    result.referer = referer;
+    const base: string = ShareParser.fileBase(
+      `抖音直播_${info.author.length > 0 ? `${info.author}_` : ''}${result.title}`,
+      '抖音直播');
+    for (const rate of info.rates) {
+      const c: ShareCandidate = new ShareCandidate();
+      c.kind = 'video';
+      c.url = rate.url;
+      c.label = `直播 ${rate.rateName}`;
+      c.fileName = `${base}_${rate.rateName}.flv`;
+      c.platform = result.platform;
+      c.referer = referer;
+      c.headers = ShareParser.DOUYIN_DL_HEADERS;
+      c.thumbnailUrl = info.cover;
+      c.liveStream = true;
+      result.candidates.push(c);
+    }
+    logInfo(`[r931] douyin live local candidates=${result.candidates.length} room=${roomId}`);
+    return result;
+  }
+
+  /**
+   * r933：斗鱼直播本地解析——与抖音直播同口径候选（label「直播
+   * <档位>」、fileName「斗鱼直播_<主播>_<标题>_<档位>.flv」、
+   * referer=房间页、liveStream=true），界面与抖音一致。
+   */
+  static async douyuLiveResult(roomId: string): Promise<ShareParseResult> {
+    const referer: string = DouyuLive.roomUrl(roomId);
+    const info: DouyuLiveInfo = await DouyuLive.fetchInfo(roomId);
+    if (info.error.length > 0 || info.candidates.length === 0) {
+      throw new Error(info.error.length > 0 ? info.error : '斗鱼直播解析失败');
+    }
+    const result: ShareParseResult = new ShareParseResult();
+    result.platform = '斗鱼';
+    result.title = info.title.length > 0 ? info.title : '斗鱼直播';
+    result.referer = referer;
+    const base: string = ShareParser.fileBase(
+      `斗鱼直播_${info.author.length > 0 ? `${info.author}_` : ''}${result.title}`,
+      '斗鱼直播');
+    for (const cand of info.candidates) {
+      const c: ShareCandidate = new ShareCandidate();
+      c.kind = 'video';
+      c.url = cand.url;
+      c.label = `直播 ${cand.rateName}`;
+      c.fileName = `${base}_${cand.rateName}.flv`;
+      c.platform = result.platform;
+      c.referer = referer;
+      c.thumbnailUrl = info.cover;
+      c.liveStream = true;
+      result.candidates.push(c);
+    }
+    logInfo(`[r933] douyu live local candidates=${result.candidates.length} room=${roomId}`);
+    return result;
+  }
+
+  /** r933：虎牙直播本地解析——候选口径同斗鱼/抖音直播。 */
+  static async huyaLiveResult(roomId: string): Promise<ShareParseResult> {
+    const referer: string = HuyaLive.roomUrl(roomId);
+    const info: HuyaLiveInfo = await HuyaLive.fetchInfo(roomId);
+    if (info.error.length > 0 || info.rates.length === 0) {
+      throw new Error(info.error.length > 0 ? info.error : '虎牙直播解析失败');
+    }
+    const result: ShareParseResult = new ShareParseResult();
+    result.platform = '虎牙';
+    result.title = info.title.length > 0 ? info.title : '虎牙直播';
+    result.referer = referer;
+    const base: string = ShareParser.fileBase(
+      `虎牙直播_${info.author.length > 0 ? `${info.author}_` : ''}${result.title}`,
+      '虎牙直播');
+    for (const rate of info.rates) {
+      const c: ShareCandidate = new ShareCandidate();
+      c.kind = 'video';
+      c.url = rate.url;
+      c.label = `直播 ${rate.rateName}`;
+      c.fileName = `${base}_${rate.rateName}.flv`;
+      c.platform = result.platform;
+      c.referer = referer;
+      c.thumbnailUrl = info.cover;
+      c.liveStream = true;
+      result.candidates.push(c);
+    }
+    logInfo(`[r933] huya live local candidates=${result.candidates.length} room=${roomId}`);
+    return result;
+  }
+
+  /**
+   * r936：B站本地解析——BilibiliShare 出原始候选（durl 完整文件
+   * 优先、DASH 分离流带 audioUrl、纯音频、封面），此处按服务器
+   * 候选同口径组装：label 画质+说明、referer=视频页、下载头带
+   * 桌面 UA + Referer 防 CDN 403（同服务器下发 headers 口径）、
+   * DASH 的 audioUrl/audioSizeBytes 透传派发层由引擎合并音频轨、
+   * sizeBytes 为成品总大小（估算标 sizeEstimated）。浏览器 cookie
+   * 只在 BilibiliShare 内存里用于取流，不进候选/任务。
+   */
+  static async bilibiliResult(url: string): Promise<ShareParseResult> {
+    const info: BilibiliInfo = await BilibiliShare.fetchInfo(url);
+    if (info.error.length > 0 || info.candidates.length === 0) {
+      throw new Error(info.error.length > 0 ? info.error : 'B站解析失败');
+    }
+    const result: ShareParseResult = new ShareParseResult();
+    result.platform = 'B站';
+    result.title = info.title.length > 0 ? info.title : 'B站视频';
+    result.referer = info.referer.length > 0 ? info.referer :
+      'https://www.bilibili.com/';
+    const headerRec: Record<string, string> = {
+      'User-Agent': DESKTOP_UA,
+      'Referer': result.referer
+    };
+    const headers: string = JSON.stringify(headerRec);
+    for (const cand of info.candidates) {
+      const c: ShareCandidate = new ShareCandidate();
+      c.kind = cand.kind;
+      c.url = cand.url;
+      c.label = cand.label;
+      c.fileName = cand.fileName;
+      c.platform = result.platform;
+      c.referer = result.referer;
+      c.headers = headers;
+      c.audioUrl = cand.audioUrl;
+      c.audioSizeBytes = cand.audioSizeBytes;
+      c.sizeBytes = cand.sizeBytes;
+      c.sizeEstimated = cand.sizeEstimated;
+      c.thumbnailUrl = cand.thumbnailUrl.length > 0 ?
+        cand.thumbnailUrl : info.cover;
+      result.candidates.push(c);
+    }
+    logInfo(`[r936] bilibili local candidates=${result.candidates.length} ` +
+      `login=${info.login ? 1 : 0}`);
+    return result;
   }
 
   /** r751：从页面 HTML 里抠 canonical / og:url（两种属性顺序都认，&amp; 还原） */
@@ -2573,7 +2797,8 @@ export class ShareParser {
       if (hasLoginSession) {
         throw new Error('该视频受年龄限制，当前登录账号未通过年龄验证（需满 18 岁），无法解析');
       }
-      throw new Error('该视频受年龄限制，请先在 App 浏览器登录已满 18 岁的 YouTube 账号后重试');
+      logLoginHint(LOGIN_HINT_YOUTUBE_AGE);
+      throw new Error(LOGIN_HINT_YOUTUBE_AGE);
     }
     if (sawBotGate) {
       throw new Error('该视频触发了 YouTube 的登录验证（疑似机器人检测），可尝试更换网络或登录后再解析');
@@ -3250,12 +3475,14 @@ export class ShareParser {
     if (status.length > 0 && status !== 'OK') {
       if (status === 'LOGIN_REQUIRED' && ps) {
         if (ShareParser.isYoutubeAgeGate(ps)) {
-          throw new Error('该视频需要登录 YouTube 且账号已通过年龄验证，请先在浏览器登录后再解析');
+          logLoginHint(LOGIN_HINT_YOUTUBE_AGE);
+          throw new Error(LOGIN_HINT_YOUTUBE_AGE);
         }
         if (ShareParser.isYoutubeBotGate(ps)) {
           throw new Error('YouTube 要求确认您不是机器人，请先在浏览器完成验证后再解析');
         }
-        throw new Error('该视频需要登录 YouTube，请先在浏览器登录后再解析');
+        logLoginHint(LOGIN_HINT_YOUTUBE_AGE);
+        throw new Error(LOGIN_HINT_YOUTUBE_AGE);
       }
       throw new Error(`YouTube 网页端不可播放（${status}）`);
     }
@@ -4605,6 +4832,12 @@ export class ShareParser {
           } else if (fxMiss === 'no-media' && gqlMiss === 'no-media') {
             // 两路都确认无媒体才终局；任一路 no-media 不终局，落隐藏 Web 兜底
             out.terminalMessage = '推特解析失败：这条推文没有可下载的视频或图片';
+          } else if (fxMiss === 'http-404' && gqlMiss === 'session-absent') {
+            // r947：本地无 X 登录态时 fx 404 分不清敏感推与真删除
+            // （2026-12-24 真机：敏感推被报「不存在」）；先引导登录，
+            // 登录后 GraphQL 能按 TweetUnavailable reason 定性。
+            logLoginHint(LOGIN_HINT_TWITTER);
+            out.terminalMessage = `推特解析失败：${LOGIN_HINT_TWITTER}`;
           } else if (fxMiss === 'http-404' && gqlMiss !== 'no-media') {
             out.terminalMessage = '推特解析失败：推文不存在、已删除或账号不可见';
           } else if (fxMiss === 'http-429') {
@@ -4677,6 +4910,7 @@ export class ShareParser {
     const ct0: string = ShareParser.cookieValue(cookieHeader, 'ct0');
     if (authToken.length === 0 || ct0.length === 0) {
       logInfo(`ShareParse tw gql session=absent id=${tweetId}`);
+      logLoginHint(LOGIN_HINT_TWITTER);
       outcome.miss = 'session-absent';
       return outcome;
     }
@@ -4782,7 +5016,8 @@ export class ShareParser {
       const reason: string = strOf(result['reason']);
       outcome.miss = `unavailable-${reason}`;
       if (reason === 'NsfwLoggedOut') {
-        outcome.terminalMessage = '推特解析失败：X 会话已失效，请先在浏览器里重新登录 X 再试';
+        logLoginHint(LOGIN_HINT_TWITTER_EXPIRED);
+        outcome.terminalMessage = `推特解析失败：${LOGIN_HINT_TWITTER_EXPIRED}`;
       } else if (reason === 'Protected') {
         outcome.terminalMessage = '推特解析失败：发推账号受保护且未关注，无法获取这条推文';
       } else {

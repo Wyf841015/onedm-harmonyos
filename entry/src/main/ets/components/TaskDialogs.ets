@@ -189,6 +189,7 @@
  */
 import promptAction from '@ohos.promptAction';
 import pasteboard from '@ohos.pasteboard';
+import { ClipboardReader } from '../services/ClipboardReader';
 import http from '@ohos.net.http';
 import webview from '@ohos.web.webview';
 import fs from '@ohos.file.fs';
@@ -200,6 +201,7 @@ import { SettingsStore, DEFAULT_USER_AGENT } from '../services/SettingsStore';
 import { PublicDownloadDir } from '../services/PublicDownloadDir';
 import { MediaHelper } from '../services/MediaHelper';
 import { logInfo, logWarn } from '../utils/Logger';
+import { LOGIN_HINT_TWITTER, LOGIN_HINT_YOUTUBE_AGE, logLoginHint } from '../utils/LoginHints';
 import { buildFtpUri, formatSize, hostOf, sanitizeFileName } from '../utils/UrlUtils';
 import { PageMediaCandidate, PageMediaProbe } from '../services/PageMediaProbe';
 import { readFully, writeTextFully } from '../utils/FsIo';
@@ -237,17 +239,17 @@ const XHS_WEB_FAIL_MESSAGE: string = '小红书解析失败：页面未给出可
  * 匿名通道不发数据的那类，网页端再取不到，原因只剩已删 / 上锁 / 需登录，
  * 如实写明，不退回泛化的「推特解析失败」。
  */
-const TW_WEB_FAIL_MESSAGE: string = '推特解析失败：该推文在网页端也取不到（可能已删除、账号受保护或需要登录后查看）';
+const TW_WEB_FAIL_MESSAGE: string = `推特解析失败：该推文在网页端也取不到（可能已删除、账号受保护，或需要登录后查看）。${LOGIN_HINT_TWITTER}`;
 /** r507：12 秒上限时敏感拦截层还盖着的专用失败文案（gate 在场不交付占位图，按拦截层定性收尾） */
-const TW_WEB_GATE_SENSITIVE_MESSAGE: string = '推特解析失败：该推文为敏感/年龄限制内容，未能提取到有效媒体——请先在浏览页签登录 X 再重试（已登录请确认账号已开启敏感内容显示）';
+const TW_WEB_GATE_SENSITIVE_MESSAGE: string = `推特解析失败：该推文为敏感/年龄限制内容，未能提取到有效媒体。${LOGIN_HINT_TWITTER}（已登录请确认账号已开启敏感内容显示）`;
 /** r507：12 秒上限时登录墙还挡着的专用失败文案 */
-const TW_WEB_GATE_LOGIN_MESSAGE: string = '推特解析失败：该推文需要登录 X 后查看，网页端被登录墙挡住';
+const TW_WEB_GATE_LOGIN_MESSAGE: string = `推特解析失败：该推文需要登录 X 后查看，网页端被登录墙挡住。${LOGIN_HINT_TWITTER}`;
 /**
  * r509：auth=logged-out 连 3 轮的登录引导文案——未登录视角的敏感警告
  * 根本没有「显示」钮（r508 真机定性：reveal probe 恒 btn=-），再等满
  * 12 秒也是空转，提前收尾把话说到登录这一步：没登录 + 去哪登 + 重试。
  */
-const TW_WEB_LOGIN_WALL_MESSAGE: string = '推特解析失败：内置浏览器尚未登录 X，这类推文登录后才能查看——请先在浏览页签登录 X 再重试';
+const TW_WEB_LOGIN_WALL_MESSAGE: string = `推特解析失败：内置浏览器尚未登录 X，这类推文登录后才能查看。${LOGIN_HINT_TWITTER}`;
 /**
  * r605：YouTube 年龄门 Web 轨——加载播放页时账号 cookie 由 WebView 全局 cookie 池带上；
  * 页面能播说明 ytInitialPlayerResponse 含完整 streamingData，脚本把它 JSON 化回传。
@@ -255,7 +257,7 @@ const TW_WEB_LOGIN_WALL_MESSAGE: string = '推特解析失败：内置浏览器�
  */
 const YT_WEB_UA: string =
   'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36';
-const YT_WEB_FAIL_MESSAGE: string = 'YouTube 网页端未给出可下载地址：该视频可能需要登录且账号已通过年龄验证——请先在浏览页签登录 YouTube 再重试';
+const YT_WEB_FAIL_MESSAGE: string = `YouTube 网页端未给出可下载地址。${LOGIN_HINT_YOUTUBE_AGE}`;
 /** r762：合成失败保留的原始双轨清单（filesDir/sabr-pending-merge.json），
  * 下次同链接解析先补合成，免整片重录。 */
 interface SabrPendingMerge {
@@ -2201,7 +2203,8 @@ export struct NewDownloadDialog {
   onShareParseCancel: () => void = () => {};
   onParseShare: (text: string) => Promise<boolean> =
     async (text: string): Promise<boolean> => false;
-  registerWebExtractor: (fn: (url: string) => Promise<ShareParseResult>) => void = () => {};
+  registerWebExtractor: (fn: (url: string, quality?: number, estSize?: number,
+    traceId?: string) => Promise<ShareParseResult>) => void = () => {};
   registerXhsWebExtractor: (fn: (url: string) => Promise<ShareParseResult>) => void = () => {};
   registerTwWebExtractor: (fn: (url: string) => Promise<ShareParseResult>) => void = () => {};
   registerYtWebExtractor: (fn: (url: string, quality?: number, estSize?: number) => Promise<ShareParseResult>) => void = () => {};
@@ -2601,11 +2604,11 @@ export struct QualitySelectDialog {
           (resolve: (value: boolean) => void) => {
             timerId = setTimeout(() => {
               resolve(false);
-            }, 8000);
+            }, 4000);
           });
         try {
           await Promise.race([
-            PageMediaProbe.probeDirectCandidate(c).then((): boolean => true),
+            PageMediaProbe.probeDirectCandidate(c, true).then((): boolean => true),
             timeoutPromise]);
         } catch (e) {
           // 探不到走兜底文案
@@ -2814,6 +2817,9 @@ export struct QualitySelectDialog {
         Row() {
           Text(`已选 ${this.selectedIndices.length} / ${this.options.length}`)
             .fontSize(13).fontColor(Theme.muted()).layoutWeight(1)
+          // r894：单组互斥单选（如画质确认）不显示全选钮——原「全不选」
+          // 点了实际重选首档，名实不符；多组候选才有全选/全不选
+          if (this.groupCount() > 1) {
           Button(this.selectedIndices.length >= this.groupCount() ? '全不选' : '全选')
             .border({ width: 1, color: Theme.controlBorder() })
             /* r819 内容区假挂载删，统一玻璃回落 */.padding({ left: 14, right: 14 })
@@ -2823,6 +2829,7 @@ export struct QualitySelectDialog {
             .onClick(() => {
               this.toggleAll();
             })
+          }
         }.width('100%').padding({ right: 32 })
       }
       List({ space: 8 }) {
@@ -2935,7 +2942,8 @@ export struct ShareParsePanel {
   private autoParseTried: boolean = false;
   onParse: (text: string) => Promise<boolean> = async (text: string): Promise<boolean> => false;
   /** r313：弹窗把自己的 Web 提取函数注册给调用方（入参是跟跳后的最终分享地址） */
-  registerWebExtractor: (fn: (url: string) => Promise<ShareParseResult>) => void = () => {};
+  registerWebExtractor: (fn: (url: string, quality?: number, estSize?: number,
+    traceId?: string) => Promise<ShareParseResult>) => void = () => {};
   /** r498：小红书 Web 提取函数注册（入参是跟跳后的落点页地址），与抖音提取器并列 */
   registerXhsWebExtractor: (fn: (url: string) => Promise<ShareParseResult>) => void = () => {};
   /** r506：HomeTab 在弹窗打开时把推特 Web 提取函数注册进来（syndication 落墓碑 / 404 时兜底用） */
@@ -3010,6 +3018,8 @@ export struct ShareParsePanel {
   private webOtherWorkSkip: number = 0;
   /** r338：本次提取最后一次 http pageEnd 的地址（收尾时抠作品 id 给 cleanapi 用，提取入口清空） */
   private webLastPageEndUrl: string = '';
+  /** r925：本次抖音提取的观测 traceId（会话层传入，纯日志） */
+  private webTraceId: string = '';
   /** r338：本次提取是否已跑过 cleanapi 换图（每次提取至多一次） */
   private webCleanApiDone: boolean = false;
   /** 593残余(2763)：cleanapi 会话代次+在途请求+待拒绝回调——关弹窗可取消请求，
@@ -3310,7 +3320,8 @@ export struct ShareParsePanel {
       this.registerYtWebExtractor(this.hostYtFn);
       return;
     }
-    this.registerWebExtractor((url: string): Promise<ShareParseResult> => this.extractDouyinViaWeb(url));
+    this.registerWebExtractor((url: string, _q?: number, _e?: number,
+      traceId?: string): Promise<ShareParseResult> => this.extractDouyinViaWeb(url, traceId ?? ''));
     this.registerXhsWebExtractor((url: string): Promise<ShareParseResult> => this.extractXhsViaWeb(url));
     this.registerTwWebExtractor((url: string): Promise<ShareParseResult> => this.extractTwViaWeb(url));
     this.registerYtWebExtractor((url: string, quality?: number, estSize?: number): Promise<ShareParseResult> => this.extractYtViaWeb(url, quality ?? 1080, estSize ?? 0));
@@ -3456,16 +3467,12 @@ export struct ShareParsePanel {
       return;
     }
     try {
-      pasteboard.getSystemPasteboard().getData().then((data: pasteboard.PasteData) => {
+      // r891：同 HomeTab 走官方权限流程（见 ClipboardReader）
+      ClipboardReader.readLinkText(getContext(this) as common.UIAbilityContext)
+        .then((text: string) => {
         if (this.localText.length > 0) {
           logInfo('ParseDialog clipboard prefill skip reason=has-text');
           return;
-        }
-        let text: string = '';
-        try {
-          text = data.getPrimaryText();
-        } catch (e) {
-          text = '';
         }
         if (text.trim().length === 0) {
           this.onPrefillEmpty(attempt);
@@ -3553,7 +3560,7 @@ export struct ShareParsePanel {
    * 挂载就绪（常驻 Web），这里发 loadUrl 与 NavWebFetcher.fetchText 的发法一致：
    * 在 attach 回调之外、对已完成初始空白页加载的控制器按需导航。
    */
-  private extractDouyinViaWeb(url: string): Promise<ShareParseResult> {
+  private extractDouyinViaWeb(url: string, traceId: string = ''): Promise<ShareParseResult> {
     return new Promise<ShareParseResult>((resolve: (r: ShareParseResult) => void,
       reject: (e: Error) => void) => {
       this.webSettled = false;
@@ -3561,6 +3568,7 @@ export struct ShareParsePanel {
       this.webReject = reject;
       this.webStartAt = Date.now();
       this.webTargetUrl = url;
+      this.webTraceId = traceId;
       this.webLoadIssued = false;
       this.webReloadIssued = false;
       this.webSchemeJumpLogged = false;
@@ -3612,6 +3620,7 @@ export struct ShareParsePanel {
         logWarn(`抖音解析 Web 设置 UA 失败: ${(e as Error).message}`);
       }
       logInfo(`ShareParseWeb start stage=wechat_mobile retry=0 url=${url} id=${spDouyinId(url)} ua=wechat`);
+      logInfo(`[r925] douyin trace=${this.webTraceId} stage=web-start pageType=${this.webPageType}`);
       this.tryStartDouyinLoad();
       this.pollTimer = setInterval(() => {
         this.pollDouyinWeb();
@@ -3735,6 +3744,7 @@ export struct ShareParsePanel {
     }
     this.webRenderHitLogged = true;
     logInfo(`ShareParse douyin render hit=${kind} host=${url.length > 0 ? spHostOf(url) : '-'}`);
+    logInfo(`[r925] douyin trace=${this.webTraceId} stage=render hit=${kind} host=${url.length > 0 ? spHostOf(url) : '-'}`);
   }
 
   /**
@@ -3789,6 +3799,9 @@ export struct ShareParsePanel {
       `retry=${this.webRetryCount} reason=${reason} elapsed=${elapsed}ms polls=${this.pollCount} ` +
       `resources video=${nVideo} image=${nImage} audio=${nAudio}` +
       `${this.webSettleBest ? ' best=1' : ''}${this.webSettleLoadedNote}`);
+    logInfo(`[r925] douyin trace=${this.webTraceId} stage=settle reason=${reason} ` +
+      `polls=${this.pollCount} retry=${this.webRetryCount} desktop=${this.webDesktopMode ? 1 : 0} ` +
+      `video=${nVideo} image=${nImage} audio=${nAudio} elapsedMs=${elapsed}`);
     // r325：本次提取有图被「其他作品链接」规则跳过时，在收尾处落一行最终计数
     // （每轮口径取最大后的全程数，只落一次；恒 0 不落——真机上多图仍出现而这行
     // 缺席，就说明封面不是 <a> 包裹、本规则没触发）
@@ -4006,6 +4019,7 @@ export struct ShareParsePanel {
       request.destroy();
     }
     logInfo(`ShareParse stage=cleanapi status=${statusText} code=${codeText} imgs=${imgsText} sub=${subText} live=${liveText} full=${fullText}`);
+    logInfo(`[r925] douyin trace=${this.webTraceId} stage=cleanapi status=${statusText} code=${codeText}`);
     // r399pre2：定稿后统一展开实况（换图分支与全量分支都经此处），静图与
     // 视频拆成独立候选行供用户在弹窗里分开选；无实况时原样透传。
     result.candidates = spFinalizeDouyinCandidates(result.candidates);
@@ -4148,6 +4162,7 @@ export struct ShareParsePanel {
       // r774：不嗅探背景音乐，候选不含背景音乐组
       built.candidates = spFinalizeDouyinCandidates(built.candidates);
       logInfo(`ShareParse stage=cleanapi rescue hit n=${built.candidates.length} status=${statusText} code=${codeText}`);
+      logInfo(`[r925] douyin trace=${this.webTraceId} stage=cleanapi-rescue hit=1 n=${built.candidates.length} status=${statusText} code=${codeText}`);
       // r638：视频直取只有 1 个候选，文案按候选 kind 分清「个/张」，不再一律报「张」
       const unit: string = built.candidates.length > 0 && built.candidates[0].kind === 'video' ? '个' : '张';
       logWarn(`抖音页面解析成功(cleanapi兜底): ${built.title}，共 ${built.candidates.length} ${unit}`);
@@ -4161,6 +4176,7 @@ export struct ShareParsePanel {
       return;
     }
     logInfo(`ShareParse stage=cleanapi rescue miss status=${statusText} code=${codeText}`);
+    logInfo(`[r925] douyin trace=${this.webTraceId} stage=cleanapi-rescue hit=0 status=${statusText} code=${codeText}`);
     deliver();
   }
 
@@ -5216,7 +5232,8 @@ export struct ShareParsePanel {
         // status 明确是年龄门/登录墙且长时间无数据：提前给引导文案（连 5 轮）
         if ((status === 'LOGIN_REQUIRED' || status === 'UNPLAYABLE') && this.ytPollCount >= 8) {
           this.logYtHit('login-required');
-          this.settleYtWeb(null, new Error('该视频需要登录 YouTube 且账号已通过年龄验证——请先在浏览页签登录后再重试'), 'blocked-login');
+          logLoginHint(LOGIN_HINT_YOUTUBE_AGE);
+          this.settleYtWeb(null, new Error(LOGIN_HINT_YOUTUBE_AGE), 'blocked-login');
         }
       }).catch((e: Error) => {
         // 轮询脚本执行失败（页面导航中）忽略，等下一轮或截止
@@ -8172,7 +8189,8 @@ export struct ShareParseDialog {
   initialText: string = '';
   autoParse: boolean = false;
   onParse: (text: string) => Promise<boolean> = async (text: string): Promise<boolean> => false;
-  registerWebExtractor: (fn: (url: string) => Promise<ShareParseResult>) => void = () => {};
+  registerWebExtractor: (fn: (url: string, quality?: number, estSize?: number,
+    traceId?: string) => Promise<ShareParseResult>) => void = () => {};
   registerXhsWebExtractor: (fn: (url: string) => Promise<ShareParseResult>) => void = () => {};
   registerTwWebExtractor: (fn: (url: string) => Promise<ShareParseResult>) => void = () => {};
   registerYtWebExtractor: (fn: (url: string, quality?: number, estSize?: number) => Promise<ShareParseResult>) => void = () => {};
@@ -8294,7 +8312,16 @@ export struct ShareResultPanel {
     this.added = flags;
     this.ensureTwGroupCache();
     // r766：多选候选默认全不选（用户定，不再自动全选/默认集合）；单候选默认选它
-    this.selected = this.result.candidates.length === 1 ? [0] : [];
+    // r931 例外：直播四档是同一路流不同画质，默认只选最高档一档
+    // （候选高到低排列，首个直播候选即最高档），不全选误导
+    const firstLive: number = this.result.candidates.findIndex(
+      (c: ShareCandidate) => c.liveStream);
+    // r938 抓取入口预选生效；无预选时直播最高档/单候选默认
+    const preset: number[] = this.defaultSelectedIndices.filter(
+      (i: number) => i >= 0 && i < this.result.candidates.length);
+    this.selected = preset.length > 0 ? preset :
+      (firstLive >= 0 ? [firstLive] :
+        (this.result.candidates.length === 1 ? [0] : []));
     this.dialogAlive = true;
     const sizes: number[] = [];
     const done: boolean[] = [];
@@ -8316,6 +8343,10 @@ export struct ShareResultPanel {
   /** r794：该候选能否直链探测真实大小（与 probeCandidateSizes 入队口径一致） */
   private candidateProbeable(i: number): boolean {
     const c: ShareCandidate = this.result.candidates[i];
+    // r931：直播流无总大小，不探（探了也只会标获取中/待确认误导）
+    if (c.liveStream) {
+      return false;
+    }
     const pathOnly: string = c.url.split('#')[0].split('?')[0].toLowerCase();
     const nameOnly: string = c.fileName.toLowerCase();
     return c.url.startsWith('http') &&
@@ -8326,6 +8357,10 @@ export struct ShareResultPanel {
   /** 候选大小文案：精确/不可探估算标大小，可探估算探明前不露虚高值 */
   private candidateSizeText(i: number): string {
     const c: ShareCandidate = this.result.candidates[i];
+    // r931：直播候选副行标录制语义，不显示大小获取中/待确认
+    if (c.liveStream) {
+      return '直播录制 · 暂停即停录保留';
+    }
     const size: number = i < this.probedSizes.length ? this.probedSizes[i] : c.sizeBytes;
     if (size > 0) {
       return `${c.sizeEstimated && size === c.sizeBytes ? '约 ' : ''}${formatSize(size)}`;
@@ -8491,6 +8526,12 @@ export struct ShareResultPanel {
   private toggleCandidate(index: number): void {
     if (this.selected.includes(index)) {
       this.selected = this.selected.filter((i: number) => i !== index);
+    } else if (this.result.candidates[index].liveStream) {
+      // r931：直播档间互斥（同一路流选一档录），选新档自动退旧档
+      const next: number[] = this.selected.filter(
+        (i: number) => !this.result.candidates[i].liveStream);
+      next.push(index);
+      this.selected = next;
     } else {
       const next: number[] = this.selected.slice();
       next.push(index);
@@ -8498,7 +8539,20 @@ export struct ShareResultPanel {
     }
   }
 
+  /** r931：候选是否全是直播档（全选语义改为只选最高档） */
+  private allLiveStream(): boolean {
+    return this.result.candidates.length > 0 &&
+      this.result.candidates.every((c: ShareCandidate) => c.liveStream);
+  }
+
   private toggleAllCandidates(): void {
+    if (this.allLiveStream()) {
+      // r931：直播四档全选只会重复录同一路流，「全选」=选最高档，
+      // 已是最高档单选时再点退选（与全不选同效）
+      this.selected = this.selected.length === 1 && this.selected[0] === 0 ?
+        [] : [0];
+      return;
+    }
     if (this.isAllCandidatesSelected()) {
       this.selected = [];
       return;
@@ -8517,7 +8571,11 @@ export struct ShareResultPanel {
     }
     const oks: boolean[] = this.onDownloadSelected(indices);
     if (oks.length > 0) {
-      this.onRequestClose();
+      if (oks.some((ok: boolean) => ok)) {
+        this.onRequestClose();
+      } else {
+        promptAction.showToast({ message: '添加失败，请重试' }); // r938 全失败不关弹窗
+      }
       return;
     }
     // 调用方未接多选派发时逐项派发兜底
@@ -8529,6 +8587,8 @@ export struct ShareResultPanel {
     }
     if (anyOk) {
       this.onRequestClose();
+    } else {
+      promptAction.showToast({ message: '添加失败，请重试' });
     }
   }
 
@@ -8569,10 +8629,8 @@ export struct ShareResultPanel {
         Image(this.candidateThumbSrc(i)).width(56).height(56).borderRadius(12)
           .objectFit(ImageFit.Cover)
       } else {
-        Image(this.result.candidates[i].kind === 'audio' ?
-          $r('app.media.file_audio') :
-          (this.result.candidates[i].kind === 'image' ? $r('app.media.file_image') :
-            $r('app.media.file_video')))
+        Image(MediaHelper.fileTileIcon(this.result.candidates[i].fileName,
+          this.result.candidates[i].kind, this.result.candidates[i].url))
           .width(56).height(56).objectFit(ImageFit.Cover)
       }
     }.width(56).height(56).borderRadius(12).clip(true).flexShrink(0)

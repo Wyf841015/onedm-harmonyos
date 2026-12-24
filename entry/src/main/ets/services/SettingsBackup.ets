@@ -730,7 +730,7 @@ export class SettingsBackup {
     s.cloudflareFix = snapshot['cloudflareFix'] as boolean;
     s.maxThreads = snapshot['maxThreads'] as number;
     s.maxParallelTasks = snapshot['maxParallelTasks'] as number;
-    s.wifiOnly = snapshot['wifiOnly'] as boolean;
+    s.wifiOnly = SettingsBackup.snapshotValue(snapshot['wifiOnly'], s.wifiOnly);
     s.speedLimitKBps = snapshot['speedLimitKBps'] as number;
     s.siteSpeedLimits = snapshot['siteSpeedLimits'] as Record<string, number>;
     s.autoResumeOnStart = snapshot['autoResumeOnStart'] as boolean;

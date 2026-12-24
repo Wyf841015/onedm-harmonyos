@@ -107,21 +107,34 @@ function restoreFromFile(): void {
   });
 }
 
-/** 异步追加一行到落盘文件（串行写，失败静默跳过，绝不阻塞调用方）。 */
-function persistLine(line: string): void {
-  if (logFilePath.length === 0) {
+/** r893：待落盘行缓冲。深查发热：此前每行日志都 open→write→close 一次，
+ * 下载/嗅探高频记日志时文件 IO 唤醒不断。改 500ms 合并一批一次写；
+ * 崩溃最多丢最后 500ms 的行，导出/切后台经 flushLogPersist 先刷。 */
+let pendingLines: string[] = [];
+let flushTimer: number = -1;
+
+export function flushLogPersist(): void {
+  if (flushTimer >= 0) {
+    clearTimeout(flushTimer);
+    flushTimer = -1;
+  }
+  if (pendingLines.length === 0 || logFilePath.length === 0) {
+    pendingLines = [];
     return;
   }
+  const batch: string = pendingLines.join('');
+  const count: number = pendingLines.length;
+  pendingLines = [];
   writeChain = writeChain.then(async (): Promise<void> => {
     try {
       const file: fs.File = await fs.open(logFilePath,
         fs.OpenMode.CREATE | fs.OpenMode.READ_WRITE | fs.OpenMode.APPEND);
       try {
-        await fs.write(file.fd, line);
+        await fs.write(file.fd, batch);
       } finally {
         await fs.close(file);
       }
-      appendedSinceRotateCheck++;
+      appendedSinceRotateCheck += count;
       if (appendedSinceRotateCheck >= ROTATE_CHECK_EVERY) {
         appendedSinceRotateCheck = 0;
         await rotateIfNeeded();
@@ -132,6 +145,24 @@ function persistLine(line: string): void {
   }).catch((): void => {
     // 链上任何一步抛错都吞掉，保证后续日志还能继续写
   });
+}
+
+/** 异步追加一行到落盘文件（500ms 合批，失败静默跳过，绝不阻塞调用方）。 */
+function persistLine(line: string): void {
+  if (logFilePath.length === 0) {
+    return;
+  }
+  pendingLines.push(line);
+  if (pendingLines.length >= 100) {
+    flushLogPersist();
+    return;
+  }
+  if (flushTimer < 0) {
+    flushTimer = setTimeout((): void => {
+      flushTimer = -1;
+      flushLogPersist();
+    }, 500);
+  }
 }
 
 /** 落盘文件超过 MAX_FILE_BYTES 就重写一遍，只留后一半（最新的行）。 */
@@ -178,6 +209,12 @@ export function getRecentLogs(limit: number = 800): LogEntry[] {
 /** 清空缓冲（落盘文件也一起截断，否则下次启动又把旧日志读回来，看起来像没清干净）。 */
 export function clearLogs(): void {
   restoreGeneration++;
+  // r893：丢弃未落盘的合批行，防清空后又被刷回文件
+  if (flushTimer >= 0) {
+    clearTimeout(flushTimer);
+    flushTimer = -1;
+  }
+  pendingLines = [];
   logBuffer.splice(0, logBuffer.length);
   if (logFilePath.length === 0) {
     return;
@@ -201,6 +238,7 @@ export async function readPersistedLogText(): Promise<string> {
   if (logFilePath.length === 0) {
     return '';
   }
+  flushLogPersist();
   try {
     await writeChain;
   } catch (e) {

@@ -65,7 +65,7 @@ import common from '@ohos.app.ability.common';
 import { SymbolGlyphModifier, SegmentButton, SegmentButtonOptions, Chip, uiMaterial } from '@kit.ArkUI';
 import { LengthMetrics } from '@ohos.arkui.node';
 import { HdsNavigation, HdsNavDestination, ScrollEffectType, BlurStrategy } from '@kit.UIDesignKit'; // r820 主底栏改 ArkUI Tabs 真材质宿主（同浏览器底栏）
-import { logInfo, redactUrlForLog } from '../utils/Logger';
+import { logInfo, logWarn, redactUrlForLog } from '../utils/Logger';
 import { UiActivity } from '../utils/UiActivity'; // r866 预载避让滑动
 import { FileLister, FileKind, ListedFile } from '../utils/FileLister';
 import { ThumbnailService, ThumbKind, ThumbPrewarmItem } from '../services/ThumbnailService';
@@ -112,12 +112,15 @@ import { FolderView } from '../pages/FolderView';
 struct MainTabs {
   /** 底部避让高度（vp）：EntryAbility 启动时写入，avoidAreaChange 监听更新 */
   @StorageProp('bottomInsetVp') bottomInsetVp: number = 20;
+  /** r892：回前台信号——后台停掉的宿主闲置巡检靠它重启 */
+  @StorageProp('appForegroundTick') @Watch('onAppForegroundTick') appForegroundTick: number = 0;
   @StorageProp('topInsetVp') topInsetVp: number = 48; // r825 分段/搜索浮层定位（标题带 56 之下）
   @State homeSegmentToggleOn: boolean = false; // r825 Toggle 真材质宿主选中态复位用
   @State filesSegmentToggleOn: boolean = false;
   @State homeSearchToggleOn: boolean = false;
   @State filesSearchToggleOn: boolean = false;
   @State homeSearchClearToggleOn: boolean = false;
+  @State backToggleOn: boolean = false; // r888 二级页返回钮 Toggle 真材质宿主复位用
   @State filesSearchClearToggleOn: boolean = false;
   @State selectedTab: number = 0;
   @State visitedTabs: boolean[] = [true, false, false, false];
@@ -412,13 +415,24 @@ struct MainTabs {
 
   /** r868 Hidden 不等于冻结：旁听宿主无会话无等待者连续闲置约 60 秒
    * （30 秒巡检两次）即置空挂起，停页面定时器/媒体；下轮旁听照常载入。 */
+  private onAppForegroundTick(): void {
+    this.armHostIdleWatch();
+  }
+
   private armHostIdleWatch(): void {
-    if (this.hostIdleTimer >= 0) {
+    if (this.hostIdleTimer >= 0 || !UiActivity.isForeground()) {
       return;
     }
+    // r892：后台整表停巡检（切后台已释放闲置宿主），回前台经
+    // appForegroundTick 重启；此前后台每 5 分钟仍唤醒一次
     this.hostIdleTimer = setTimeout(() => {
       this.hostIdleTimer = -1;
-      if (SniffHost.isIdleCandidate() && !CdpPassiveSniffer.hasActiveSession()) {
+      if (!UiActivity.isForeground()) {
+        this.hostIdleStreak = 0;
+        return;
+      }
+      if (SniffHost.isIdleCandidate() &&
+        !CdpPassiveSniffer.hasActiveSession()) {
         this.hostIdleStreak++;
         if (this.hostIdleStreak >= 2) {
           this.hostIdleStreak = 0;
@@ -500,31 +514,35 @@ struct MainTabs {
       return true;
     }
     // r373：栈底无可消费时不能放行系统默认——框架会把栈底的 Home 目标页
-    // 也弹栈，栈空后只剩根占位空白页（详见 exitAppAtRoot）。栈上还有压栈
+    // 也弹栈，栈空后只剩根占位空白页（详见 moveToBackgroundAtRoot）。栈上还有压栈
     // 目标页时（size>1）仍放行默认弹页，目标页自己的返回不受影响。
     if (NavStore.stack.size() <= 1) {
-      return this.exitAppAtRoot();
+      return this.moveToBackgroundAtRoot();
     }
     return false;
   }
 
-  /** r373：栈底顶层返回的收尾——结束 Ability 并消费本次手势。
-   * 根因：r366 把四页签宿主改成栈底目标页 'Home' 后，顶层返回（如设置主
-   * 菜单再按一次返回）走到 handleRootBack 无可消费、返回 false，HdsNavigation
-   * 的默认处理是把栈顶目标页弹栈——Home 是栈底也被弹掉，栈变空，宿主只剩
-   * build() 里的根占位 Column（Theme.background() 纯色、永不露出过），整屏
-   * 空白且应用不退（r372 真机录像实证：深色黑屏、浅色近白，状态栏仍在）。
-   * r366 之前页签是根内容，顶层返回放行 = 系统结束 Ability，用户感知为
-   * “返回退出应用”；这里复刻该语义。退出失败也返回 true：宁可留在当前页，
-   * 也不放行弹栈进空白页。 */
-  private exitAppAtRoot(): boolean {
+  /** r373/r900：栈底顶层返回的收尾——回桌面（Ability 移到后台）并消费手势。
+   * 根因：r366 把四页签宿主改成栈底目标页 'Home' 后，顶层返回走到
+   * handleRootBack 无可消费、返回 false，HdsNavigation 的默认处理是把栈顶
+   * 目标页弹栈——Home 是栈底也被弹掉，栈变空只剩根占位空白页（r372 真机
+   * 实证），故栈底返回必须自己接管、不能放行默认弹栈。
+   * r373 当时用 terminateSelf 结束 Ability 复刻“返回退出”；r900 用户定
+   * 主页面侧滑应回桌面而不是退出软件，改官方 UIAbilityContext.
+   * moveAbilityToBackground()（API 12+，Promise）：进程与页面状态保留、
+   * 下载/托管照常，切回前台走 onForeground 对账（r898/r899）。失败也返回
+   * true：宁可留在当前页，也不放行弹栈进空白页。显式“退出”入口
+   * （HomeTab.exitApp 停下载退出）不受影响，仍 terminateSelf。 */
+  private moveToBackgroundAtRoot(): boolean {
     try {
       const context: common.UIAbilityContext = getContext(this) as common.UIAbilityContext;
-      context.terminateSelf(() => {
-        // 已退出
+      context.moveAbilityToBackground().then(() => {
+        logInfo('[r900] 主页面侧滑回桌面（moveAbilityToBackground）');
+      }).catch((err: Error) => {
+        logWarn(`[r900] 回桌面失败: ${err.message}`);
       });
     } catch (e) {
-      // 退出失败就留在当前页（见上方注释）
+      logWarn(`[r900] 回桌面失败: ${(e as Error).message}`);
     }
     return true;
   }
@@ -674,6 +692,43 @@ struct MainTabs {
    * 返回钮、也没有菜单，stack 层即整条标题栏宽度）；外层 hitTestBehavior None，
    * 不拦截标题栏自身的触摸。
    */
+  /** r888：二级页返回钮——原生 hideBackButton(false) 在 stackBuilder
+   * 自定义标题下真机不渲染（用户实证所有二级页都没有），改自绘：
+   * 左上角 40 圆钮，颜色照首页「多选」钮（Theme.text 字形 + controlBorder
+   * 描边 + 透明底），材质复用底栏同一 Theme.barMaterial() 实例（沉浸
+   * 光感与底栏一致）；Toggle(Button) 宿主是内容区/标题栏都生效的
+   * 官方材质位（r825 同款）。点按 NavStore.pop，与侧滑返回同路。 */
+  @Builder
+  private backButton() {
+    Toggle({ type: ToggleType.Button, isOn: $$this.backToggleOn }) {
+      SymbolGlyph($r('sys.symbol.chevron_left')).fontSize(18).fontColor([Theme.text()])
+    }.width(40).height(40).borderRadius(20)
+    .selectedColor(Color.Transparent).backgroundColor(Color.Transparent)
+    .border({ width: 1, color: Theme.controlBorder() })
+    .systemMaterial(Theme.barMaterial())
+    .onChange(() => {
+      this.backToggleOn = false;
+      // 与 Settings 目标页 onBackPressed 同规则：设置子菜单开着先关子菜单
+      const names: string[] = NavStore.stack.getAllPathName();
+      const top: string = names.length > 0 ? names[names.length - 1] : '';
+      const sub: string = AppStorage.get<string>('settingsSubMenu') ?? '';
+      if (top === 'Settings' && sub.length > 0) {
+        AppStorage.setOrCreate<string>('settingsSubMenu', '');
+        return;
+      }
+      NavStore.pop();
+    })
+  }
+
+  /** r888：无原生标题栏二级页的返回钮浮层（左上角，状态栏避让与各页
+   * 页眉同口径 topInsetVp+8）；只占钮本身区域，不拦页面其余触摸 */
+  @Builder
+  private backButtonOverlay() {
+    Row() {
+      this.backButton()
+    }.padding({ left: 16, top: this.topInsetVp + 8 })
+  }
+
   @Builder
   private centeredBarTitle(title: string) {
     Stack({ alignContent: Alignment.Center }) {
@@ -682,13 +737,19 @@ struct MainTabs {
         .fontWeight(FontWeight.Bold)
         .fontColor(Theme.text())
         .textAlign(TextAlign.Center)
+        .padding({ left: 64, right: 64 })
         .width('100%')
         .maxLines(1)
         .textOverflow({ overflow: TextOverflow.Ellipsis })
+        .hitTestBehavior(HitTestMode.None)
+      Row() {
+        this.backButton()
+        Blank().hitTestBehavior(HitTestMode.None)
+      }.padding({ left: 16, right: 16 }).width('100%').height('100%')
+      .alignItems(VerticalAlign.Center)
     }
     .width('100%')
     .height('100%')
-    .hitTestBehavior(HitTestMode.None)
   }
 
   /**
@@ -1537,7 +1598,7 @@ struct MainTabs {
       // 返回：onBackPressed 与页级 onBackPress 共用 handleRootBack（多选 /
       // 设置子菜单的消费规则不变）。r373 更正：无可消费时不能返回 false——
       // “栈底目标页不被弹栈”的假设不成立，框架默认会把 Home 也弹掉、栈空
-      // 后整屏空白（r372 真机实证）；改走 exitAppAtRoot 结束应用，与改版前
+      // 后整屏空白（r372 真机实证）；改走 moveToBackgroundAtRoot 回桌面（r900），与改版前
       // 根内容顶层返回退出应用的语义一致。
       // r369 修复（栏下白板）：r367 起栏底已透明、栏材质半透，但真机标题栏
       // 区仍是一整片白板与灰页底断层（用户红圈报障）——白的不是栏，是本
@@ -1598,8 +1659,8 @@ struct MainTabs {
           return true;
         }
         // r373：本目标页被回调即说明它在栈顶、也就是栈底（其上无压栈页），
-        // 无可消费时同页级兜底：结束应用，不让框架把 Home 弹栈留空白页
-        return this.exitAppAtRoot();
+        // 无可消费时同页级兜底：回桌面，不让框架把 Home 弹栈留空白页、也不退出软件（r900）
+        return this.moveToBackgroundAtRoot();
       })
       .onShown(() => {
         // r396：先消费待处理的跳首页信号——直读 AppStorage 而非 @Watch
@@ -1642,7 +1703,7 @@ struct MainTabs {
         },
         content: { stackBuilder: () => { this.centeredBarTitle('关于'); } }
       })
-      .hideBackButton(true)
+      .hideBackButton(true) // r888 返回钮自绘在 centeredBarTitle 内，原生钮关掉防双钮
       // r423：与 Home（r422）同款——绑本页主滚动容器（PageScrollers），滚动时
       // 标题栏渐变模糊联动；目标页底色同 Home 表达式（读 themeTick 即时跟色）
       .bindToScrollable([PageScrollers.about])
@@ -1664,7 +1725,7 @@ struct MainTabs {
         },
         content: { stackBuilder: () => { this.centeredBarTitle('开源许可'); } }
       })
-      .hideBackButton(true)
+      .hideBackButton(true) // r888 返回钮自绘在 centeredBarTitle 内，原生钮关掉防双钮
       // r465：与 About 同款——绑本页主滚动容器，标题栏渐变模糊随滚动联动
       .bindToScrollable([PageScrollers.licenses])
       .backgroundColor(this.themeTick >= 0 ? Theme.background() : Theme.background())
@@ -1681,7 +1742,7 @@ struct MainTabs {
         },
         content: { stackBuilder: () => { this.centeredBarTitle('运行日志'); } }
       })
-      .hideBackButton(true)
+      .hideBackButton(true) // r888 返回钮自绘在 centeredBarTitle 内，原生钮关掉防双钮
       // r423：与 Home（r422）同款——绑本页主滚动容器（PageScrollers），滚动时
       // 标题栏渐变模糊联动；目标页底色同 Home 表达式（读 themeTick 即时跟色）
       .bindToScrollable([PageScrollers.logs])
@@ -1703,7 +1764,7 @@ struct MainTabs {
         },
         content: { stackBuilder: () => { this.centeredBarTitle('快捷方式'); } }
       })
-      .hideBackButton(true)
+      .hideBackButton(true) // r888 返回钮自绘在 centeredBarTitle 内，原生钮关掉防双钮
       // r423：与 Home（r422）同款——绑本页主滚动容器（PageScrollers），滚动时
       // 标题栏渐变模糊联动；目标页底色同 Home 表达式（读 themeTick 即时跟色）
       .bindToScrollable([PageScrollers.shortcuts])
@@ -1721,7 +1782,7 @@ struct MainTabs {
         },
         content: { stackBuilder: () => { this.centeredBarTitle('主题预览'); } }
       })
-      .hideBackButton(true)
+      .hideBackButton(true) // r888 返回钮自绘在 centeredBarTitle 内，原生钮关掉防双钮
       // r423：与 Home（r422）同款——绑本页主滚动容器（PageScrollers），滚动时
       // 标题栏渐变模糊联动；目标页底色同 Home 表达式（读 themeTick 即时跟色）
       .bindToScrollable([PageScrollers.themePreview])
@@ -1739,7 +1800,7 @@ struct MainTabs {
         },
         content: { stackBuilder: () => { this.centeredBarTitle('Aria2 设置'); } }
       })
-      .hideBackButton(true)
+      .hideBackButton(true) // r888 返回钮自绘在 centeredBarTitle 内，原生钮关掉防双钮
       // r423：与 Home（r422）同款——绑本页主滚动容器（PageScrollers），滚动时
       // 标题栏渐变模糊联动；目标页底色同 Home 表达式（读 themeTick 即时跟色）
       .bindToScrollable([PageScrollers.aria2Settings])
@@ -1751,13 +1812,19 @@ struct MainTabs {
     } else if (name === 'TaskDetails') {
       // 页眉带状态操作按钮（暂停/打开/删除等），是复合形态：隐藏原生标题栏，页眉保持原样
       HdsNavDestination() {
-        TaskDetails({ taskIdParam: (param as Record<string, string> | undefined)?.taskId ?? '' })
+        Stack({ alignContent: Alignment.TopStart }) {
+          TaskDetails({ taskIdParam: (param as Record<string, string> | undefined)?.taskId ?? '' })
+          this.backButtonOverlay()
+        }.width('100%').height('100%')
       }.hideTitleBar(true)
       .backgroundColor(this.themeTick >= 0 ? Theme.background() : Theme.background())
     } else if (name === 'History') {
       // 页眉带多选/清空按钮（复合形态）：同上
       HdsNavDestination() {
-        History()
+        Stack({ alignContent: Alignment.TopStart }) {
+          History()
+          this.backButtonOverlay()
+        }.width('100%').height('100%')
       }.hideTitleBar(true)
       .backgroundColor(this.themeTick >= 0 ? Theme.background() : Theme.background())
     } else if (name === 'FileDetails') {
@@ -1765,7 +1832,10 @@ struct MainTabs {
       // r291：多选开着时按返回先退出多选、不直接弹页——与下方 Settings 目标页同一条
       // 规则（读 AppStorage 标志、发退出信号、消费手势），退出动作由 FileDetails 执行
       HdsNavDestination() {
-        FileDetails({ filterParam: (param as Record<string, string> | undefined)?.filter ?? '' })
+        Stack({ alignContent: Alignment.TopStart }) {
+          FileDetails({ filterParam: (param as Record<string, string> | undefined)?.filter ?? '' })
+          this.backButtonOverlay()
+        }.width('100%').height('100%')
       }.hideTitleBar(true)
       .backgroundColor(this.themeTick >= 0 ? Theme.background() : Theme.background())
       .onBackPressed(() => {
@@ -1789,13 +1859,19 @@ struct MainTabs {
     } else if (name === 'Bookmarks') {
       // 页眉带导出/导入按钮（复合形态）：隐藏原生标题栏，页眉保持原样
       HdsNavDestination() {
-        Bookmarks()
+        Stack({ alignContent: Alignment.TopStart }) {
+          Bookmarks()
+          this.backButtonOverlay()
+        }.width('100%').height('100%')
       }.hideTitleBar(true)
       .backgroundColor(this.themeTick >= 0 ? Theme.background() : Theme.background())
     } else if (name === 'CapturedLinks') {
       // 页眉带全部下载/清空按钮（复合形态）：同上
       HdsNavDestination() {
-        CapturedLinks()
+        Stack({ alignContent: Alignment.TopStart }) {
+          CapturedLinks()
+          this.backButtonOverlay()
+        }.width('100%').height('100%')
       }.hideTitleBar(true)
       .backgroundColor(this.themeTick >= 0 ? Theme.background() : Theme.background())
     } else if (name === 'DriveBrowser') {
@@ -1811,7 +1887,7 @@ struct MainTabs {
         },
         content: { stackBuilder: () => { this.centeredBarTitle('Google Drive'); } }
       })
-      .hideBackButton(true)
+      .hideBackButton(true) // r888 返回钮自绘在 centeredBarTitle 内，原生钮关掉防双钮
       // r423：与 Home（r422）同款——绑本页主滚动容器（PageScrollers），滚动时
       // 标题栏渐变模糊联动；目标页底色同 Home 表达式（读 themeTick 即时跟色）
       .bindToScrollable([PageScrollers.driveBrowser])
@@ -1823,7 +1899,10 @@ struct MainTabs {
     } else if (name === 'ManualFilters') {
       // 页眉带多选按钮（复合形态）：隐藏原生标题栏，页眉保持原样
       HdsNavDestination() {
-        ManualFilters()
+        Stack({ alignContent: Alignment.TopStart }) {
+          ManualFilters()
+          this.backButtonOverlay()
+        }.width('100%').height('100%')
       }.hideTitleBar(true)
       .backgroundColor(this.themeTick >= 0 ? Theme.background() : Theme.background())
     
@@ -1843,7 +1922,7 @@ struct MainTabs {
         },
         content: { stackBuilder: () => { this.centeredBarTitle('密码管理'); } }
       })
-      .hideBackButton(true)
+      .hideBackButton(true) // r888 返回钮自绘在 centeredBarTitle 内，原生钮关掉防双钮
       // r423：与 Home（r422）同款——绑本页主滚动容器（PageScrollers），滚动时
       // 标题栏渐变模糊联动；目标页底色同 Home 表达式（读 themeTick 即时跟色）
       .bindToScrollable([PageScrollers.passwords])
@@ -1865,7 +1944,7 @@ struct MainTabs {
         },
         content: { stackBuilder: () => { this.centeredBarTitle('定时下载'); } }
       })
-      .hideBackButton(true)
+      .hideBackButton(true) // r888 返回钮自绘在 centeredBarTitle 内，原生钮关掉防双钮
       // r423：与 Home（r422）同款——绑本页主滚动容器（PageScrollers），滚动时
       // 标题栏渐变模糊联动；目标页底色同 Home 表达式（读 themeTick 即时跟色）
       .bindToScrollable([PageScrollers.scheduler])
@@ -1887,7 +1966,7 @@ struct MainTabs {
         },
         content: { stackBuilder: () => { this.centeredBarTitle('按站点设置'); } }
       })
-      .hideBackButton(true)
+      .hideBackButton(true) // r888 返回钮自绘在 centeredBarTitle 内，原生钮关掉防双钮
       // r423：与 Home（r422）同款——绑本页主滚动容器（PageScrollers），滚动时
       // 标题栏渐变模糊联动；目标页底色同 Home 表达式（读 themeTick 即时跟色）
       .bindToScrollable([PageScrollers.siteSettings])
@@ -1909,7 +1988,7 @@ struct MainTabs {
         },
         content: { stackBuilder: () => { this.centeredBarTitle('域名→App 映射'); } }
       })
-      .hideBackButton(true)
+      .hideBackButton(true) // r888 返回钮自绘在 centeredBarTitle 内，原生钮关掉防双钮
       // r423：与 Home（r422）同款——绑本页主滚动容器（PageScrollers），滚动时
       // 标题栏渐变模糊联动；目标页底色同 Home 表达式（读 themeTick 即时跟色）
       .bindToScrollable([PageScrollers.urlAppMapping])
@@ -1921,7 +2000,10 @@ struct MainTabs {
     } else if (name === 'TextViewer') {
       // 页眉是文件名+另存为（复合形态）：隐藏原生标题栏，页眉保持原样
       HdsNavDestination() {
-        TextViewer({ filePathParam: (param as Record<string, string> | undefined)?.filePath ?? '' })
+        Stack({ alignContent: Alignment.TopStart }) {
+          TextViewer({ filePathParam: (param as Record<string, string> | undefined)?.filePath ?? '' })
+          this.backButtonOverlay()
+        }.width('100%').height('100%')
       }.hideTitleBar(true)
       .backgroundColor(this.themeTick >= 0 ? Theme.background() : Theme.background())
     } else if (name === 'VideoPlayer') {
@@ -1971,17 +2053,23 @@ struct MainTabs {
     } else if (name === 'FolderView') {
       // r751：app 内目录页（文件定位回退），自带页眉：隐藏原生标题栏
       HdsNavDestination() {
-        FolderView({
+        Stack({ alignContent: Alignment.TopStart }) {
+          FolderView({
           dirPathParam: (param as Record<string, string> | undefined)?.dirPath ?? '',
           targetPathParam: (param as Record<string, string> | undefined)?.targetPath ?? '',
           dirLabelParam: (param as Record<string, string> | undefined)?.dirLabel ?? ''
         })
+          this.backButtonOverlay()
+        }.width('100%').height('100%')
       }.hideTitleBar(true)
       .backgroundColor(this.themeTick >= 0 ? Theme.background() : Theme.background())
     } else if (name === 'SettingsDownload') {
       // r863 设置子页统一压栈（与定时/映射等 9 页同 transition/无底栏）
       HdsNavDestination() {
-        Settings({ fixedSubMenu: 'download' })
+        Stack({ alignContent: Alignment.TopStart }) {
+          Settings({ fixedSubMenu: 'download' })
+          this.backButtonOverlay()
+        }.width('100%').height('100%')
       }.hideTitleBar(true)
       .backgroundColor(this.themeTick >= 0 ? Theme.background() : Theme.background())
       .transition(TransitionEffect.asymmetric(
@@ -1990,7 +2078,10 @@ struct MainTabs {
     } else if (name === 'SettingsBrowser') {
       // r863 设置子页统一压栈（与定时/映射等 9 页同 transition/无底栏）
       HdsNavDestination() {
-        Settings({ fixedSubMenu: 'browser' })
+        Stack({ alignContent: Alignment.TopStart }) {
+          Settings({ fixedSubMenu: 'browser' })
+          this.backButtonOverlay()
+        }.width('100%').height('100%')
       }.hideTitleBar(true)
       .backgroundColor(this.themeTick >= 0 ? Theme.background() : Theme.background())
       .transition(TransitionEffect.asymmetric(
@@ -1999,7 +2090,10 @@ struct MainTabs {
     } else if (name === 'SettingsEngine') {
       // r863 设置子页统一压栈（与定时/映射等 9 页同 transition/无底栏）
       HdsNavDestination() {
-        Settings({ fixedSubMenu: 'engine' })
+        Stack({ alignContent: Alignment.TopStart }) {
+          Settings({ fixedSubMenu: 'engine' })
+          this.backButtonOverlay()
+        }.width('100%').height('100%')
       }.hideTitleBar(true)
       .backgroundColor(this.themeTick >= 0 ? Theme.background() : Theme.background())
       .transition(TransitionEffect.asymmetric(
@@ -2008,7 +2102,10 @@ struct MainTabs {
     } else if (name === 'SettingsLanguage') {
       // r863 设置子页统一压栈（与定时/映射等 9 页同 transition/无底栏）
       HdsNavDestination() {
-        Settings({ fixedSubMenu: 'language' })
+        Stack({ alignContent: Alignment.TopStart }) {
+          Settings({ fixedSubMenu: 'language' })
+          this.backButtonOverlay()
+        }.width('100%').height('100%')
       }.hideTitleBar(true)
       .backgroundColor(this.themeTick >= 0 ? Theme.background() : Theme.background())
       .transition(TransitionEffect.asymmetric(
@@ -2017,7 +2114,10 @@ struct MainTabs {
     } else if (name === 'SettingsAppearance') {
       // r863 设置子页统一压栈（与定时/映射等 9 页同 transition/无底栏）
       HdsNavDestination() {
-        Settings({ fixedSubMenu: 'appearance' })
+        Stack({ alignContent: Alignment.TopStart }) {
+          Settings({ fixedSubMenu: 'appearance' })
+          this.backButtonOverlay()
+        }.width('100%').height('100%')
       }.hideTitleBar(true)
       .backgroundColor(this.themeTick >= 0 ? Theme.background() : Theme.background())
       .transition(TransitionEffect.asymmetric(
@@ -2028,7 +2128,10 @@ struct MainTabs {
       // 子菜单开着时按返回先关子菜单、不直接弹页——与页签形态下 MainTabs.onBackPress
       // 和旧版 Settings 独立页 onBackPress 同一条规则，这里在目标页层接管
       HdsNavDestination() {
-        Settings()
+        Stack({ alignContent: Alignment.TopStart }) {
+          Settings()
+          this.backButtonOverlay()
+        }.width('100%').height('100%')
       }.hideTitleBar(true)
       .backgroundColor(this.themeTick >= 0 ? Theme.background() : Theme.background())
       .onBackPressed(() => {

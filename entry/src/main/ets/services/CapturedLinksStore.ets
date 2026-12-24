@@ -44,6 +44,15 @@ export class CapturedLink {
 }
 
 const MAX_STORED = 200;
+/** r942：playlistText 入库上限 64KB——200 条 × 几百 KB 清单正文让
+ * 每次 save 的全量 JSON.stringify + prefs flush 堵主线程（APP_FREEZE
+ * 嫌疑之一）。截断后清单不完整，下载时按 URL 重拉（捕获库本就只是
+ * 线索，签名过期也要回源重抓）；任务库 playlist_text 不在此限。 */
+const MAX_PLAYLIST_CHARS = 64 * 1024;
+
+function capPlaylist(text: string): string {
+  return text.length > MAX_PLAYLIST_CHARS ? text.substring(0, MAX_PLAYLIST_CHARS) : text;
+}
 /** 签名地址大致存活时间：超过 6 小时且从未验证成功的，标为“疑似过期” */
 const EXPIRE_HINT_MS = 6 * 60 * 60 * 1000;
 /** 连续失败达到这个次数，标为“疑似过期” */
@@ -178,7 +187,7 @@ export class CapturedLinksStore {
         }
         const l: CapturedLink = new CapturedLink(
           o.url, o.pageUrl ?? '', o.type ?? '',
-          o.headersJson ?? '', o.playlistText ?? '');
+          o.headersJson ?? '', capPlaylist(o.playlistText ?? ''));
         l.capturedAt = o.capturedAt ?? 0;
         // 593修复第3批C：存量 mediaKey 按新口径重算（旧键删了全部
         // query，与新捕获的键对不上会失去签名去重/误合并）
@@ -237,7 +246,7 @@ export class CapturedLinksStore {
         existing.headersJson = headersJson;
       }
       if (playlistText.length > 0 && existing.playlistText.length === 0) {
-        existing.playlistText = playlistText;
+        existing.playlistText = capPlaylist(playlistText);
       }
       await this.save();
       return;
@@ -250,7 +259,7 @@ export class CapturedLinksStore {
         this.links.splice(idx, 1);
       }
     }
-    this.links.unshift(new CapturedLink(url, pageUrl, type, headersJson, playlistText));
+    this.links.unshift(new CapturedLink(url, pageUrl, type, headersJson, capPlaylist(playlistText)));
     if (this.links.length > MAX_STORED) {
       this.links = this.links.slice(0, MAX_STORED);
     }

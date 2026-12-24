@@ -23,6 +23,7 @@ import { TabScrollers, TabBarScrollHideTracker } from '../services/TabScrollers'
 import { DownloadEngine } from '../services/DownloadEngine';
 import { StrongSniffStore } from '../services/StrongSniff';
 import { logInfo, logWarn } from '../utils/Logger';
+import { LOGIN_HINT_YUANBAO, logLoginHint } from '../utils/LoginHints';
 import { calcMenuWidth } from '../utils/MenuWidth';
 import { FrameCallback } from '@kit.ArkUI';
 
@@ -211,6 +212,9 @@ export struct Settings {
   // 搜索引擎与主页
   @State searchEngineName: string = 'Google';
   @State homepageUrl: string = 'about:blank';
+  /** r927/r928：解析服务器（地址+令牌，空=未配置走本地解析） */
+  @State wxsphServerUrl: string = '';
+  @State wxsphServerToken: string = '';
   @State searchSuggestions: boolean = true;
   // 网页内容
   @State javascriptEnabled: boolean = true;
@@ -341,6 +345,8 @@ export struct Settings {
     this.clipboardCheck = s.clipboardCheck;
     this.searchEngineName = s.searchEngineName;
     this.homepageUrl = s.homepageUrl;
+    this.wxsphServerUrl = s.wxsphServerUrl;
+    this.wxsphServerToken = s.wxsphServerToken;
     this.searchSuggestions = s.searchSuggestions;
     this.javascriptEnabled = s.javascriptEnabled;
     this.imagesEnabled = s.imagesEnabled;
@@ -411,6 +417,10 @@ export struct Settings {
     Theme.offThemeChanged(this.themeListener);
     // 任何退出方式（系统返回手势、侧滑、跳别的页面）都先安静保存一次兜底，
     // 文本框这类没接自动保存的改动就靠这一下（3.1.19 的教训：切了系统下载目录再回来又跳回应用专属）
+    this.retryCount = this.normalizeInteger(this.retryCountText, -1, 100, 3);
+    this.retryIntervalSec = this.normalizeInteger(this.retryIntervalText, 0, 3600, 5);
+    this.downloadTimeoutSec = this.normalizeInteger(this.timeoutText, 1, 3600, 30);
+    this.deleteLinksAfterDays = this.normalizeInteger(this.deleteDaysText, 0, 3650, 0);
     this.saveSettings(true).catch((e: Error) => {
       this.reportSaveFailure('退出时保存设置', e);
     });
@@ -488,7 +498,7 @@ export struct Settings {
     Scroll(this.tabHosted ? TabScrollers.settings : this.localScroller) {
       Column() {
         if (this.fixedSubMenu !== '') {
-          Column().width('100%').height(this.topInsetVp + 8) // r863 压栈子页状态栏避让（节标题在分支内）
+          Column().width('100%').height(this.topInsetVp + 56) // r892 压栈子页避让返回钮行，节标题不与返回钮重叠
         } else if (this.tabHosted) {
           // r424：栏高占位（宿主标题栏关组件安全区后内容从 y=0 铺起，
           // 静止时把首行顶到栏下；滚动时随内容滑走、卡片钻到栏下）
@@ -500,7 +510,7 @@ export struct Settings {
           Row({ space: 8 }) {
             Text(this.effSubMenu() === '' ? '设置' : (this.effSubMenu() === 'download' ? '下载' : (this.effSubMenu() === 'browser' ? '浏览器' : (this.effSubMenu() === 'engine' ? '搜索引擎' : (this.effSubMenu() === 'language' ? '应用语言' : '外观')))))
               .fontSize(20).fontWeight(FontWeight.Bold).fontColor(Theme.text()).layoutWeight(1).textAlign(TextAlign.Center)
-          }.padding({ left: 16, right: 16, top: Math.max(this.topInsetVp, 36) + 12, bottom: 12 })
+          }.padding({ left: 16, right: 16, top: Math.max(this.topInsetVp, 36) + 56, bottom: 12 })
         }
 
         if (this.effSubMenu() === '') {
@@ -660,10 +670,7 @@ export struct Settings {
           this.toggleRow('高级下载方式（分片排队逐个下载，可能多用流量）', this.advanceDownloadMethod, (v: boolean) => {
             this.advanceDownloadMethod = v;
           })
-          // r192 M-52：下载完成自动移动文件
-          this.toggleRow('下载完成自动移动到系统下载目录（统一保存在 Download/OneDM）', this.autoMoveOnComplete, (v: boolean) => {
-            this.autoMoveOnComplete = v;
-          })
+          // r938 删假开关：成品只一份无条件统一 Download/OneDM
           // r192 M-53：字幕自动随片下载
           this.toggleRow('字幕自动随片下载（抓取视频时同页的字幕文件一起下）', this.autoDownloadSubtitles, (v: boolean) => {
             this.autoDownloadSubtitles = v;
@@ -758,7 +765,7 @@ export struct Settings {
         Text('剪贴板与存储').fontSize(16).fontWeight(FontWeight.Bold).fontColor(Theme.text())
           .width('100%').textAlign(TextAlign.Center).padding({ top: 20, bottom: 8 })
         Column({ space: 8 }) {
-          this.toggleRow('启动时检测剪贴板里的链接', this.clipboardCheck, (v: boolean) => {
+          this.toggleRow('打开应用时提示剪贴板链接', this.clipboardCheck, (v: boolean) => {
             this.clipboardCheck = v;
           })
           Text(`下载目录占用：${this.downloadDirSizeText}`).fontSize(13).fontColor(Theme.muted())
@@ -788,6 +795,7 @@ export struct Settings {
               this.retryCountText = this.retryCount.toString();
               this.autoSave();
             })
+            .onBlur(() => { this.retryCount = this.normalizeInteger(this.retryCountText, -1, 100, 3); this.retryCountText = this.retryCount.toString(); this.autoSave(); })
           Text('重试间隔（秒）').fontSize(15).fontColor(Theme.text())
           TextInput({ text: this.retryIntervalText, placeholder: '5' }).backgroundColor(Theme.inputBg()).height(44).borderRadius(22).padding({ left: 16, right: 16 })
             .onChange((value: string) => {
@@ -798,6 +806,7 @@ export struct Settings {
               this.retryIntervalText = this.retryIntervalSec.toString();
               this.autoSave();
             })
+            .onBlur(() => { this.retryIntervalSec = this.normalizeInteger(this.retryIntervalText, 0, 3600, 5); this.retryIntervalText = this.retryIntervalSec.toString(); this.autoSave(); })
           Text('下载超时（秒）').fontSize(15).fontColor(Theme.text())
           TextInput({ text: this.timeoutText, placeholder: '30' }).backgroundColor(Theme.inputBg()).height(44).borderRadius(22).padding({ left: 16, right: 16 })
             .onChange((value: string) => {
@@ -808,6 +817,7 @@ export struct Settings {
               this.timeoutText = this.downloadTimeoutSec.toString();
               this.autoSave();
             })
+            .onBlur(() => { this.downloadTimeoutSec = this.normalizeInteger(this.timeoutText, 1, 3600, 30); this.timeoutText = this.downloadTimeoutSec.toString(); this.autoSave(); })
           Text('N 天后自动删除旧下载记录（0 = 不删）').fontSize(15).fontColor(Theme.text())
           TextInput({ text: this.deleteDaysText, placeholder: '0' }).backgroundColor(Theme.inputBg()).height(44).borderRadius(22).padding({ left: 16, right: 16 })
             .onChange((value: string) => {
@@ -818,6 +828,7 @@ export struct Settings {
               this.deleteDaysText = this.deleteLinksAfterDays.toString();
               this.autoSave();
             })
+            .onBlur(() => { this.deleteLinksAfterDays = this.normalizeInteger(this.deleteDaysText, 0, 3650, 0); this.deleteDaysText = this.deleteLinksAfterDays.toString(); this.autoSave(); })
           this.toggleRow('只删除已完成的旧记录', this.deleteOnlyFinished, (v: boolean) => {
             this.deleteOnlyFinished = v;
           })
@@ -859,8 +870,49 @@ export struct Settings {
             this.groupNavRow('域名→App 映射', '', () => {
               NavStore.push('UrlAppMapping');
             })
+            // r926：复制元宝 Cookie 到剪贴板，供用户粘贴到 Cloudflare Worker
+            // 的 YUANBAO_COOKIE secret；cookie 值不进日志。
+            this.groupNavRow('复制元宝 Cookie', '', () => {
+              this.copyYuanbaoCookie();
+            })
         }.padding({ left: 16, right: 16, top: 8, bottom: 8 })
         .backgroundColor(Theme.surface()).borderRadius(12)
+        // r951：解析服务器入口恢复显示（用户要求加回）。填自己的解析
+        // 服务器地址+令牌后启用服务器解析（与本地并行竞速）；不填
+        // （清空）则只走本地解析。保存走既有 autoSave/settings 链。
+        Text('解析服务器').fontSize(16).fontWeight(FontWeight.Bold).fontColor(Theme.text())
+          .width('100%').textAlign(TextAlign.Center).padding({ top: 20, bottom: 8 })
+        Column({ space: 12 }) {
+          Text('默认地址免令牌可用：抖音/小红书/推特/直播同时走服务器与本地竞速（服务器每 IP 限流），B站/视频号只走本地。填入令牌后全平台走服务器竞速；清空地址则只走本地解析。')
+            .fontSize(13).fontColor(Theme.muted())
+          Text('服务器地址').fontSize(15).fontColor(Theme.text())
+          TextInput({ text: this.wxsphServerUrl, placeholder: 'https://你的解析服务器地址' })
+            .backgroundColor(Theme.inputBg()).height(44).borderRadius(22)
+            .padding({ left: 16, right: 16 })
+            .onChange((value: string) => {
+              this.wxsphServerUrl = value;
+            })
+            .onSubmit(() => {
+              this.autoSave();
+            })
+            .onBlur(() => {
+              this.autoSave();
+            })
+          Text('访问令牌').fontSize(15).fontColor(Theme.text())
+          TextInput({ text: this.wxsphServerToken, placeholder: '服务器访问令牌' })
+            .backgroundColor(Theme.inputBg()).height(44).borderRadius(22)
+            .padding({ left: 16, right: 16 })
+            .onChange((value: string) => {
+              this.wxsphServerToken = value;
+            })
+            .onSubmit(() => {
+              this.autoSave();
+            })
+            .onBlur(() => {
+              this.autoSave();
+            })
+        }.padding(12).backgroundColor(Theme.surface()).borderRadius(8)
+        .alignItems(HorizontalAlign.Start)
         Text('主页与搜索').fontSize(16).fontWeight(FontWeight.Bold).fontColor(Theme.text())
           .width('100%').textAlign(TextAlign.Center).padding({ top: 20, bottom: 8 })
         Column({ space: 12 }) {
@@ -956,7 +1008,7 @@ export struct Settings {
           this.toggleRow('网页深色模式', this.webDarkMode, (v: boolean) => {
             this.webDarkMode = v;
           })
-          this.toggleRow('发送 Do Not Track', this.doNotTrack, (v: boolean) => {
+          this.toggleRow('发送 Do Not Track（仅下载请求）', this.doNotTrack, (v: boolean) => {
             this.doNotTrack = v;
           })
         }.padding(12).backgroundColor(Theme.surface()).borderRadius(8).alignItems(HorizontalAlign.Start)
@@ -1391,6 +1443,35 @@ export struct Settings {
     }
   }
 
+  /** r926：读浏览器已登录元宝的 cookie 整串复制到剪贴板（用户自己粘贴到
+   * Cloudflare Worker secret）。须含 hy_token/hy_user（登录后随便发一条
+   * 消息才下发），没有则提示先登录。cookie 值绝不进日志。 */
+  private async copyYuanbaoCookie(): Promise<void> {
+    let cookie: string = '';
+    try {
+      cookie = webview.WebCookieManager.fetchCookieSync('https://yuanbao.tencent.com/') || '';
+    } catch (e) {
+      cookie = '';
+    }
+    const hasHy: boolean = cookie.indexOf('hy_token=') >= 0 ||
+      cookie.indexOf('hy_user=') >= 0;
+    if (!hasHy) {
+      logLoginHint(LOGIN_HINT_YUANBAO);
+      promptAction.showToast({
+        message: LOGIN_HINT_YUANBAO
+      });
+      return;
+    }
+    try {
+      const data: pasteboard.PasteData =
+        pasteboard.createData(pasteboard.MIMETYPE_TEXT_PLAIN, cookie);
+      await pasteboard.getSystemPasteboard().setData(data);
+      promptAction.showToast({ message: '元宝 Cookie 已复制，去 Cloudflare 粘贴' });
+    } catch (e) {
+      promptAction.showToast({ message: '复制失败，请重试' });
+    }
+  }
+
   /** r376：搜索引擎选择行（'engine' 子菜单用）。与 groupNavRow 同几何（标签左齐、
    * 上下 padding 6、同款分隔线）；选中项蓝字 + 右侧蓝色对勾，点击整行即切换并落盘。 */
   @Builder
@@ -1771,6 +1852,8 @@ export struct Settings {
     values.set('clipboardCheck', JSON.stringify(this.clipboardCheck));
     values.set('searchEngineName', JSON.stringify(this.searchEngineName));
     values.set('homepageUrl', JSON.stringify(this.homepageUrl.trim().length > 0 ? this.homepageUrl.trim() : 'about:blank'));
+    values.set('wxsphServerUrl', JSON.stringify(this.wxsphServerUrl.trim()));
+    values.set('wxsphServerToken', JSON.stringify(this.wxsphServerToken.trim()));
     values.set('searchSuggestions', JSON.stringify(this.searchSuggestions));
     values.set('javascriptEnabled', JSON.stringify(this.javascriptEnabled));
     values.set('imagesEnabled', JSON.stringify(this.imagesEnabled));
@@ -1956,6 +2039,12 @@ export struct Settings {
     }
     if (this.isChanged(values, 'homepageUrl')) {
       s.homepageUrl = this.homepageUrl.trim().length > 0 ? this.homepageUrl.trim() : 'about:blank';
+    }
+    if (this.isChanged(values, 'wxsphServerUrl')) {
+      s.wxsphServerUrl = this.wxsphServerUrl.trim();
+    }
+    if (this.isChanged(values, 'wxsphServerToken')) {
+      s.wxsphServerToken = this.wxsphServerToken.trim();
     }
     if (this.isChanged(values, 'searchSuggestions')) {
       s.searchSuggestions = this.searchSuggestions;

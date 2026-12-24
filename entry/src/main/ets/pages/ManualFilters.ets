@@ -15,7 +15,7 @@ export struct ManualFilters {
   @State searchText: string = '';
   @State searchToggleOn: boolean = false; // r825 Toggle 真材质宿主
   @State selecting: boolean = false;
-  @State selected: Set<string> = new Set<string>();
+  @State selected: string[] = []; // r938 数组状态才刷新（Set原地改不触发）
 
   async aboutToAppear(): Promise<void> {
     // r751：规则源懒加载接线——进页先确保 FilterSourceStore 已载入再读手动规则
@@ -45,9 +45,9 @@ export struct ManualFilters {
         Button(this.selecting ? '取消多选' : '多选').border({ width: 1, color: Theme.controlBorder() }).padding({ left: 18, right: 18 }).onClick(() => {
           this.selecting = !this.selecting;
           if (!this.selecting) {
-            this.selected.clear();
+            this.selected = [];
           }
-        })/* r819 内容区假挂载删，统一玻璃回落 */.backgroundColor(Theme.glass()).fontColor(Theme.text()) /* r859 去实时模糊，保留半透明玻璃色 */}.padding({ left: 16, right: 16, top: 12, bottom: 12 }).width('100%')
+        })/* r819 内容区假挂载删，统一玻璃回落 */.backgroundColor(Theme.glass()).fontColor(Theme.text()) /* r859 去实时模糊，保留半透明玻璃色 */}.padding({ left: 16, right: 16, top: 56, bottom: 12 }).width('100%')
 
       Text('手写拦截规则，一行一条：域名（如 ads.example.com）或 AdBlock 格式（||example.com^）。保存后立即生效。')
         .fontSize(13).fontColor(Theme.muted()).padding({ left: 16, right: 16, bottom: 8 })
@@ -83,14 +83,14 @@ export struct ManualFilters {
           }
         })/* r819 内容区假挂载删，统一玻璃回落 */.backgroundColor(Theme.glass()).fontColor(Theme.text()) /* r859 去实时模糊，保留半透明玻璃色 */}.padding({ left: 16, right: 16, bottom: 8 })
 
-      if (this.selecting && this.selected.size > 0) {
+      if (this.selecting && this.selected.length > 0) {
         Row() {
-          Text(`已选 ${this.selected.size} 条`).fontSize(14).fontColor(Theme.text()).layoutWeight(1)
+          Text(`已选 ${this.selected.length} 条`).fontSize(14).fontColor(Theme.text()).layoutWeight(1)
           Button('删除选中').border({ width: 1, color: Theme.controlBorder() }).padding({ left: 18, right: 18 }).onClick(async () => {
             for (const r of this.selected) {
               await FilterSourceStore.getInstance().removeManualRule(r);
             }
-            this.selected.clear();
+            this.selected = [];
             await this.reload();
           })/* r819 内容区假挂载删，统一玻璃回落 */.backgroundColor(Theme.glass()).fontColor(Theme.text()) /* r859 去实时模糊，保留半透明玻璃色 */}.padding({ left: 16, right: 16, bottom: 8 })
       }
@@ -102,13 +102,10 @@ export struct ManualFilters {
             Row() {
               if (this.selecting) {
                 Checkbox({ name: rule, group: 'manual_rules' })
-                  .select(this.selected.has(rule))
+                  .select(this.selected.includes(rule))
                   .onChange((v: boolean) => {
-                    if (v) {
-                      this.selected.add(rule);
-                    } else {
-                      this.selected.delete(rule);
-                    }
+                    this.selected = v ? this.selected.concat([rule]) :
+                      this.selected.filter((r: string) => r !== rule);
                   })
               }
               Text(rule).fontSize(14).fontColor(Theme.text()).layoutWeight(1)

@@ -16,6 +16,7 @@ import window from '@ohos.window';
 import webview from '@ohos.web.webview';
 import pasteboard from '@ohos.pasteboard';
 import promptAction from '@ohos.promptAction';
+import { systemShare } from '@kit.ShareKit';
 import { DownloadEngine } from '../services/DownloadEngine';
 import { Theme } from '../services/Theme';
 import { ImageExtensionFixer } from '../services/ImageExtensionFixer';
@@ -39,7 +40,7 @@ import { LightSensor } from '../services/LightSensor';
 import { PublicDownloadDir } from '../services/PublicDownloadDir';
 import { MediaHelper } from '../services/MediaHelper';
 import { DownloadNotifier } from '../services/DownloadNotifier';
-import { logError, logInfo, logWarn, initLogger, redactUrlForLog } from '../utils/Logger';
+import { logError, logInfo, logWarn, initLogger, redactUrlForLog, flushLogPersist } from '../utils/Logger';
 import { UiActivity } from '../utils/UiActivity';
 import { CrashRecorder } from '../utils/CrashRecorder';
 import { MountTrace } from '../utils/MountTrace';
@@ -48,6 +49,7 @@ import { LegacyCookieCleanup } from '../services/LegacyCookieCleanup';
 import { SniffHost } from '../services/SniffHost';
 import { CdpPassiveSniffer } from '../services/CdpPassiveSniffer';
 import { SniffRuleManager } from '../services/SniffRuleManager';
+import { TaskStatus } from '../models/DownloadTask';
 
 export default class EntryAbility extends UIAbility {
   /** 待打开的主题链接（idmtheme 深链收到后由首页 onPageShow 消费） */
@@ -65,6 +67,10 @@ export default class EntryAbility extends UIAbility {
    * 按智能下载开关分流；热启动（onNewWant）当场分流。 */
   static pendingSharedUrl: string = '';
   static pendingMagnetUrl: string = '';
+  /** r921：设置+引擎就绪标记。Share Kit getSharedData 是异步的，冷启动分享
+   * 可能在 onWindowStageCreate 分流之后才解析完——就绪前只暂存静态字段等
+   * onWindowStageCreate 分流，就绪后直接分流，避免链接丢在暂存里没人消费。 */
+  private static shareDispatchReady: boolean = false;
 
   /** r491：把分享链接暂存给首页消费（静态字段供冷启动兜底、AppStorage 供已
    * 运行的首页 Watch 立即反应，与 r382 通知点击同一套双路暂存） */
@@ -72,6 +78,62 @@ export default class EntryAbility extends UIAbility {
     EntryAbility.pendingSharedUrl = url;
     AppStorage.setOrCreate<string>('sharedInUrl', url);
     logInfo(`外部分享链接已暂存，待首页处理: ${redactUrlForLog(url)}`);
+  }
+
+  /** r921：分享链接统一分流（智能下载开→直接下载；关→暂存给首页走粘贴
+   * 入口流，抖音等平台链接弹解析弹窗）。调用前须 shareDispatchReady。 */
+  private static dispatchSharedUrl(url: string): void {
+    logInfo(`收到外部链接: ${redactUrlForLog(url)}`);
+    if (!SettingsStore.getInstance().smartDownload) {
+      EntryAbility.stashSharedUrl(url);
+      return;
+    }
+    DownloadEngine.getInstance().addTask(url).then((task) => {
+      return DownloadEngine.getInstance().startTask(task.id);
+    }).then(() => {
+      logInfo(`智能下载已开始: ${redactUrlForLog(url)}`);
+    }).catch((e: Error) => {
+      logError(`智能下载失败: ${e.message}`);
+    });
+  }
+
+  /**
+   * r921：系统分享面板（Share Kit）接收。华为官方口径：目标应用在
+   * module.json5 skills 声明 ohos.want.action.sendData + UTD
+   * （general.plain-text/general.text/general.hyperlink）后出现在分享
+   * 面板，拉起后用 systemShare.getSharedData(want) 解析，文本/链接在
+   * SharedRecord.content（抖音分享文案整段在 content 里，链接抠出来）。
+   * 同步 parameters 路径抠不到时才走这里；解析失败只记日志不打扰。
+   */
+  private static captureSharedDataUrl(want: Want): void {
+    if ((want.action ?? '') !== 'ohos.want.action.sendData') {
+      return;
+    }
+    systemShare.getSharedData(want).then((data: systemShare.SharedData) => {
+      const records: systemShare.SharedRecord[] = data.getRecords();
+      for (let i: number = 0; i < records.length; i++) {
+        const record: systemShare.SharedRecord = records[i];
+        const candidates: string[] = [
+          record.content ?? '', record.title ?? '', record.description ?? '', record.uri ?? ''
+        ];
+        for (let j: number = 0; j < candidates.length; j++) {
+          const m: RegExpExecArray | null = /(https?:\/\/[^\s"']+)/.exec(candidates[j]);
+          if (m) {
+            const url: string = m[1];
+            logInfo(`[r921] 系统分享解析到链接 utd=${record.utd}: ${redactUrlForLog(url)}`);
+            if (EntryAbility.shareDispatchReady) {
+              EntryAbility.dispatchSharedUrl(url);
+            } else {
+              EntryAbility.pendingSharedUrl = url;
+            }
+            return;
+          }
+        }
+      }
+      logWarn(`[r921] 系统分享无链接 records=${records.length}`);
+    }).catch((e: Error) => {
+      logWarn(`[r921] 系统分享解析失败: ${e.message}`);
+    });
   }
 
   /**
@@ -161,6 +223,9 @@ export default class EntryAbility extends UIAbility {
     if (coldSharedUrl.length > 0) {
       EntryAbility.pendingSharedUrl = coldSharedUrl;
       logInfo(`冷启动收到外部分享链接（待初始化后处理）: ${redactUrlForLog(coldSharedUrl)}`);
+    } else if (!coldSpecial) {
+      // r921：系统分享面板冷启动，链接在 Share Kit SharedData 里异步解析
+      EntryAbility.captureSharedDataUrl(want);
     }
     // r143 临时诊断：把上次挂载留下的里程碑倒进内存日志（闪退前走到了哪一步）
     MountTrace.init(this.context);
@@ -221,6 +286,8 @@ export default class EntryAbility extends UIAbility {
         EntryAbility.pendingMagnetUrl = '';
         EntryAbility.handleMagnetUri(magnetUri);
       }
+      // r921：设置与引擎就绪，此后 Share Kit 异步解析到的分享链接直接分流
+      EntryAbility.shareDispatchReady = true;
       // r491：冷启动分享链接在此分流（设置与引擎都已就绪）：智能下载开着走
       // 原有直接下载；关着暂存给首页走粘贴入口流（首页挂载后消费，清静态字段）
       if (EntryAbility.pendingSharedUrl.length > 0) {
@@ -348,21 +415,11 @@ export default class EntryAbility extends UIAbility {
     }
     const url: string = EntryAbility.extractUrlFromWant(want);
     if (url.length === 0) {
+      // r921：系统分享面板热启动，链接在 Share Kit SharedData 里异步解析
+      EntryAbility.captureSharedDataUrl(want);
       return;
     }
-    logInfo(`收到外部链接: ${redactUrlForLog(url)}`);
-    const settings: SettingsStore = SettingsStore.getInstance();
-    if (!settings.smartDownload) {
-      EntryAbility.stashSharedUrl(url);
-      return;
-    }
-    DownloadEngine.getInstance().addTask(url).then((task) => {
-      return DownloadEngine.getInstance().startTask(task.id);
-    }).then(() => {
-      logInfo(`智能下载已开始: ${redactUrlForLog(url)}`);
-    }).catch((e: Error) => {
-      logError(`智能下载失败: ${e.message}`);
-    });
+    EntryAbility.dispatchSharedUrl(url);
   }
 
   /** 从 Want 里取链接：深链 uri 或分享文本里的 http(s) 地址 */
@@ -412,6 +469,14 @@ export default class EntryAbility extends UIAbility {
 
   onForeground(): void {
     UiActivity.setForeground(true);
+    // r892：光感只在前台订阅（后台停、回前台按设置重启）
+    if (SettingsStore.getInstance().followLightSensor) {
+      LightSensor.start(this.context);
+    }
+    // r886：回前台信号——HomeTab 据此查剪贴板自动提示（复制链接后重新
+    // 打开 App 即弹，点下载才解析；冷启动由 HomeTab.aboutToAppear 兜底）
+    const fgTick: number = AppStorage.get<number>('appForegroundTick') ?? 0;
+    AppStorage.setOrCreate<number>('appForegroundTick', fgTick + 1);
     // 空闲规则加载在后台挂起的，回前台错峰恢复（缓存 1 秒、规则源 4 秒）
     AdBlocker.getInstance().resumeIdleCacheLoad();
     FilterSourceStore.getInstance().resumeIdleLoad();
@@ -439,13 +504,22 @@ export default class EntryAbility extends UIAbility {
 
   onBackground(): void {
     UiActivity.setForeground(false);
+    LightSensor.stop(); // r892：后台摘光感订阅，不再每秒唤醒
     // r515：记后台状态（同 onForeground 的 r515 注）
     WebViewFetcher.setAppForeground(false);
     // r556：切后台瞬间把宿主 Web 主动再激活一次——系统随后会把它置
     // inactive（只暂停动画等、不暂停 JS），先按官方口径调 onActive 把
     // 激活态顶满，配合 AVSession 保活与后台探针，宿主在后台续跑旁听。
     // 控制器不在（宿主还没挂载）时 reactivate 内部静默返回，不刷日志。
-    if (SniffHost.hasController()) {
+    // r888：无旁听会话时不再无条件 onActive 再激活隐藏宿主 Web——此前
+    // 每次切后台都把宿主 JS 顶回活跃态，后台挂着页面定时器空转耗电；
+    // 闲置非空白页直接释放（下轮旁听照常载入），空白页交给系统挂起。
+    // 有会话时保持 r556 原路（后台续跑旁听）。
+    if (SniffHost.hasController() && !CdpPassiveSniffer.hasActiveSession() &&
+      SniffHost.isIdleCandidate()) {
+      SniffHost.blank('切后台闲置释放');
+    }
+    if (SniffHost.hasController() && CdpPassiveSniffer.hasActiveSession()) {
       SniffHost.reactivate();
       // r556：顺手探一次宿主在场并登记（补抓泵起轮门的同步判读靠它）；
       // 异步不阻塞 onBackground，探针内部失败自动判不在场。
@@ -457,7 +531,16 @@ export default class EntryAbility extends UIAbility {
     }
     // 退到后台时再确认一次常驻任务（有下载在跑就保住进程）
     DownloadEngine.getInstance().refreshBackgroundState();
-    logInfo('EntryAbility onBackground');
+    // r888：切后台时记活动任务数——后台发烫先分清是真有任务在下
+    // （如大文件多任务）还是空转，日志一眼可判
+    let activeCount: number = 0;
+    for (const t of DownloadEngine.getInstance().getAllTasks()) {
+      if (t.status === TaskStatus.DOWNLOADING || t.status === TaskStatus.QUEUED) {
+        activeCount++;
+      }
+    }
+    logInfo(`EntryAbility onBackground 活动任务=${activeCount}`);
+    flushLogPersist(); // r893：切后台刷掉合批日志，防被杀丢行
   }
 
   onWindowStageDestroy(): void {

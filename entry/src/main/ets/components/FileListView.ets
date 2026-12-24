@@ -76,6 +76,8 @@ export struct FileListView {
    * pendingDeleteBatch 区分多选批量删与单文件删，确认弹窗关闭即清） */
   private pendingDeletePaths: string[] = [];
   private pendingDeleteBatch: boolean = false;
+  private pendingDeleteGen: number = 0; // r894 确认窗代次，旧窗 onDismiss 不清新窗待删集
+  private deleteInFlight: boolean = false; // r894 删除防重入
   /** r406：多选态变化驱动操作条弹窗开/关（见 onMsMultiSelectChanged） */
   @Watch('onMsMultiSelectChanged') @Link multiSelect: boolean;
   @Link selectedPaths: string[];
@@ -112,6 +114,7 @@ export struct FileListView {
    * autoTimer：边缘滚动定时器 id（-1 = 未跑）；autoPrevOffset /
    * autoStuckArm：到头检测（上一拍滚动前偏移 + 已发过滚动的武装位） */
   private dragSelFingerY: number = 0;
+  private dragSelTouchDownY: number = -1; // r894 落指 Y（刷选锚点）
   private dragSelListTop: number = 0;
   private dragSelListBottom: number = 0;
   private dragSelAutoDs: displaySync.DisplaySync | null = null; // r859 按帧驱动
@@ -797,7 +800,7 @@ export struct FileListView {
     if (this.dragSelListBottom <= this.dragSelListTop) {
       return [0, 0];
     }
-    const topEnd: number = this.dragSelListTop + 64;
+    const topEnd: number = this.dragSelListTop + this.barTopInset + 64; // r894 顶部区从标题栏底缘算
     if (y < topEnd) {
       const depth: number = Math.min(64, Math.max(0, topEnd - y));
       return [-1, 2 + 12 * depth / 64];
@@ -900,7 +903,8 @@ export struct FileListView {
     // 经 List，List 触摸 Down 的清守卫够不着它，见 dragSelTapToggle）
     this.dragSelClickGuard = '';
     this.dragSelFingerY = globalY;
-    const idx: number = this.dragSelNearestIndexAt(globalY);
+    const anchorY: number = this.dragSelTouchDownY >= 0 ? this.dragSelTouchDownY : globalY;
+    const idx: number = this.dragSelNearestIndexAt(anchorY);
     const visible: ListedFile[] = this.visibleFiles();
     const path: string = idx >= 0 && idx < visible.length ? visible[idx].path : '';
     if (path.length === 0) {
@@ -916,7 +920,7 @@ export struct FileListView {
     this.dragSelBase = this.selectedPaths.slice();
     this.dragSelBaseSet = new Set<string>(this.dragSelBase);
     this.dragSelLastLo = -1; this.dragSelLastHi = -1; this.dragSelLastAnchor = -1;
-    this.dragSelApplyTo(idx);
+    this.dragSelApplyTo(this.dragSelNearestIndexAt(globalY));
     this.dragSelAutoUpdate();
   }
 
@@ -1122,6 +1126,40 @@ export struct FileListView {
     }
   }
 
+  /** r946：文件页删除任务匹配与 sourceUrlOf 同口径（filePath 或产物记录），
+   * 公共副本展示时也能命中沙箱正本任务，deleteTask 一并删两根 */
+  private taskForDeletePath(path: string) {
+    const tasks = this.engine.getAllTasks();
+    for (const t of tasks) {
+      if (t.filePath.length > 0 && t.filePath === path) {
+        return t;
+      }
+    }
+    for (const t of tasks) {
+      if (this.artifactPathsOf(t.artifactPathsJson).includes(path)) {
+        return t;
+      }
+    }
+    return undefined;
+  }
+
+  /** r946：任务全部已知路径（展示路径+filePath+产物记录），相册映射任一键命中即删 */
+  private knownPathsForDelete(path: string): string[] {
+    const out: string[] = [path];
+    const task = this.taskForDeletePath(path);
+    if (task) {
+      if (task.filePath.length > 0 && !out.includes(task.filePath)) {
+        out.push(task.filePath);
+      }
+      for (const ap of this.artifactPathsOf(task.artifactPathsJson)) {
+        if (!out.includes(ap)) {
+          out.push(ap);
+        }
+      }
+    }
+    return out;
+  }
+
   /** r751：复制原始下载链接（剪贴板写入成功才提示，失败报因） */
   private copyLink(file: ListedFile): void {
     const url: string = this.sourceUrlOf(file);
@@ -1165,11 +1203,15 @@ export struct FileListView {
       promptAction.showToast({ message: '找不到这个文件所在目录' });
       return;
     }
-    const isPublic: boolean = dirPath.startsWith('/storage/Users/currentUser/') &&
-      dirPath !== '/storage/Users/currentUser/Download/com.example.onedm.lite' &&
-      !dirPath.startsWith('/storage/Users/currentUser/Download/com.example.onedm.lite/');
-    const uri: string = MediaHelper.toDocumentUri(dirPath);
-    logInfo(`文件夹定位系统文件管理器 dir=${dirPath} uri=${uri} public=${isPublic}`);
+    // r894：Download/OneDM（物理 Download/com.example.onedm.lite）也是
+    // 公共目录，不再排除——此前排除它导致绝大多数文件只进 app 内目录页。
+    // 华为官方拉起指定目录口径：startAbility 拉起
+    // com.huawei.hmos.filemanager/MainAbility，parameters.fileUri 传
+    // 文档 URI；传文件本身的 URI 让文件管理器定位到该文件所在目录
+    // 并定位文件，拉起失败回退 app 内目录页（FolderView 高亮）。
+    const isPublic: boolean = dirPath.startsWith('/storage/Users/currentUser/');
+    const uri: string = MediaHelper.toDocumentUri(file.path);
+    logInfo(`[r894] 文件夹定位系统文件管理器 dir=${dirPath} fileUri=${uri} public=${isPublic}`);
     if (!isPublic) {
       this.openFolderViewFallback(file, dirPath);
       return;
@@ -1261,15 +1303,70 @@ export struct FileListView {
         Text(`链接：${this.sourceUrlOf(this.detailsFile!).length > 0 ? maskUrlPassword(this.sourceUrlOf(this.detailsFile!)) : '（无原始下载链接）'}`)
           .fontSize(14).fontColor(Theme.muted()).maxLines(3).textOverflow({ overflow: TextOverflow.Ellipsis })
       }.alignItems(HorizontalAlign.Start).width('100%')
-      Row() {
+      Row({ space: 12 }) {
         // r751：「复制路径」换「复制链接」，且仅有原始链接时出现
         if (this.sourceUrlOf(this.detailsFile!).length > 0) {
-          Button('复制链接').border({ width: 1, color: Theme.controlBorder() }).padding({ left: 18, right: 18 }).height(48).borderRadius(24).fontSize(15)
+          Button('复制链接').layoutWeight(1).border({ width: 1, color: Theme.controlBorder() }).padding({ left: 18, right: 18 }).height(48).borderRadius(24).fontSize(15)
             /* r819 内容区假挂载删，统一玻璃回落 */.backgroundColor(Theme.dialogBtnBg()) /* r821 弹窗按钮白底 */.fontColor('#007AFF')
             .onClick(() => {
               this.copyLink(this.detailsFile!);
               this.detailsController?.close();
             })
+        }
+        // r894：华为官方 SaveButton 安全控件——图片/mp4/mov 显式保存到
+        // 相册，点按临时授权免 WRITE_IMAGEVIDEO。r896 用户定颜色与
+        // 「复制链接」一致（同 dialogBtnBg 半透明白底、蓝字蓝图标、
+        // 同描边圆角字号）且两钮等宽 layoutWeight(1)；官方安全控件
+        // 通用属性支持 backgroundColor/fontColor/iconColor/border。
+        // 深色 dialogBtnBg alpha 仅 8% 低于系统强制不透明阈值 0x1a
+        // （会被改成纯白实底），故深色底抬到 12% 白、字图改浅蓝
+        // #66B2FF 保对比防授权校验判字图与背景相近；浅色与复制
+        // 链接逐项同值。仍清晰可见不遮挡。
+        if (this.detailsFile!.kind === FileKind.PHOTO ||
+          this.detailsFile!.ext === 'mp4' || this.detailsFile!.ext === 'mov') {
+          // SaveButtonAttribute 无 layoutWeight，外层 Row 等宽、内钮撑满
+          Row() {
+          SaveButton({
+            icon: SaveIconStyle.FULL_FILLED,
+            text: SaveDescription.SAVE,
+            buttonType: ButtonType.Capsule
+          })
+            .width('100%')
+            .height(48)
+            .fontSize(15)
+            .fontColor(Theme.isDark() ? '#66B2FF' : '#007AFF')
+            .iconColor(Theme.isDark() ? '#66B2FF' : '#007AFF')
+            .backgroundColor(Theme.isDark() ? 'rgba(255,255,255,0.12)' : Theme.dialogBtnBg())
+            .borderWidth(1)
+            .borderColor(Theme.controlBorder())
+            .borderStyle(BorderStyle.Solid)
+            .borderRadius(24)
+            .onClick((_event: ClickEvent, result: SaveButtonOnClickResult) => {
+              if (result !== SaveButtonOnClickResult.SUCCESS) {
+                logWarn(`[r894] savebutton authorization result=${result}`);
+                if (result !== SaveButtonOnClickResult.CANCELED_BY_USER) {
+                  promptAction.showToast({ message: '保存授权失败' });
+                }
+                return;
+              }
+              const file: ListedFile = this.detailsFile!;
+              const ctx: common.UIAbilityContext =
+                getContext(this) as common.UIAbilityContext;
+              MediaHelper.saveExplicitToGallery(ctx, file.path, file.name)
+                .then((uri: string) => {
+                  if (uri === 'exists') {
+                    promptAction.showToast({ message: '已在相册中' });
+                  } else if (uri.length > 0) {
+                    promptAction.showToast({ message: '已保存到相册' });
+                    this.detailsController?.close();
+                  } else {
+                    promptAction.showToast({ message: '保存到相册失败' });
+                  }
+                }).catch(() => {
+                  promptAction.showToast({ message: '保存到相册失败' });
+                });
+            })
+          }.layoutWeight(1).height(48)
         }
         // r290：「关闭」已按用户要求删除（与「取消」同属关闭类），关弹窗走点外侧/侧滑（autoCancel: true）
       }.width('100%').justifyContent(FlexAlign.SpaceAround)
@@ -1382,7 +1479,7 @@ export struct FileListView {
         .backgroundColor(Color.Transparent).borderRadius(0).border({ width: { bottom: 0.5 }, color: 'rgba(128,128,128,0.18)' }).onClick(() => {
           this.menuController?.close();
           this.multiSelect = true;
-          this.toggleSelect(this.menuFile!.path);
+          if (!this.isSelected(this.menuFile!.path)) { this.toggleSelect(this.menuFile!.path); } // r894 长按进多选只加不反选
         })
             Button('详细信息').width('100%').height(42).fontSize(16).fontColor(Theme.text())
         .backgroundColor(Color.Transparent).borderRadius(0).border({ width: { bottom: 0.5 }, color: 'rgba(128,128,128,0.18)' }).onClick(() => {
@@ -1645,11 +1742,12 @@ export struct FileListView {
     if (target.length === 0) {
       return;
     }
+    this.confirmController?.close();
     this.pendingDeletePaths = target;
     this.pendingDeleteBatch = paths === undefined;
+    const gen: number = ++this.pendingDeleteGen;
     const n: number = target.length;
     const label: string = MediaHelper.deleteTypeLabel(target);
-    this.confirmController?.close();
     this.confirmController = new CustomDialogController({
       builder: GlassDialog({
         showCancel: false, // 内容自带取消+删除行
@@ -1657,8 +1755,10 @@ export struct FileListView {
           this.deleteSelectedConfirmContent(n, label);
         },
         onDismiss: () => {
-          this.pendingDeletePaths = [];
-          this.pendingDeleteBatch = false;
+          if (gen === this.pendingDeleteGen) {
+            this.pendingDeletePaths = [];
+            this.pendingDeleteBatch = false;
+          }
         }
       }),
       alignment: DialogAlignment.Center,
@@ -1687,41 +1787,85 @@ export struct FileListView {
    * 单文件删不动多选态。
    */
   private async deleteSelected(paths: string[], batch: boolean): Promise<void> {
-    if (paths.length === 0) {
+    if (paths.length === 0 || this.deleteInFlight) {
       return;
     }
+    this.deleteInFlight = true;
+    // r894：确认即乐观摘行+退多选（照首页），失败/保留项收尾恢复；
+    // 删除期间 in-flight 守卫防重复操作并发第二轮
+    const pathSet: Set<string> = new Set<string>(paths);
+    const removedSnapshot: ListedFile[] = this.files.filter((f: ListedFile) => pathSet.has(f.path));
+    this.files = this.files.filter((f: ListedFile) => !pathSet.has(f.path));
+    if (batch) {
+      this.multiSelect = false;
+    }
+    this.syncFilterSegmentTexts();
+    this.publishFilterCounts();
     // r618：先删相册副本，未删掉（弹窗取消等）的路径整条保留（文件+任务
     // 记录都不删），保证相册与软件内状态一致；其余照常删除。
+    // r894：照首页先查「相册同步删除」开关，关时不删相册副本
     let galleryFailed: string[] = [];
-    try {
-      const res = await MediaHelper.deleteGalleryCopies(paths,
-        getContext(this) as common.UIAbilityContext);
-      galleryFailed = res.failedPaths;
-    } catch (e) {
-      galleryFailed = paths.slice();
+    const ctx: common.UIAbilityContext = getContext(this) as common.UIAbilityContext;
+    if (MediaHelper.getGallerySyncDeleteEnabled(ctx)) {
+      // r946：相册映射按任务 filePath 建键，展示公共副本时只传展示路径
+      // 查不到映射会漏删相册且无提示；展开为任务全部已知路径再删，
+      // 失败路径映射回展示路径整条保留
+      const expanded: string[] = [];
+      const ownerOf: Map<string, string> = new Map<string, string>();
+      for (const p of paths) {
+        for (const kp of this.knownPathsForDelete(p)) {
+          if (!ownerOf.has(kp)) {
+            ownerOf.set(kp, p);
+            expanded.push(kp);
+          }
+        }
+      }
+      try {
+        const res = await MediaHelper.deleteGalleryCopies(expanded, ctx);
+        const failedSet: Set<string> = new Set<string>();
+        for (const fp of res.failedPaths) {
+          failedSet.add(ownerOf.get(fp) ?? fp);
+        }
+        galleryFailed = Array.from(failedSet);
+        if (expanded.length > paths.length) {
+          logInfo(`[r946] 文件页相册删除展开路径 ${paths.length}->${expanded.length} failed=${galleryFailed.length}`);
+        }
+      } catch (e) {
+        galleryFailed = paths.slice();
+      }
     }
     const deletable: string[] = paths.filter((p: string) => galleryFailed.indexOf(p) < 0);
     let deleted: number = 0;
     const deletedPaths: string[] = []; // r831 已删路径（乐观摘行+缓存作废用）
     let failed: number = 0;
     let skipped: number = 0;
+    const failedPaths: string[] = [];
+    const skippedPaths: string[] = [];
     for (const p of deletable) {
-      const f: ListedFile | undefined = this.files.find((x: ListedFile) => x.path === p);
+      const f: ListedFile | undefined = removedSnapshot.find((x: ListedFile) => x.path === p);
       if (!f) {
         skipped++;
+        skippedPaths.push(p);
         continue;
       }
       const file: ListedFile = f;
       // r367：任务匹配按完整路径（文件名不是身份键，见旧注）——命中走
       // 引擎 deleteTask（删记录 + 删磁盘文件 + emitRemoved 同步首页）
-      const task = this.engine.getAllTasks().find((t) => t.filePath === file.path);
+      const task = this.taskForDeletePath(file.path); // r946 含产物记录匹配
       if (task) {
         try {
-          await this.engine.deleteTask(task.id);
-          deleted++;
-          deletedPaths.push(p);
+          const residual: string = await this.engine.deleteTask(task.id);
+          if (residual.length > 0) {
+            failed++;
+            failedPaths.push(p);
+            logWarn(`文件页删除残留 path=${p}: ${residual}`);
+          } else {
+            deleted++;
+            deletedPaths.push(p);
+          }
         } catch (e) {
           failed++;
+          failedPaths.push(p);
           logWarn(`文件页删除任务失败 path=${p}: ${(e as Error).message || ''}`);
         }
       } else {
@@ -1751,6 +1895,7 @@ export struct FileListView {
               logInfo(`文件页移回收站时目标已不存在，按已删除处理 path=${p}`);
             } else {
               failed++;
+              failedPaths.push(p);
               logWarn(`文件页移回收站失败 path=${p}: ${msg}`);
             }
           }
@@ -1770,16 +1915,32 @@ export struct FileListView {
       this.syncFilterSegmentTexts();
       this.publishFilterCounts();
     }
-    if (batch) {
-      this.clearSelection();
-      this.multiSelect = false;
-    } else {
-      // 单文件删：若它也在选中集里，一并摘掉
-      this.selectedPaths = this.selectedPaths.filter((p: string) => paths.indexOf(p) < 0);
-      this.allSelected = this.isAllSelected();
-      this.publishMsBarCounts();
+    // r894：保留项（相册未删/删除失败）恢复行与选中可重试；skipped
+    // 算已处理摘除，不卡空多选。用户已新选时不覆盖其选中集
+    const keptPaths: string[] = galleryFailed.concat(failedPaths);
+    const keptSet: Set<string> = new Set<string>(keptPaths);
+    const restoreRows: ListedFile[] = removedSnapshot.filter((f: ListedFile) =>
+      keptSet.has(f.path) && !this.files.some((x: ListedFile) => x.path === f.path));
+    if (restoreRows.length > 0) {
+      this.files = restoreRows.concat(this.files);
     }
-    await this.refresh(true); // r831 删除后强制真扫，不吃缓存
+    const processedSet: Set<string> = new Set<string>(deletedPaths.concat(skippedPaths));
+    this.selectedPaths = this.selectedPaths.filter((p: string) => !processedSet.has(p));
+    if (batch && keptPaths.length > 0 && !this.multiSelect &&
+      this.selectedPaths.filter((p: string) => !keptSet.has(p)).length === 0) {
+      this.selectedPaths = keptPaths.slice();
+      this.multiSelect = true;
+    }
+    if (batch && this.selectedPaths.length === 0) {
+      this.multiSelect = false;
+    }
+    this.allSelected = this.isAllSelected();
+    this.publishMsBarCounts();
+    try {
+      await this.refresh(true); // r831 删除后强制真扫，不吃缓存
+    } finally {
+      this.deleteInFlight = false;
+    }
     let message: string = `已删除 ${deleted} 个文件`;
     if (failed > 0) {
       message += `，${failed} 个失败`;
@@ -2067,6 +2228,11 @@ export struct FileListView {
       .width(64) // r832 收回右缘勾选列（推翻 r804 整行刷选）：主体/尾部下滑归原生滚动，照系统文件管理分区
       .height('100%')
       .backgroundColor(Color.Transparent)
+      .onTouch((event: TouchEvent) => {
+        if (event.type === TouchType.Down && event.touches.length > 0) {
+          this.dragSelTouchDownY = event.touches[0].windowY;
+        }
+      })
       .priorityGesture(
         GestureGroup(GestureMode.Exclusive,
           TapGesture({ count: 1 })

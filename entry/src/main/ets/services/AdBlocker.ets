@@ -69,6 +69,25 @@ const BUILTIN_ALLOW_DOMAINS: string[] = [
   'static.microsoft', 'substrate.office.com', 'ecs.office.com'
 ];
 
+/**
+ * r943 登录/验证码域放行集：订阅规则（EasyPrivacy/AdGuard/Fanboy 等）
+ * 常把极验等验证码域当追踪拦掉，B站登录弹窗在 www 页内跨域请求
+ * passport 二维码/验证码接口也被误杀——表现为扫码“接口请求失败”、
+ * 二次校验验证码空白。这些域只承载登录与人机验证，拦了代价是
+ * 登不进去，整域放行（passport 只放子域本身，不放 bilibili.com
+ * 全域，data.bilibili.com 等埋点照拦）。
+ */
+const LOGIN_ALLOW_DOMAINS: string[] = [
+  'passport.bilibili.com', 'api.bilibili.com', 'account.bilibili.com',
+  'geetest.com', 'geetest.cn',
+  'hcaptcha.com', 'recaptcha.net', 'captcha.qq.com',
+  'turing.captcha.qcloud.com'
+];
+const LOGIN_ALLOW_SET: Set<string> = new Set<string>();
+for (const d of LOGIN_ALLOW_DOMAINS) {
+  LOGIN_ALLOW_SET.add(d);
+}
+
 /** 微软家族域（OneDrive/SharePoint/登录）：弹窗跨域放行与拦截豁免的判定集 */
 const MICROSOFT_FAMILY_DOMAINS: string[] = [
   '1drv.ms', 'onedrive.com', 'onedrive.live.com', '1drv.com',
@@ -104,6 +123,10 @@ export class AdBlocker {
   /** r197：uBlock 风格过滤引擎（原版 AdBlock 三引擎的等价实现：订阅+手动+临时走同一个引擎查） */
   private engine: FilterEngine = new FilterEngine();
   private engineBuilt: boolean = false;
+  // r941 判定缓存：桌面页同址埋点反复请求，每次跑 20 万规则匹配堵主线程
+  private decisionCache: Map<string, FilterMatch | null> = new Map<string, FilterMatch | null>();
+  /** r942：慢 match 计数（>5ms 采样记日志，首条 + 每 50 条一条） */
+  private slowMatchCount: number = 0;
   /** 引擎重建代次：分片构建/指纹/缓存加载的迟到结果按代次丢弃 */
   private buildVersion: number = 0;
   private filesDir: string = '';
@@ -120,6 +143,8 @@ export class AdBlocker {
   private saveTail: Promise<void> = Promise.resolve();
   /** 编译缓存格式版本（FilterEngineSnapshot 行格式变更时递增） */
   private static readonly CACHE_VERSION: number = 2;
+  /** r943 登录放行日志去重（每 host 只记一条，防二维码轮询刷屏） */
+  private static loginAllowLogged: Set<string> = new Set<string>();
 
   static getInstance(): AdBlocker {
     if (!AdBlocker.instance) {
@@ -147,7 +172,9 @@ export class AdBlocker {
     // Batch 优化第一轮：与 FilterSource 空闲加载（30 秒）错峰到
     // 20 秒——Batch 0 实测两者同刻触发叠加抢主线程出 severe 掉帧；
     // 到点用户正在滑动同样延后 5 秒重试（最多 12 次）。
-    this.armIdleCacheLoad(20000, 0);
+    // r890：不再开机 20 秒空闲加载 24MB 编译缓存——停首页不用浏览器
+    // 也白烧 CPU 发烫。改首次拦截（进浏览器/嗅探宿主请求）时按需
+    // 加载，见 checkRequest；此前开机前 20 秒同样只有内置 91 条。
     logInfo(`AdBlocker 初始化完成，内置规则 ${BUILTIN_BLOCKED_DOMAINS.length} 条，自定义 ${this.customBlockedDomains.length} 条`);
   }
 
@@ -180,6 +207,7 @@ export class AdBlocker {
    * hosts 拦截不进引擎（它是单独的域名集，由 checkRequest 另行查）。
    */
   rebuildEngine(): void {
+    this.decisionCache.clear(); // r941
     const lines: string[] = [];
     for (const d of BUILTIN_BLOCKED_DOMAINS) {
       lines.push(`||${d}^`);
@@ -193,8 +221,10 @@ export class AdBlocker {
     for (const r of FilterSourceStore.getInstance().getManualRules()) {
       lines.push(r);
     }
-    const segments: string[][] = [lines]
-      .concat(FilterSourceStore.getInstance().getEnabledRuleArrays());
+    const segments: string[][] = [lines];
+    for (const arr of FilterSourceStore.getInstance().getEnabledRuleArrays()) {
+      segments.push(arr);
+    }
     let total: number = 0;
     for (const segment of segments) {
       total += segment.length;
@@ -211,13 +241,17 @@ export class AdBlocker {
         }
         this.engine = engine;
         this.engineBuilt = true;
+        // r942：引擎换入即清判定缓存——旧引擎（含内置先行期）的判定
+        // 不得在全量引擎就绪后继续命中
+        this.decisionCache.clear();
         if (total > 10000 && this.pendingFingerprint.length > 0) {
           this.cacheFingerprint = this.pendingFingerprint;
           this.writeEngineCache(engine, this.pendingFingerprint).catch((e: Error) => {
             logWarn(`AdBlocker 编译缓存落盘失败，下次启动重编: ${e.message}`);
           });
         }
-        logInfo(`[启动耗时] AdBlocker 引擎分片重建完成 rules=${engine.ruleCount}` +
+        logInfo(`[r942] AdBlocker 引擎就绪(分片重建) rules=${engine.ruleCount}` +
+          ` generic=${engine.genericCount()} genericNoGram=${engine.genericNoGramCount()}` +
           ` elapsedMs=${Date.now() - startedAt}`);
       }).catch((): void => {
         // 分片构建异常保留旧引擎，下次 rebuild 再试
@@ -518,8 +552,11 @@ export class AdBlocker {
     this.engine = engine;
     this.engineBuilt = true;
     this.cacheFingerprint = fp;
-    logInfo(`[启动耗时] AdBlocker 编译缓存加载完成 rules=${engine.ruleCount} ` +
-      `elapsedMs=${Date.now() - startedAt} fp=${fp}`);
+    // r942：同分片重建路，换入清判定缓存
+    this.decisionCache.clear();
+    logInfo(`[r942] AdBlocker 引擎就绪(编译缓存) rules=${engine.ruleCount}` +
+      ` generic=${engine.genericCount()} genericNoGram=${engine.genericNoGramCount()}` +
+      ` elapsedMs=${Date.now() - startedAt} fp=${fp}`);
   }
 
   private ensureEngine(): void {
@@ -574,6 +611,14 @@ export class AdBlocker {
    * 返回 null = 不拦（放行）。
    */
   checkRequest(requestUrl: string, pageUrl: string, resourceType: ResourceType): FilterMatch | null {
+    // r890：首次真正拦截才按需加载全量规则（编译缓存+规则源），
+    // 两边都有在途/已载守卫，重复调用零成本
+    if (!this.cacheLoadPromise) {
+      this.ensureCacheLoad().catch(() => {});
+      if (!FilterSourceStore.getInstance().isLoaded()) {
+        FilterSourceStore.getInstance().ensureLoaded('first-intercept').catch(() => {});
+      }
+    }
     const settings: SettingsStore = SettingsStore.getInstance();
     // r372 开关普查：本站设置的“广告拦截”三态此前无人消费（这里只看全局开关
     // 与白名单，本站设了关也照拦、全局关着本站设开也不拦）。接上：本站显式关
@@ -617,9 +662,24 @@ export class AdBlocker {
     if (AdBlocker.matchesSet(host, ALLOW_SET)) {
       return null;
     }
+    // r943 登录/验证码放行：请求落到登录/验证码域，或当前页本身就是
+    // 登录页（passport），一律不拦——二维码生成/轮询、验证码图片与
+    // 极验脚本被订阅规则误杀时登录直接失败。放在 hosts/引擎判定与
+    // 判定缓存之前，旧缓存里的拦截判定也不会再命中。
+    if (AdBlocker.matchesSet(host, LOGIN_ALLOW_SET) ||
+      AdBlocker.matchesSet(AdBlocker.hostOf(pageUrl), LOGIN_ALLOW_SET)) {
+      if (!AdBlocker.loginAllowLogged.has(host)) {
+        AdBlocker.loginAllowLogged.add(host);
+        logInfo(`[r944] 登录请求放行 host=${host} url=${requestUrl.substring(0, 120)}`);
+      }
+      return null;
+    }
     // hosts 拦截（单独的域名集，不进引擎）；订阅源未载入时顺手触发加载
-    FilterSourceStore.getInstance().ensureLoaded('intercept').catch((): void => {
-    });
+    // r942：已 loaded 直接短路，不再每请求调 ensureLoaded 分配 Promise
+    if (!FilterSourceStore.getInstance().isLoaded()) {
+      FilterSourceStore.getInstance().ensureLoaded('intercept').catch((): void => {
+      });
+    }
     if (FilterSourceStore.getInstance().isHostBlocked(host)) {
       this.recordBlocked(host);
       return { action: 'block', redirect: '' };
@@ -634,7 +694,42 @@ export class AdBlocker {
       }
       this.ensureCacheLoad().catch((): void => {});
     }
-    const m: FilterMatch | null = this.engine.match(requestUrl, pageUrl, resourceType);
+    // r942：缓存键归一化为 type|pageHost|host+path（去 query/fragment、
+    // 路径小写截 256）——埋点每请求换签名参数，旧键含完整 URL 永远
+    // 不命中、缓存形同虚设。代价：只靠 query 区分的规则同 path 共用
+    // 判定，审计已接受（规则绝大多数按 host/path 命中）。
+    const pathStart: number = lowerUrl.indexOf('/', lowerUrl.indexOf('://') + 3);
+    let normPath: string = pathStart >= 0 ? lowerUrl.substring(pathStart) : '/';
+    const qAt: number = normPath.indexOf('?');
+    if (qAt >= 0) {
+      normPath = normPath.substring(0, qAt);
+    }
+    const hashAt: number = normPath.indexOf('#');
+    if (hashAt >= 0) {
+      normPath = normPath.substring(0, hashAt);
+    }
+    if (normPath.length > 256) {
+      normPath = normPath.substring(0, 256);
+    }
+    const cacheKey: string = resourceType + '|' + AdBlocker.hostOf(pageUrl) +
+      '|' + host + normPath;
+    let m: FilterMatch | null | undefined = this.decisionCache.get(cacheKey);
+    if (m === undefined) {
+      const matchStart: number = Date.now();
+      m = this.engine.match(requestUrl, pageUrl, resourceType);
+      const matchMs: number = Date.now() - matchStart;
+      if (matchMs > 5) {
+        this.slowMatchCount++;
+        if (this.slowMatchCount === 1 || this.slowMatchCount % 50 === 0) {
+          logWarn(`[r942] match慢 ${matchMs}ms host=${host} type=${resourceType}` +
+            ` candidates=${this.engine.lastMatchCandidates}` +
+            ` rules=${this.engine.ruleCount} generic=${this.engine.genericCount()}` +
+            ` slowTotal=${this.slowMatchCount}`);
+        }
+      }
+      if (this.decisionCache.size >= 1024) { this.decisionCache.clear(); }
+      this.decisionCache.set(cacheKey, m);
+    }
     if (m) {
       if (m.action === 'block' || m.action === 'redirect') {
         this.recordBlocked(host);

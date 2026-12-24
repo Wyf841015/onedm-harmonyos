@@ -19,6 +19,7 @@ import fs from '@ohos.file.fs';
 import statfs from '@ohos.file.statvfs';
 import { DownloadTaskInfo } from '../models/DownloadTask';
 import { logInfo, logWarn } from '../utils/Logger';
+import { yieldToFrame } from '../utils/YieldFrame';
 
 /** 临时根目录名（filesDir 下，沙箱持久区——cacheDir 可能被系统清，续传暂存不能放那） */
 const TEMP_ROOT_NAME: string = 'download-temp';
@@ -40,6 +41,25 @@ export class TempDirs {
   private static rootDir: string = '';
   /** cacheDir（历史 single_<taskId>.tmp 残留清理用） */
   private static cacheDir: string = '';
+  /** r942：legacyDir（多为公共 Download 目录，文件成千上万）列举缓存：
+   * 启动清扫逐任务 cleanupTaskTemp 原先每任务全目录 listFileSync 一遍，
+   * 同目录 15 秒内只列一次；删掉的名字同步从缓存剔除防重复 unlink。
+   * 历史平铺残留不会新产生，TTL 内漏看新文件无影响。 */
+  private static legacyListDir: string = '';
+  private static legacyListAt: number = 0;
+  private static legacyListNames: string[] = [];
+
+  private static legacyNames(dir: string): string[] {
+    const now: number = Date.now();
+    if (TempDirs.legacyListDir === dir && now - TempDirs.legacyListAt < 15000) {
+      return TempDirs.legacyListNames;
+    }
+    const names: string[] = fs.listFileSync(dir);
+    TempDirs.legacyListDir = dir;
+    TempDirs.legacyListAt = now;
+    TempDirs.legacyListNames = names;
+    return names;
+  }
 
   /** 引擎初始化时注入沙箱目录（与 BrowserGateHosts.init 同点位） */
   static init(filesDir: string, cacheDir: string): void {
@@ -125,9 +145,11 @@ export class TempDirs {
         removed += TempDirs.removeTree(`${legacyDir}/.onedm-temp/${kind}/${task.id}`, task.filePath);
       }
       // ③ 历史平铺残留：前缀+taskId 精确匹配（含 .tmp.aria2 伴随）
+      // r942：目录列举走 15 秒缓存（legacyNames），同目录批量清扫只列一次
       try {
-        const names: string[] = fs.listFileSync(legacyDir);
-        for (const name of names) {
+        const names: string[] = TempDirs.legacyNames(legacyDir);
+        for (let i: number = names.length - 1; i >= 0; i--) {
+          const name: string = names[i];
           if (!TempDirs.isLegacyTempName(name, task.id)) {
             continue;
           }
@@ -137,6 +159,7 @@ export class TempDirs {
           }
           try {
             fs.unlinkSync(path);
+            names.splice(i, 1);
             removed++;
           } catch (e) {
             // 单文件删不掉（句柄占用等）不阻断其余清理
@@ -199,12 +222,20 @@ export class TempDirs {
    * knownIds 由引擎在执行时刻现取（任务表+在跑集合），新任务不会误伤；
    * 逐项 try/catch，单目录失败不阻断其余。返回清掉的文件数。
    */
-  static sweepOrphanTempDirs(knownIds: Set<string>): number {
+  static async sweepOrphanTempDirs(knownIds: Set<string>): Promise<number> {
+    const startedAt: number = Date.now();
+    // r942 诊断：清扫开始/结束都打日志（旧口径无孤儿时全程静默，
+    // APP_FREEZE 时无法判断卡没卡在清扫里）
+    logInfo(`[r942] 僵尸临时目录清扫开始 known=${knownIds.size}`);
     let removed: number = 0;
     let orphanDirs: number = 0;
     if (TempDirs.rootDir.length === 0) {
+      logInfo('[r942] 僵尸临时目录清扫结束：rootDir 未注入，跳过');
       return 0;
     }
+    // 先收集孤儿目录清单，再逐个分片删除（每目录/每 6ms 让出一帧，
+    // 强杀遗留成千分片文件时不再一口气同步删完堵主线程）
+    const orphans: string[] = [];
     for (const kind of ['video', 'image', 'audio', 'file']) {
       const kindDir: string = `${TempDirs.rootDir}/${kind}`;
       let names: string[] = [];
@@ -225,12 +256,55 @@ export class TempDirs {
         } catch (e) {
           continue;
         }
-        orphanDirs++;
-        removed += TempDirs.removeTree(path, '');
+        orphans.push(path);
       }
     }
-    if (orphanDirs > 0) {
-      logInfo(`僵尸临时目录清扫：删 ${orphanDirs} 个无主目录，清掉 ${removed} 个文件`);
+    for (const path of orphans) {
+      orphanDirs++;
+      removed += await TempDirs.removeTreeChunked(path, '');
+      await yieldToFrame();
+    }
+    logInfo(`[r942] 僵尸临时目录清扫结束：删 ${orphanDirs} 个无主目录，` +
+      `清掉 ${removed} 个文件，elapsedMs=${Date.now() - startedAt}`);
+    return removed;
+  }
+
+  /** r942：removeTree 的分片版（清扫专用）——递归删除，每约 6ms
+   * 让出一帧；语义与同步版一致（逐项 try/catch、protectPath 永不删） */
+  private static async removeTreeChunked(dir: string, protectPath: string): Promise<number> {
+    let removed: number = 0;
+    let names: string[] = [];
+    try {
+      names = fs.listFileSync(dir);
+    } catch (e) {
+      return 0; // 目录不存在是常态
+    }
+    let sliceStart: number = Date.now();
+    for (const name of names) {
+      const path: string = `${dir}/${name}`;
+      if (path === protectPath) {
+        continue;
+      }
+      try {
+        const st: fs.Stat = fs.statSync(path);
+        if (st.isDirectory()) {
+          removed += await TempDirs.removeTreeChunked(path, protectPath);
+        } else {
+          fs.unlinkSync(path);
+          removed++;
+        }
+      } catch (e) {
+        logWarn(`临时文件删除失败（不阻断其余清理）: ${name}`);
+      }
+      if (Date.now() - sliceStart >= 6) {
+        await yieldToFrame();
+        sliceStart = Date.now();
+      }
+    }
+    try {
+      fs.rmdirSync(dir);
+    } catch (e) {
+      // 非空（有文件删不掉）或已不存在，下次清理再试
     }
     return removed;
   }

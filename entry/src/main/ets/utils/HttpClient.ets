@@ -78,6 +78,12 @@ export interface StreamToFileOptions {
   onRequestDone?: (request: http.HttpRequest) => void;
 }
 
+/** r882：fetchRange 在途请求登记钩子（暂停/取消/切网时上层 destroy 秒断）。 */
+export interface FetchRangeHooks {
+  onRequestReady?: (request: http.HttpRequest) => void;
+  onRequestDone?: (request: http.HttpRequest) => void;
+}
+
 /**
  * r519：WebView 不可用错误的统一构造——按应用真实前后台状态决定标记：
  * 真后台 → WEBVIEW_UNAVAILABLE（原口径：引擎暂停、回前台自动续传）；
@@ -341,6 +347,7 @@ export class HttpClient {
       if (site) {
         stripIdentifying = site.removeIdentifyingHeaders === true;
         siteDnt = site.doNotTrack === true;
+        if (site.doNotTrack === false) { headers['DNT'] = '0'; } // r938 本站关压全局
       }
     } catch (e) {
       // 忽略，按默认发
@@ -466,7 +473,8 @@ export class HttpClient {
       if (SettingsStore.getInstance().dataSaver) {
         out['Save-Data'] = 'on';
       }
-      if (SettingsStore.getInstance().doNotTrack) {
+      if (out['DNT'] === '0') { out['DNT'] = ''; }
+      else if (SettingsStore.getInstance().doNotTrack && out['DNT'] === undefined) {
         out['DNT'] = '1';
       }
     } catch (e) {
@@ -804,6 +812,8 @@ export class HttpClient {
     const appendFrom: number = liveStream ? (options?.appendFrom ?? 0) : 0;
     const stripFlvHeader: boolean = liveStream && options?.stripFlvHeader === true;
     let livePrefixChecked: boolean = false;
+    let liveFirstChunkLogged: boolean = false;
+    let liveWatchdog: number = -1;
     let fd: number = -1;
     let decided: boolean = false;
     let appendMode: boolean = false;
@@ -814,6 +824,10 @@ export class HttpClient {
     let stopReason: 'pause' | 'cancel' | null = null;
     let received: number = 0;
     let total: number = -1;
+    // r936：total 是否来自响应头声明（200 的 Content-Length / 206 的
+    // Content-Range 总量）。声明值是完成核对的权威口径，dataReceiveProgress
+    // 的估算 totalSize 不得把它顶大（顶大后正常下完也会误判短读）。
+    let declaredTotal: boolean = false;
     let responseCode: number = -1;
     let streamErrorMessage: string = '';
     let rangeInvalid: boolean = false;
@@ -1214,6 +1228,7 @@ export class HttpClient {
             rangeEnd = end;
             if (rangeTotal > 0) {
               total = rangeTotal;
+              declaredTotal = true;
             }
             if (resumeFrom > 0) {
               logInfo(`Range 试探: 206 合法，从 ${resumeFrom} 字节追加续传`);
@@ -1229,6 +1244,17 @@ export class HttpClient {
           }
         } else if (status === 200) {
           rangeEnd = -1;
+          // r936：200 的 Content-Length 就是整文件总大小，必须纳入完成
+          // 核对。此前只在续传回 200 时记 resumeContentLength、从不写
+          // total，progress 回调又不报 totalSize 时 total 恒 -1，服务器
+          // 提前断流（干净关闭）会被当下完报成功。identity 编码已在
+          // 上方把关，CL 与落盘字节同口径。
+          const declaredLength: number = /^\d+$/.test(contentLengthText)
+            ? Number(contentLengthText) : -1;
+          if (declaredLength > 0 && Number.isSafeInteger(declaredLength)) {
+            total = declaredLength;
+            declaredTotal = true;
+          }
           if (resumeFrom > 0) {
             waitingResume200 = true;
             verifyResume200(false);
@@ -1283,6 +1309,10 @@ export class HttpClient {
         if (redirectPending || chunk.byteLength === 0) {
           return;
         }
+        if (liveStream && !liveFirstChunkLogged) {
+          liveFirstChunkLogged = true;
+          logInfo(`[r932] 直播流首包到达 bytes=${chunk.byteLength}`);
+        }
         if (!decided) {
           pendingChunks.push(chunk);
           pendingBytes += chunk.byteLength;
@@ -1329,7 +1359,8 @@ export class HttpClient {
     };
 
     const progressHandler = (info: http.DataReceiveProgressInfo): void => {
-      if (info.totalSize > 0) {
+      // r936：已有响应头声明总量时，进度估算不得再顶大 total
+      if (!declaredTotal && info.totalSize > 0) {
         const reported: number = (appendMode ? resumeFrom : 0) + info.totalSize;
         if (reported > total) {
           total = reported;
@@ -1370,6 +1401,26 @@ export class HttpClient {
         if (ifRange.length > 0) {
           headers['If-Range'] = ifRange;
         }
+      }
+      if (liveStream) {
+        // r932 停录看门狗：直播流无数据时 dataReceive 不触发，暂停/删除
+        // 原先要等 readTimeout（60s）才停；每 500ms 查 shouldStop 立即断流
+        liveWatchdog = setInterval((): void => {
+          if (stopReason !== null) {
+            return;
+          }
+          let decision: StreamStopDecision = 'continue';
+          try {
+            decision = shouldStop();
+          } catch (e) {
+            return;
+          }
+          if (decision !== 'continue') {
+            stopReason = decision;
+            logInfo(`[r932] 直播停录看门狗触发 decision=${decision}`);
+            try { request.destroy(); } catch (e) { /* 忽略 */ }
+          }
+        }, 500);
       }
       responseCode = await request.requestInStream(url, {
         method: http.RequestMethod.GET,
@@ -1444,14 +1495,26 @@ export class HttpClient {
         throw new Error(`${ERR_STREAM_CANCELED}: 用户取消`);
       }
       // 审查 811：结束核对已写与声明区间/总大小，不满不报成功
+      // r936：核对本响应声明——Content-Range 区间终点、Content-Length
+      // 总量（progress 总量兜底）；不一致（尤其已写更小）判短读失败，
+      // 半成品保留由上层 Range 续传/自动重试。总大小全未知（chunked
+      // 且无声明）不误杀；直播段 liveStream 不进核对。
       if (!liveStream && rangeEnd >= 0 && received !== rangeEnd + 1) {
+        logWarn(`[r936] 大小不一致 downloaded=${received} total=${rangeEnd + 1} ` +
+          `判失败重试（流式区间未写满）`);
         throw new Error(`${ERR_SHORT_READ}: 流式下载区间未写满（已写 ${received}，` +
           `区间终点 ${rangeEnd}）`);
       }
-      if (!liveStream && total >= 0 && received !== total) {
+      if (!liveStream && total > 0 && received !== total) {
+        logWarn(`[r936] 大小不一致 downloaded=${received} total=${total} ` +
+          `判失败重试（流式 Content-Length 核对）`);
         throw new Error(`${ERR_SHORT_READ}: 流式下载大小不符（已写 ${received}，` +
           `总大小 ${total}）`);
       }
+      // 调用方已知总大小 expectedTotal 与已写不一致不在此硬抛：动态
+      // 内容（r432）要由引擎层复探判定接受/判失败，这里只认本响应
+      // 自己的声明（区间终点/Content-Length），声明与正文对不上才是
+      // 无可辩驳的截断。
       HttpClient.clearRateLimitStreak(url);
       return { written: received, total: total, responseCode: responseCode };
     } catch (e) {
@@ -1500,6 +1563,10 @@ export class HttpClient {
       }
       throw HttpClient.normalizeError(e as Object);
     } finally {
+      if (liveWatchdog >= 0) {
+        clearInterval(liveWatchdog);
+        liveWatchdog = -1;
+      }
       queueAbandoned = true;
       HttpClient.activeStreams = Math.max(0, HttpClient.activeStreams - 1);
       if (!draining && queuedBytes > 0) {
@@ -1535,12 +1602,14 @@ export class HttpClient {
   static async fetchRange(url: string, from: number, to: number,
     extraHeaders?: Record<string, string>,
     onProgress?: (received: number, total: number) => void,
-    ifRange?: string, expectedTotal: number = -1): Promise<ArrayBuffer> {
+    ifRange?: string, expectedTotal: number = -1,
+    hooks?: FetchRangeHooks): Promise<ArrayBuffer> {
     const expected: number = to - from + 1;
     if (expected <= 0) {
       throw new Error(`${ERR_SHORT_READ}: 分段区间非法 ${from}-${to}`);
     }
     const request: http.HttpRequest = http.createHttp();
+    if (hooks && hooks.onRequestReady) { hooks.onRequestReady(request); }
     const t: Timeouts = HttpClient.timeouts();
     const chunks: Array<ArrayBuffer> = [];
     let received: number = 0;
@@ -1745,6 +1814,7 @@ export class HttpClient {
       try { request.off('dataReceive', dataHandler); } catch (e) { /* 忽略 */ }
       try { request.off('dataReceiveProgress', progressHandler); } catch (e) { /* 忽略 */ }
       try { request.destroy(); } catch (e) { /* 忽略 */ }
+      if (hooks && hooks.onRequestDone) { hooks.onRequestDone(request); }
     }
   }
 
@@ -1828,7 +1898,7 @@ export class HttpClient {
     forGrab: boolean = false): Promise<ProbeResult> {
     const request: http.HttpRequest = http.createHttp();
     const t: Timeouts = HttpClient.timeouts();
-    const timeout: number = forGrab ? Math.min(t.connect, 5000) : t.connect;
+    const timeout: number = forGrab ? Math.min(t.connect, 3000) : t.connect;
     try {
       const headers: Record<string, string> =
         HttpClient.mergeHeaders(HttpClient.defaultHeaders, extraHeaders);
@@ -1919,7 +1989,7 @@ export class HttpClient {
     forGrab: boolean = false): Promise<ProbeResult> {
     const request: http.HttpRequest = createHttpSafe();
     const t: Timeouts = HttpClient.timeouts();
-    const timeout: number = forGrab ? Math.min(t.connect, 5000) : t.connect;
+    const timeout: number = forGrab ? Math.min(t.connect, 3000) : t.connect;
     let respHeaders: Record<string, string> = {};
     let decided: boolean = false;
     let destroyed: boolean = false;

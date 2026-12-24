@@ -208,6 +208,7 @@ import { taskpool } from '@kit.ArkTS';
 import { sniffBodyToFile, SniffBodyResult } from './SniffBodyWorker';
 import { encodeCp1252Block, unescapeJsonString } from './SniffBodyCodec';
 import { BrowserGateHosts } from './BrowserGateHosts';
+import { CdpFetcher } from './CdpFetcher';
 
 /** 旁听需要的分片信息（HlsDownloader 从解析好的清单里给） */
 export interface PassiveSegmentInfo {
@@ -538,7 +539,6 @@ class SniffSession {
 }
 
 export class CdpPassiveSniffer {
-  private static readonly PORT: number = 9222;
   private static readonly CMD_TIMEOUT_MS: number = 15000;
   /** r606：CDP 命令超时分级——evaluate 是探针/心跳，6 秒未回即宿主
    * 繁忙或页面卡死，等满 15 秒只堵扫掠与心跳；getResponseBody 传
@@ -1920,25 +1920,32 @@ export class CdpPassiveSniffer {
   }
 
   private static async listTargets(): Promise<CdpTargetInfo[]> {
+    if (CdpFetcher.cdpEndpointDown()) {
+      throw new Error('CDP端点熔断中 timeout');
+    }
     const request: http.HttpRequest = http.createHttp();
     // r538 诊断（只记日志、不改连接行为）：与 CdpFetcher.listTargets 同口径——
     // 失败时记阶段/耗时/错误码，区分端点不应答与后续 WS 阶段失败。
     const startedAt: number = Date.now();
     try {
       const response: http.HttpResponse = await request.request(
-        `http://127.0.0.1:${CdpPassiveSniffer.PORT}/json`, {
+        `http://127.0.0.1:${CdpFetcher.cdpPort()}/json`, {
           method: http.RequestMethod.GET,
           expectDataType: http.HttpDataType.STRING,
-          connectTimeout: 5000,
-          readTimeout: 5000
+          connectTimeout: 1500,
+          readTimeout: 1500
         });
       if (response.responseCode !== 200) {
         throw new Error(`HTTP ${response.responseCode}`);
       }
-      return CdpPassiveSniffer.parseTargets(response.result as string);
+      const targets: CdpTargetInfo[] =
+        CdpPassiveSniffer.parseTargets(response.result as string);
+      CdpFetcher.noteCdpSuccess();
+      return targets;
     } catch (e) {
       const be: BusinessError = e as BusinessError;
       logWarn(`旁听诊断：listTargets 失败（用时 ${Date.now() - startedAt}ms，错误码 ${be.code}，${redactLogText(be.message)}）`);
+      CdpFetcher.noteCdpFailure();
       throw new Error(be.message);
     } finally {
       request.destroy();

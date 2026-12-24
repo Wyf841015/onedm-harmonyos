@@ -14,6 +14,7 @@ import { MediaHelper } from '../services/MediaHelper';
 import { PublicDownloadDir } from '../services/PublicDownloadDir';
 import { NavStore } from '../services/NavStore';
 import { PageScrollers } from '../services/PageScrollers';
+import { UiActivity } from '../utils/UiActivity';
 
 /** r288 A6：HdsNavigation 目标页（原生标题栏给标题，返回走导航栈），不再是 @Entry 路由页 */
 /** r537：列表只渲染最近这么多条——缓冲有 800 条，整表渲染 + 每 1.5 秒
@@ -33,18 +34,32 @@ export struct Logs {
   @State exportPath: string = '';
   @State exporting: boolean = false;
   @StorageProp('topInsetVp') topInsetVp: number = 48;
+  /** r892：回前台信号——后台停掉的自动刷新靠它重启 */
+  @StorageProp('appForegroundTick') @Watch('onAppForegroundTick') appForegroundTick: number = 0;
   private timerId: number = -1;
+  /** r884：进页 450ms 扩容延时句柄，离页清理防死组件回调 */
+  private expandTimerId: number = -1;
   /** r537：用户正在滚动/按住列表时暂停自动刷新（停稳后由 onScrollStop /
    * 触摸抬手补刷一次），免得刷新重排和手指抢同一帧 */
   private listScrolling: boolean = false;
   private listTouching: boolean = false;
+  /** r884：上次已渲染的日志指纹（最新条 seq + 总数 + 渲染上限）——
+   * refresh 无变化时直接返回，不整表替换数组。旧口径每 1.5 秒无条件
+   * 赋值新数组触发整页重排，onScrollStop 又无条件 refresh，重排引发
+   * 停稳事件再刷新成空转循环，停在日志页就卡死发烫（真机实证） */
+  private lastHeadSeq: number = -2147483648;
+  private lastTotal: number = -1;
+  private lastRenderCap: number = -1;
+  /** r884：滚动/按住期间被跳过的刷新，停稳/抬手时只补这一次 */
+  private refreshPending: boolean = false;
 
   aboutToAppear(): void {
     // 崩溃记录也在这一份日志里（EntryAbility.onCreate 已把历史崩溃倒进缓冲；
     // 这里再兜一次，防止某些启动路径没走 onCreate）
     CrashRecorder.loadIntoMemory();
     this.refresh();
-    setTimeout(() => {
+    this.expandTimerId = setTimeout(() => {
+      this.expandTimerId = -1;
       this.renderCap = LOG_RENDER_CAP;
       this.refresh();
     }, 450);
@@ -57,11 +72,28 @@ export struct Logs {
 
   aboutToDisappear(): void {
     this.stopTimer();
+    if (this.expandTimerId >= 0) {
+      clearTimeout(this.expandTimerId);
+      this.expandTimerId = -1;
+    }
+  }
+
+  private onAppForegroundTick(): void {
+    this.refresh();
+    if (this.autoRefresh) {
+      this.startTimer();
+    }
   }
 
   private startTimer(): void {
     this.stopTimer();
     this.timerId = setInterval(() => {
+      // r892：切后台停表（此前停在日志页挂后台每 1.5 秒唤醒），
+      // 回前台经 appForegroundTick 重启并补刷一次
+      if (!UiActivity.isForeground()) {
+        this.stopTimer();
+        return;
+      }
       this.refresh();
     }, 1500);
   }
@@ -76,10 +108,22 @@ export struct Logs {
   private refresh(force: boolean = false): void {
     // r537：滚动/按住期间不刷新（定时器路径）；按钮等显式动作传 force
     if (!force && (this.listScrolling || this.listTouching)) {
+      this.refreshPending = true;
       return;
     }
+    this.refreshPending = false;
     // r249：取满缓冲（默认 800 条，以前只取 400 条，导出的文件也被卡在 400 条）
     const list: LogEntry[] = getRecentLogs();
+    // r884：指纹未变（无新日志、总数与渲染上限都没变）不赋值——
+    // 避免整表替换引发重排→onScrollStop→再刷新的空转循环
+    const headSeq: number = list.length > 0 ? list[list.length - 1].seq : -2147483647;
+    if (headSeq === this.lastHeadSeq && list.length === this.lastTotal &&
+      this.renderCap === this.lastRenderCap) {
+      return;
+    }
+    this.lastHeadSeq = headSeq;
+    this.lastTotal = list.length;
+    this.lastRenderCap = this.renderCap;
     this.totalCount = list.length;
     // 新的在最上面，方便一眼看到刚发生的事；r537：渲染只留最近一段
     this.logs = list.slice().reverse().slice(0, this.renderCap);
@@ -328,14 +372,20 @@ export struct Logs {
         })
         .onScrollStop(() => {
           this.listScrolling = false;
-          this.refresh();
+          // r884：只补滚动期间被跳过的刷新，无待补不刷——无条件 refresh
+          // 会与重排互相触发成空转循环
+          if (this.refreshPending && !this.listTouching) {
+            this.refresh();
+          }
         })
         .onTouch((event: TouchEvent) => {
           if (event.type === TouchType.Down) {
             this.listTouching = true;
           } else if (event.type === TouchType.Up || event.type === TouchType.Cancel) {
             this.listTouching = false;
-            this.refresh();
+            if (this.refreshPending && !this.listScrolling) {
+              this.refresh();
+            }
           }
         })
       }

@@ -87,6 +87,8 @@ export class DownloadTaskInfo {
   transcodeError: string = '';
   /** 转码进度（0-99，-1 = 没在转码）；运行时字段，不落库 */
   transcodeProgress: number = -1;
+  /** r925：抖音观测 traceId（派发层写入，运行时字段不落库；重启续下为空，纯日志零行为） */
+  traceId: string = '';
   /** 是否为 HLS（m3u8）任务 */
   isM3u8: boolean = false;
   /** r587：是否为 DASH（MPD）任务。运行时字段不落库——重启后按 URL 后缀/清单正文再判定 */
@@ -247,6 +249,7 @@ export class DownloadTaskInfo {
     c.errorMessage = this.errorMessage;
     c.transcodeError = this.transcodeError;
     c.transcodeProgress = this.transcodeProgress;
+    c.traceId = this.traceId;
     c.isM3u8 = this.isM3u8;
     // r751（审查表 DownloadTask:215 ✅）：clone 补齐 isMpd
     c.isMpd = this.isMpd;

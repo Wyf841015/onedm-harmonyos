@@ -251,7 +251,7 @@ export struct TextViewer {
         Text(this.fileName).fontSize(16).fontWeight(FontWeight.Bold).fontColor(Theme.text()).layoutWeight(1).maxLines(1)
         Button('另存为').border({ width: 1, color: Theme.controlBorder() }).padding({ left: 18, right: 18 }).onClick(() => {
           this.saveAsHtml();
-        })/* r819 内容区假挂载删，统一玻璃回落 */.backgroundColor(Theme.glass()).fontColor(Theme.text()).backgroundEffect(Theme.glassEffect())}.padding({ left: 16, right: 16, top: 12, bottom: 12 }).width('100%')
+        })/* r819 内容区假挂载删，统一玻璃回落 */.backgroundColor(Theme.glass()).fontColor(Theme.text()).backgroundEffect(Theme.glassEffect())}.padding({ left: 16, right: 16, top: 56, bottom: 12 }).width('100%')
 
       // 搜索 + 匹配计数 + 上一个/下一个
       Row({ space: 8 }) {

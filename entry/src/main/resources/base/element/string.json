@@ -23,6 +23,10 @@
     {
       "name": "perm_gallery_reason",
       "value": "用于把下载好的视频保存到相册"
+    },
+    {
+      "name": "perm_pasteboard_reason",
+      "value": "用于识别复制的下载链接并提示下载"
     }
   ]
 }

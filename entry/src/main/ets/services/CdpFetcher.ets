@@ -88,12 +88,51 @@ interface PlaylistCaptureWaiter {
 }
 
 export class CdpFetcher {
-  /** DevTools 服务端口（0–1024 禁用，9222 是惯用端口）。 */
-  private static readonly PORT: number = 9222;
+  /** r883 按华为手册排查：端口被占用/无权限时调试开不起来。9222 为惯用
+   * 端口最易撞，失败连败 3 次自动轮换到冷门端口重注册再探，全轮完才熔断。 */
+  private static readonly PORTS: number[] = [9222, 19222, 28888];
+  private static portIndex: number = 0;
+  static cdpPort(): number {
+    return CdpFetcher.PORTS[CdpFetcher.portIndex];
+  }
+  private static endpointEverOk: boolean = false;
   /** r600：单次 CDP 拉取超时 90s→20s 快速降级（挂起补片不再死等） */
   private static readonly TIMEOUT_MS: number = 12000; // r606：20s→12s，宿主繁忙时早降级 fetch（11:03 实证 CDP 级白等 20s 后 fetch 秒回）
   private static readonly CMD_TIMEOUT_MS: number = 15000;
   private static debuggingEnabled: boolean = false;
+  /** r882：CDP 端点熔断——release/自签包 setWebDebuggingAccess 不抛错但
+   * 9222 端点不起（疑非 debuggable 限制），listTargets 每次 1.5s 超时刷日志。
+   * 连败 3 次熔断 5 分钟快速短路，期满半开探一次并重注册调试访问。 */
+  private static endpointFailStreak: number = 0;
+  private static endpointDownUntil: number = 0;
+  static cdpEndpointDown(): boolean {
+    return Date.now() < CdpFetcher.endpointDownUntil;
+  }
+  static noteCdpSuccess(): void {
+    if (!CdpFetcher.endpointEverOk) {
+      CdpFetcher.endpointEverOk = true;
+      logInfo(`[r883] CDP 端点应答，端口 ${CdpFetcher.cdpPort()} 可用`);
+    }
+    CdpFetcher.endpointFailStreak = 0;
+    CdpFetcher.endpointDownUntil = 0;
+  }
+  static noteCdpFailure(): void {
+    CdpFetcher.endpointFailStreak++;
+    if (CdpFetcher.endpointFailStreak >= 3 &&
+      !CdpFetcher.cdpEndpointDown()) {
+      if (CdpFetcher.portIndex < CdpFetcher.PORTS.length - 1) {
+        const oldPort: number = CdpFetcher.cdpPort();
+        CdpFetcher.portIndex++;
+        CdpFetcher.endpointFailStreak = 0;
+        logWarn(`[r883] CDP 端口 ${oldPort} 连败 3 次，轮换到 ${CdpFetcher.cdpPort()} 重注册再探`);
+        CdpFetcher.reenableDebugging('端口轮换');
+      } else {
+        CdpFetcher.endpointDownUntil = Date.now() + 5 * 60 * 1000;
+        CdpFetcher.portIndex = 0;
+        logWarn('[r883] CDP 三个端口全连败，熔断 5 分钟走兜底，期满从 9222 重探');
+      }
+    }
+  }
   private static ws: webSocket.WebSocket | null = null;
   private static wsConnected: boolean = false;
   /** r519：当前这条 WS 连的是宿主页（true）还是浏览器页（false）——两种目标
@@ -123,12 +162,23 @@ export class CdpFetcher {
     if (CdpFetcher.debuggingEnabled) {
       return;
     }
+    CdpFetcher.reenableDebugging('启动');
+  }
+
+  /** r883：按手册时机重开——手册示例在 Web 组件 aboutToAppear 里开启，
+   * 且 Web 加载网页后才有目标。启动时开一次，宿主 Web 挂载后再开一次
+   * （端点已应答过则不重开，免打断已连 WS）。异常记错误码+信息。 */
+  static reenableDebugging(reason: string): void {
+    if (CdpFetcher.endpointEverOk && reason !== '端口轮换') {
+      return;
+    }
     try {
-      webview.WebviewController.setWebDebuggingAccess(true, CdpFetcher.PORT);
+      webview.WebviewController.setWebDebuggingAccess(true, CdpFetcher.cdpPort());
       CdpFetcher.debuggingEnabled = true;
-      logInfo(`CDP 调试已开启（端口 ${CdpFetcher.PORT}）`);
+      logInfo(`CDP 调试已开启（端口 ${CdpFetcher.cdpPort()}，时机=${reason}）`);
     } catch (e) {
-      logWarn(`CDP 开启调试失败: ${(e as Error).message}`);
+      const be: BusinessError = e as BusinessError;
+      logWarn(`CDP 开启调试失败（时机=${reason}，端口=${CdpFetcher.cdpPort()}，错误码=${be.code}，${be.message}）`);
     }
   }
 
@@ -733,6 +783,15 @@ export class CdpFetcher {
 
   /** GET /json 列出 DevTools 目标（页面）。 */
   private static async listTargets(): Promise<CdpTarget[]> {
+    if (CdpFetcher.cdpEndpointDown()) {
+      throw new Error('CDP端点熔断中 timeout');
+    }
+    if (CdpFetcher.endpointFailStreak >= 3) {
+      // 半开：熔断期满重注册调试访问再探（端点可能需 Web 创建后重开）
+      try {
+        CdpFetcher.reenableDebugging('熔断期满半开');
+      } catch (e) { /* 忽略，探活结果为准 */ }
+    }
     const request: http.HttpRequest = http.createHttp();
     // r538 诊断（只记日志、不改连接行为）：r537pre 真机出现整轮 CDP 在
     // listTargets 这步超时（端点不应答），而连接路径代码与 406 逐字一致、
@@ -741,19 +800,22 @@ export class CdpFetcher {
     const startedAt: number = Date.now();
     try {
       const response: http.HttpResponse = await request.request(
-        `http://127.0.0.1:${CdpFetcher.PORT}/json`, {
+        `http://127.0.0.1:${CdpFetcher.cdpPort()}/json`, {
           method: http.RequestMethod.GET,
           expectDataType: http.HttpDataType.STRING,
-          connectTimeout: 5000,
-          readTimeout: 5000
+          connectTimeout: 1500,
+          readTimeout: 1500
         });
       if (response.responseCode !== 200) {
         throw new Error(`HTTP ${response.responseCode}`);
       }
-      return CdpFetcher.parseTargets(response.result as string);
+      const targets: CdpTarget[] = CdpFetcher.parseTargets(response.result as string);
+      CdpFetcher.noteCdpSuccess();
+      return targets;
     } catch (e) {
       const be: BusinessError = e as BusinessError;
       logWarn(`CDP 诊断：listTargets 失败（用时 ${Date.now() - startedAt}ms，错误码 ${be.code}，${be.message}）`);
+      CdpFetcher.noteCdpFailure();
       throw new Error(be.message);
     } finally {
       request.destroy();
@@ -768,7 +830,7 @@ export class CdpFetcher {
    */
   static selfCheckDelayed(): void {
     setTimeout(() => {
-      CdpFetcher.selfCheckOnce(1, 3);
+      CdpFetcher.selfCheckOnce(1, 9);
     }, 4000);
   }
 
@@ -782,7 +844,7 @@ export class CdpFetcher {
       .catch((e: Error) => {
         const elapsed: number = Date.now() - startedAt;
         if (attempt < maxAttempt) {
-          const delay: number = attempt === 1 ? 2000 : 4000;
+          const delay: number = attempt % 3 === 0 ? 1000 : 2000;
           logWarn(`CDP 自检：第 ${attempt}/${maxAttempt} 次不应答（用时 ${elapsed}ms），${delay}ms 后重试`);
           setTimeout(() => {
             CdpFetcher.selfCheckOnce(attempt + 1, maxAttempt);

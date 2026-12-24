@@ -13,7 +13,7 @@ import taskpool from '@ohos.taskpool';
 import { AdBlocker } from './AdBlocker';
 import { parseNetworkFilter, extractCosmeticSelectors } from './FilterEngine';
 import {
-  ParsedFilterSource, FilterSourceParseResult, parseFilterSourcesText
+  ParsedFilterSource, FilterSourceParseResult
 } from './FilterSourceCodec';
 import { parseFilterSourcesTask } from './FilterSourceWorker';
 import { yieldToFrame } from '../utils/YieldFrame';
@@ -69,6 +69,11 @@ export class FilterSourceStore {
   /** 空闲加载到点时在后台：挂起标记，回前台由 resumeIdleLoad 重新排程 */
   private idlePendingBackground: boolean = false;
   private sources: FilterSource[] = [];
+  /** r942：TaskPool 解析失败标记——本次会话订阅源不可用（只用内置/
+   * 手动/hosts），save 时绝不写 sources 键覆盖盘上存量 */
+  private sourcesParseFailed: boolean = false;
+  /** r942：化妆品选择器缓存（上限 500），源变更时失效，免每页全表扫 */
+  private cosmeticCache: string[] | null = null;
   /** r751：domains 可由 rules 派生的源 url 集，落盘时省存 domains */
   private slimUrls: Set<string> = new Set<string>();
   /** 用户自维护的 hosts 拦截域名 */
@@ -99,8 +104,9 @@ export class FilterSourceStore {
     if (this.loaded || this.initPromise || this.idleTimer >= 0) {
       return;
     }
-    this.armIdleLoad(30000, 0);
-    logInfo('[启动耗时] FilterSource 懒加载已排空闲30秒（启动期只用内置91条）');
+    // r890：不再开机 30 秒空闲解析 12.5MB 规则源（停首页白烧发烫）；
+    // 首次拦截/进规则页 ensureLoaded 按需加载，语义不变
+    logInfo('[启动耗时] FilterSource 懒加载待首次拦截（启动期只用内置91条）');
   }
 
   private armIdleLoad(delayMs: number, deferCount: number): void {
@@ -136,7 +142,13 @@ export class FilterSourceStore {
     this.armIdleLoad(4000, 0);
   }
 
-  /** r751：确保已加载（并发共用同一任务；无 context 时直接返回） */
+  /** r942：是否已加载完成（拦截热路径短路用，免每请求调 ensureLoaded） */
+  isLoaded(): boolean {
+    return this.loaded;
+  }
+
+  /** r751：确保已加载（并发共用同一任务；无 context 时直接返回）。
+   * r942：已 loaded 首行短路（原有口径保留）。 */
   ensureLoaded(reason: string): Promise<void> {
     if (this.loaded) {
       return Promise.resolve();
@@ -199,7 +211,10 @@ export class FilterSourceStore {
         }
       }
       const part: string[] = text.substring(start, end).split('\n');
-      out = out.concat(part);
+      // r942：concat 每片整表拷贝（20 万条时 O(n²)），改逐项 push
+      for (const item of part) {
+        out.push(item);
+      }
       start = end < text.length ? end + 1 : end;
       if (start < text.length) {
         await yieldToFrame();
@@ -233,18 +248,25 @@ export class FilterSourceStore {
       const sourcesMissing: boolean = sourceText === '__missing__' && !(await prefs.has('sources'));
       let sources: FilterSource[] = [];
       if (!sourcesMissing) {
-        let parsed: FilterSourceParseResult;
+        let parsed: FilterSourceParseResult | null = null;
         try {
           const res: object = await taskpool.execute(
             new taskpool.Task(parseFilterSourcesTask, sourceText as string));
           parsed = res as FilterSourceParseResult;
         } catch (e) {
-          logWarn(`FilterSource worker 解析异常，回落主线程: ${(e as Error).message}`);
-          parsed = parseFilterSourcesText(sourceText as string);
+          // r942：TaskPool 失败绝不回落主线程同步解析（存量 sources
+          // 可达 12.5MB，主线程整表 JSON.parse+校验就是 APP_FREEZE）。
+          // 本次会话订阅源按空处理，只用内置/手动/hosts；盘上存量
+          // 不动（save 跳过 sources 键），下次启动再试 worker。
+          logWarn(`[r942] FilterSource worker 解析异常，不回落主线程` +
+            `（sourcesBytes=${(sourceText as string).length}），` +
+            `本次只用内置/手动/hosts: ${(e as Error).message}`);
+          this.sourcesParseFailed = true;
         }
-        if (!parsed.ok) {
+        if (parsed !== null && !parsed.ok) {
           throw new Error(parsed.err);
         }
+        if (parsed !== null) {
         // Batch 优化第一轮：worker 结果回传（20 万条规则字符串跨线程
         // 反序列化）刚占完主线程，先让出一帧再做映射/提交/引擎重建，
         // 避免几段同步活连成一帧长卡。
@@ -260,15 +282,21 @@ export class FilterSourceStore {
           f.ruleCount = x.ruleCount;
           f.rules = await FilterSourceStore.splitJoinedChunked(x.rulesText);
           f.cosmetic = await FilterSourceStore.splitJoinedChunked(x.cosmeticText);
-          f.domains = await FilterSourceStore.splitJoinedChunked(x.domainsText);
+          // r942：domains 可由 rules 派生的源不物化 domains 数组
+          // （数万条字符串白占内存+拆分耗时；enabledDomains 需要时
+          // 现场从 rules 派生，save 本就省存）。不可派生的照常拆。
+          f.domains = x.domainsDerivable ? [] :
+            await FilterSourceStore.splitJoinedChunked(x.domainsText);
           sources.push(f);
+        }
         }
       }
       const manualRules: Set<string> = new Set<string>(
         FilterSourceStore.checkStrings(JSON.parse(manualText as string) as Array<string | null>));
       const hostsBlocked: Set<string> = new Set<string>(
         FilterSourceStore.checkStrings(JSON.parse(hostsText as string) as Array<string | null>));
-      if ((!seeded || sourcesMissing) && sources.length === 0) {
+      // r942：解析失败会话不补种写盘（会覆盖盘上存量 sources）
+      if ((!seeded || sourcesMissing) && sources.length === 0 && !this.sourcesParseFailed) {
         // 首次使用：写入内置种子源（只记订阅，不立即拉取，点“更新全部规则源”时拉）。
         // 593修复第3批C：sources 与 seeded 必须同批落盘——旧口径只写
         // seeded，重启后预置源全丢且不再初始化；sources 键缺失的存量
@@ -280,6 +308,7 @@ export class FilterSourceStore {
       }
       // r692子任务C C-H14、C-H15、C-H16：补种落盘成功后一次性提交，失败保留原状态。
       this.sources = sources;
+      this.cosmeticCache = null;
       this.manualRules = manualRules;
       this.hostsBlocked = hostsBlocked;
       this.prefs = prefs;
@@ -313,7 +342,13 @@ export class FilterSourceStore {
       o.cosmetic = x.cosmetic;
       return o;
     });
-    await this.prefs.put('sources', JSON.stringify(slim));
+    this.cosmeticCache = null;
+    if (!this.sourcesParseFailed) {
+      await this.prefs.put('sources', JSON.stringify(slim));
+    } else {
+      // r942：worker 解析失败会话，sources 键保持盘上原样
+      logWarn('[r942] FilterSource save 跳过 sources 键（解析失败会话，保护存量）');
+    }
     await this.prefs.put('manual_rules', JSON.stringify(Array.from(this.manualRules)));
     await this.prefs.put('hosts_blocked', JSON.stringify(Array.from(this.hostsBlocked)));
     await this.prefs.flush();
@@ -326,8 +361,19 @@ export class FilterSourceStore {
       if (!s.enabled) {
         continue;
       }
-      for (const d of s.domains) {
-        out.add(d);
+      if (s.domains.length > 0) {
+        for (const d of s.domains) {
+          out.add(d);
+        }
+      } else {
+        // r942：domains 未物化（可派生源）时现场从 rules 派生，
+        // 只在真有人查时才付这笔钱，加载期不物化
+        for (const r of s.rules) {
+          const d: string = FilterSourceStore.ruleToDomain(r);
+          if (d.length > 0) {
+            out.add(d.toLowerCase());
+          }
+        }
       }
     }
     return out;
@@ -507,8 +553,14 @@ export class FilterSourceStore {
     return out;
   }
 
-  /** r197：全部已启用源的化妆品 ## 选择器（去重，上限 5000 条防注入过长） */
+  /** r197：全部已启用源的化妆品 ## 选择器（去重）。
+   * r942：上限 5000→500（5000 条选择器的 <style> 让每页样式重算
+   * 爆炸，是 APP_FREEZE 大头）；结果缓存，源变更（load/save）失效，
+   * 每页注入不再全表扫描去重。 */
   getEnabledCosmeticSelectors(): string[] {
+    if (this.cosmeticCache !== null) {
+      return this.cosmeticCache.slice();
+    }
     const out: string[] = [];
     const seen: Set<string> = new Set<string>();
     for (const s of this.sources) {
@@ -519,13 +571,15 @@ export class FilterSourceStore {
         if (!seen.has(sel)) {
           seen.add(sel);
           out.push(sel);
-          if (out.length >= 5000) {
-            return out;
+          if (out.length >= 500) {
+            this.cosmeticCache = out;
+            return out.slice();
           }
         }
       }
     }
-    return out;
+    this.cosmeticCache = out;
+    return out.slice();
   }
 
   /** r197：某域名是否被 hosts 拦截（只查 hosts，不查规则源域名——规则源走过滤引擎） */

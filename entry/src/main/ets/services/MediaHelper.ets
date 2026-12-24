@@ -949,6 +949,77 @@ export class MediaHelper {
     }
   }
 
+  /**
+   * r894：SaveButton 安全控件点按后的显式保存到相册（华为官方
+   * 《使用保存控件》：点按临时授权媒体库写入，API 20+ 授权 1 分钟，
+   * 须在授权窗内调 createAsset；免 WRITE_IMAGEVIDEO 受限权限）。
+   * 与自动登记不同：这是用户显式点按保存，故不走公共 Download
+   * 「成品只一份」跳过门；但已有有效相册副本时不重复建，返回
+   * 'exists'。成功返回资产 URI，失败/不支持返回 ''。
+   * 调用方必须只在 SaveButtonOnClickResult.SUCCESS 后调本方法。
+   */
+  static async saveExplicitToGallery(context: common.UIAbilityContext,
+    filePath: string, fileName: string): Promise<string> {
+    MediaHelper.stashGalleryContext(context);
+    const dot: number = fileName.lastIndexOf('.');
+    if (dot <= 0) {
+      return '';
+    }
+    const extRaw: string = fileName.substring(dot + 1).toLowerCase();
+    const IMAGE_EXTS: Array<string> = ['jpg', 'jpeg', 'png', 'webp', 'gif', 'avif', 'bmp'];
+    const isImage: boolean = IMAGE_EXTS.includes(extRaw);
+    const isVideo: boolean = extRaw === 'mp4' || extRaw === 'mov';
+    if (!isImage && !isVideo) {
+      logWarn(`[r894] savebutton unsupported ext=${extRaw}: ${fileName}`);
+      return '';
+    }
+    let exists: boolean = false;
+    try {
+      exists = fs.accessSync(filePath);
+    } catch (e) {
+      exists = false;
+    }
+    if (!exists) {
+      logWarn(`[r894] savebutton source missing: ${fileName}`);
+      return '';
+    }
+    if (MediaHelper.validGalleryUri(filePath).length > 0) {
+      logInfo(`[r894] savebutton already in gallery: ${fileName}`);
+      return 'exists';
+    }
+    const ext: string = extRaw === 'jpeg' ? 'jpg' : extRaw;
+    let assetUri: string = '';
+    try {
+      const helper: photoAccessHelper.PhotoAccessHelper =
+        photoAccessHelper.getPhotoAccessHelper(context);
+      const rawTitle: string = fileName.substring(0, dot);
+      let title: string = rawTitle.replace(/[.\\/\\\\:*?"'`<>|{}\[\]]/g, '_');
+      if (title.trim().length === 0) {
+        title = isImage ? '图片' : '视频';
+      }
+      // 授权窗内立即 createAsset（写入过程不受授权时限约束）
+      assetUri = await helper.createAsset(
+        isImage ? photoAccessHelper.PhotoType.IMAGE : photoAccessHelper.PhotoType.VIDEO,
+        ext, { title: title });
+      const written: number =
+        await MediaHelper.writeFileToUri(filePath, assetUri, context.filesDir);
+      if (written < 0) {
+        logWarn(`[r894] savebutton write failed: ${fileName}`);
+        await MediaHelper.deleteGalleryAssetQuiet(context, assetUri);
+        return '';
+      }
+      MediaHelper.recordGalleryCopy(context, filePath, assetUri);
+      logInfo(`[r894] savebutton saved to gallery: ${fileName}（${written} 字节）`);
+      return assetUri;
+    } catch (e) {
+      logWarn(`[r894] savebutton save failed: ${(e as Error).message}`);
+      if (assetUri.length > 0) {
+        await MediaHelper.deleteGalleryAssetQuiet(context, assetUri);
+      }
+      return '';
+    }
+  }
+
   /** 删一个残缺相册资产（best-effort） */
   private static async deleteGalleryAssetQuiet(context: common.UIAbilityContext,
     assetUri: string): Promise<void> {

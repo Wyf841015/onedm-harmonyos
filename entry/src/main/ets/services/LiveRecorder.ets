@@ -17,6 +17,8 @@
  */
 import fs from '@ohos.file.fs';
 import { DouyuLive, DouyuRateCandidate } from './DouyuLive';
+import { DouyinLive, DouyinLiveInfo, DouyinLiveRate } from './DouyinLive';
+import { HuyaLive, HuyaLiveInfo, HuyaLiveRate } from './HuyaLive';
 import { ERR_STREAM_PAUSED, HttpClient, RawHttpResponse, StreamStopDecision } from '../utils/HttpClient';
 import { writeFully } from '../utils/FsIo';
 import { logInfo, logWarn } from '../utils/Logger';
@@ -72,22 +74,39 @@ export class LiveRecorder {
 
   /**
    * 是否直播来源：斗鱼/虎牙房间页 referer，或斗鱼 CDN 直链
-   * （文件名带「斗鱼直播」标注时也认）。
+   * （文件名带「斗鱼直播」标注时也认）；r931 加抖音直播——
+   * referer 为 reflow 页 / live.douyin.com，或文件名带「抖音直播」
+   * 且直链为 douyincdn .flv（服务器/本地候选同口径）。
    */
   static isLiveSource(task: LiveRecordTask): boolean {
-    if (new RegExp('^https?://(?:m|www)\\.douyu\\.com/\\d+', 'i').test(task.referer)) {
+    // r933：房间号口径与解析侧一致（裸域/www/m 都认）
+    if (DouyuLive.roomIdOf(task.referer).length > 0) {
       return true;
     }
     if (new RegExp('douyucdn|livehwc4\\.com', 'i').test(task.url) &&
       task.fileName.includes('斗鱼直播')) {
       return true;
     }
-    return new RegExp('^https?://(?:m|www)\\.huya\\.com/\\d+', 'i').test(task.referer);
+    if (DouyinLive.roomIdOf(task.referer).length > 0) {
+      return true;
+    }
+    if (task.fileName.includes('抖音直播') &&
+      new RegExp('douyincdn', 'i').test(task.url) &&
+      new RegExp('\\.flv(\\?|#|$)', 'i').test(task.url)) {
+      return true;
+    }
+    if (HuyaLive.roomIdOf(task.referer).length > 0) {
+      return true;
+    }
+    // r933：文件名带「虎牙直播」且虎牙 CDN .flv 也认（同抖音口径）
+    return task.fileName.includes('虎牙直播') &&
+      LiveRecorder.isHuyaCdnUrl(task.url) &&
+      new RegExp('\\.flv(\\?|#|$)', 'i').test(task.url);
   }
 
   /** referer 是否虎牙房间页。 */
   static isHuyaRoom(task: LiveRecordTask): boolean {
-    return new RegExp('^https?://(?:m|www)\\.huya\\.com/\\d+', 'i').test(task.referer);
+    return HuyaLive.roomIdOf(task.referer).length > 0;
   }
 
   /** URL host 是否虎牙自有域名（huya.com / huyacdn.com 及子域）。 */
@@ -137,6 +156,17 @@ export class LiveRecorder {
       raw['User-Agent'] = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) ' +
         'AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0 Safari/537.36';
     }
+    // r931：抖音直播录制 Referer 用 reflow 页（候选头里是主站
+    // Referer，直播 CDN 按房间页认来源更稳）
+    const dyRoomId: string = DouyinLive.roomIdOf(task.referer);
+    if (dyRoomId.length > 0) {
+      raw['Referer'] = DouyinLive.reflowUrl(dyRoomId);
+    }
+    // r933：虎牙录制 Referer 用房间页（anti-code 按房间页认来源）
+    const hyRoomId: string = HuyaLive.roomIdOf(task.referer);
+    if (hyRoomId.length > 0) {
+      raw['Referer'] = HuyaLive.roomUrl(hyRoomId);
+    }
     const out: Record<string, string> = {};
     for (const key of Object.keys(raw)) {
       const lower: string = key.toLowerCase();
@@ -176,6 +206,69 @@ export class LiveRecorder {
       logWarn(`斗鱼直链刷新失败，保留原链: ${(e as Error).message}`);
       return false;
     }
+  }
+
+  /**
+   * r931：刷新抖音直播直链（开录前/断流重连前）：从 referer 抠
+   * room_id 调 reflow/info，按文件名档位名匹配同档、匹配不到用
+   * 最高档。返回 'ok' 已刷新 / 'ended' 直播已结束（调用方收尾
+   * 保留成品）/ 'fail' 刷新失败保留原链（非抖音任务也走 fail）。
+   */
+  static async refreshDouyinUrl(task: LiveRecordTask): Promise<string> {
+    const roomId: string = DouyinLive.roomIdOf(task.referer);
+    if (roomId.length === 0) {
+      return 'fail';
+    }
+    const info: DouyinLiveInfo = await DouyinLive.fetchInfo(roomId, task.referer);
+    if (info.ended) {
+      logInfo(`抖音直播已结束 room=${roomId}，收尾保留成品`);
+      return 'ended';
+    }
+    if (info.error.length > 0 || info.rates.length === 0) {
+      logWarn(`抖音直链刷新失败，保留原链: ${info.error}`);
+      return 'fail';
+    }
+    let pick: DouyinLiveRate = info.rates[0];
+    for (const rate of info.rates) {
+      if (task.fileName.includes(rate.rateName)) {
+        pick = rate;
+        break;
+      }
+    }
+    task.url = pick.url;
+    logInfo(`抖音直链已刷新 room=${roomId} 档位=${pick.rateName}`);
+    return 'ok';
+  }
+
+  /**
+   * r933：刷新虎牙直播直链（开录前/断流重连前）：anti-code 有时效，
+   * 从 referer 抠房间号调 profileRoom，按文件名档位名匹配同档、
+   * 匹配不到用最高档。返回 'ok'/'ended'/'fail'，口径同抖音。
+   */
+  static async refreshHuyaUrl(task: LiveRecordTask): Promise<string> {
+    const roomId: string = HuyaLive.roomIdOf(task.referer);
+    if (roomId.length === 0) {
+      return 'fail';
+    }
+    const info: HuyaLiveInfo = await HuyaLive.fetchInfo(roomId);
+    if (info.ended) {
+      logInfo(`虎牙直播已结束 room=${roomId}，收尾保留成品`);
+      return 'ended';
+    }
+    if (info.error.length > 0 || info.rates.length === 0) {
+      logWarn(`虎牙直链刷新失败，保留原链: ${info.error}`);
+      return 'fail';
+    }
+    let pick: HuyaLiveRate = info.rates[0];
+    for (const rate of info.rates) {
+      if (task.fileName.includes(rate.rateName)) {
+        pick = rate;
+        break;
+      }
+    }
+    task.url = pick.url;
+    logInfo(`虎牙直链已刷新 room=${roomId} 档位=${pick.rateName}`);
+    return 'ok';
   }
 
   /**
@@ -559,6 +652,22 @@ export class LiveRecorder {
     logInfo(`直播判定: FLV 直播录制 ${task.fileName}`);
     try {
       await LiveRecorder.refreshDouyuUrl(task);
+      // r931：抖音开录前先刷新直链（候选直链可能已过期）；
+      // 已下播直接报结束，不拿死链空转重连
+      if (await LiveRecorder.refreshDouyinUrl(task) === 'ended') {
+        throw new Error('抖音直播已结束/未开播');
+      }
+      // r933：虎牙开录前同理刷新（anti-code 时效短，候选链可能已过期）
+      if (await LiveRecorder.refreshHuyaUrl(task) === 'ended') {
+        throw new Error('虎牙直播已结束/未开播');
+      }
+      // r932/r933：直播 FLV 明文直链鸿蒙端拉不到数据（虎牙解析出
+      // 候选但下载 0B 同因），录制前无条件升 https（覆盖服务器
+      // 旧缓存/嗅探候选；斗鱼直链本为 https 不受影响）
+      if (task.url.startsWith('http://')) {
+        task.url = 'https://' + task.url.substring(7);
+        logInfo('[r932] 直播直链升 https');
+      }
       let segment: number = 0;
       let shortStreak: number = 0;
       const backoff: number[] = [1000, 2000, 4000, 8000, 15000];
@@ -571,14 +680,20 @@ export class LiveRecorder {
         const segStartedAt: number = Date.now();
         const segStartBytes: number = task.downloadedSize;
         let reason: string = 'SERVER_EOF';
+        let spdT: number = Date.now();
+        let spdB: number = task.downloadedSize;
         try {
           await HttpClient.streamToFile(task.url, task.filePath,
             LiveRecorder.headers(task),
             (chunkBytes: number, received: number, total: number) => {
               task.downloadedSize = received;
               task.liveRecordedSec = (Date.now() - startedAt) / 1000;
-              task.speed = Math.round(received /
-                Math.max(1, task.liveRecordedSec));
+              const nowMs: number = Date.now();
+              if (nowMs - spdT >= 500) {
+                task.speed = Math.round((received - spdB) * 1000 / (nowMs - spdT));
+                spdT = nowMs;
+                spdB = received;
+              }
               onProgress(task);
             },
             (): StreamStopDecision => {
@@ -587,7 +702,7 @@ export class LiveRecorder {
               }
               return LiveRecorder.stopFlags.has(task.id) ? 'pause' : 'continue';
             },
-            { connect: 15000, read: 60000 },
+            { connect: 15000, read: 86400000 }, // r934 readTimeout整段上限，直播24h
             {
               resumeFrom: 0,
               liveStream: true,
@@ -623,7 +738,7 @@ export class LiveRecorder {
           endReason = reasonText;
           break;
         }
-        const waitMs: number = backoff[Math.min(shortStreak, backoff.length - 1)];
+        const waitMs: number = task.downloadedSize > segStartBytes ? 300 : backoff[Math.min(shortStreak, backoff.length - 1)];
         logInfo(`直播断流重连 ${waitMs}ms 后第 ${segment + 1} 段（短段连 ${shortStreak}/5）`);
         const waitUntil: number = Date.now() + waitMs;
         while (Date.now() < waitUntil && !task.isCanceled &&
@@ -636,6 +751,17 @@ export class LiveRecorder {
         }
         task.downloadedSize = LiveRecorder.truncateToLastCompleteFlvTag(task);
         await LiveRecorder.refreshDouyuUrl(task);
+        // r931：抖音断流刷新同档直链；查到已下播立即收尾保留成品，
+        // 不等连续短段判定
+        if (await LiveRecorder.refreshDouyinUrl(task) === 'ended') {
+          endReason = '主播下播（抖音直播已结束）';
+          break;
+        }
+        // r933：虎牙断流刷新同档直链；查到下播立即收尾保留成品
+        if (await LiveRecorder.refreshHuyaUrl(task) === 'ended') {
+          endReason = '主播下播（虎牙直播已结束）';
+          break;
+        }
       }
     } finally {
       LiveRecorder.recording.delete(task.id);
