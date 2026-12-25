@@ -49,6 +49,7 @@ import { LegacyCookieCleanup } from '../services/LegacyCookieCleanup';
 import { SniffHost } from '../services/SniffHost';
 import { CdpPassiveSniffer } from '../services/CdpPassiveSniffer';
 import { SniffRuleManager } from '../services/SniffRuleManager';
+import { ExternalDownloadItem } from '../services/ExternalDownloadItem';
 import { TaskStatus } from '../models/DownloadTask';
 import { ShareParser } from '../services/ShareParser';
 import { WeixinChannelsShare } from '../services/WeixinChannelsShare';
@@ -72,6 +73,13 @@ export default class EntryAbility extends UIAbility {
    * 时设置还没初始化，只能先存静态字段，onWindowStageCreate 里引擎就绪后再
    * 按智能下载开关分流；热启动（onNewWant）当场分流。 */
   static pendingSharedUrl: string = '';
+  /** tvbox-harmony 批量下载：冷启动暂存的批量请求（url + 可选文件名）与唤起参数 */
+  static pendingExternalItems: ExternalDownloadItem[] = [];
+  static pendingExternalAutoStart: boolean = false;
+  static pendingExternalHeaders: string = '';
+  /** 批量清单等待用户在首页「解析目录」弹窗勾选确认 */
+  static pendingBatchSelection: ExternalDownloadItem[] = [];
+  static pendingBatchSelectionHeaders: string = '';
   static pendingMagnetUrl: string = '';
   /** r921：设置+引擎就绪标记。Share Kit getSharedData 是异步的，冷启动分享
    * 可能在 onWindowStageCreate 分流之后才解析完——就绪前只暂存静态字段等
@@ -84,6 +92,172 @@ export default class EntryAbility extends UIAbility {
     EntryAbility.pendingSharedUrl = url;
     AppStorage.setOrCreate<string>('sharedInUrl', url);
     logInfo(`外部分享链接已暂存，待首页处理: ${redactUrlForLog(url)}`);
+  }
+
+  private static normalizeExternalUrl(raw: string): string {
+    let url: string = raw.trim();
+    if (url.startsWith('1dmdownload://') || url.startsWith('idmdownload://')) {
+      const rest: string = url.substring(url.indexOf('://') + 3);
+      url = rest.startsWith('http://') || rest.startsWith('https://') ? rest : `https://${rest}`;
+    }
+    return url;
+  }
+
+  /** 解析 String[] / JSON 数组 / 换行分隔文本形式的参数 */
+  private static extractStringArray(params: Record<string, Object>, key: string): string[] {
+    const out: string[] = [];
+    const raw: Object | undefined = params[key];
+    if (raw === undefined || raw === null) {
+      return out;
+    }
+    if (Array.isArray(raw)) {
+      const arr: Object[] = raw as Object[];
+      for (let i: number = 0; i < arr.length; i++) {
+        if (typeof arr[i] === 'string') {
+          const text: string = (arr[i] as string).trim();
+          if (text.length > 0) { out.push(text); }
+        }
+      }
+      return out;
+    }
+    if (typeof raw === 'string') {
+      const text: string = (raw as string).trim();
+      if (text.length === 0) { return out; }
+      if (text.startsWith('[')) {
+        try {
+          const parsed: Object[] = JSON.parse(text) as Object[];
+          if (Array.isArray(parsed)) {
+            for (let i: number = 0; i < parsed.length; i++) {
+              if (typeof parsed[i] === 'string') {
+                const item: string = (parsed[i] as string).trim();
+                if (item.length > 0) { out.push(item); }
+              }
+            }
+            return out;
+          }
+        } catch (e) {
+          // 退化为按行拆分
+        }
+      }
+      const parts: string[] = text.split(/\r?\n/);
+      for (let i: number = 0; i < parts.length; i++) {
+        const item: string = parts[i].trim();
+        if (item.length > 0) { out.push(item); }
+      }
+    }
+    return out;
+  }
+
+  private static extractHeadersJson(want: Want): string {
+    try {
+      const params: Record<string, Object> | undefined = want.parameters as Record<string, Object> | undefined;
+      if (!params) { return ''; }
+      const raw: Object | undefined = params['headers_json'];
+      if (raw === undefined || raw === null) { return ''; }
+      if (typeof raw === 'string') {
+        return (raw as string).trim();
+      }
+      if (typeof raw === 'object') {
+        return JSON.stringify(raw);
+      }
+    } catch (e) {
+      // ignore
+    }
+    return '';
+  }
+
+  private static isAutoStartRequested(want: Want): boolean {
+    try {
+      const params: Record<string, Object> | undefined = want.parameters as Record<string, Object> | undefined;
+      if (!params) { return false; }
+      const raw: Object | undefined = params['auto_start'];
+      if (typeof raw === 'boolean') { return raw as boolean; }
+      if (typeof raw === 'string') {
+        const text: string = (raw as string).toLowerCase();
+        return text === 'true' || text === '1';
+      }
+      if (typeof raw === 'number') { return (raw as number) === 1; }
+    } catch (e) {
+      // ignore
+    }
+    return false;
+  }
+
+  /**
+   * 解析外部下载请求：
+   * - 批量：parameters.url_list（string[] / JSON 数组 / 换行文本）+ 可选 url_list_filename[]
+   * - 单条：want.uri 或分享文本 + 可选 extra_filename
+   */
+  private static extractItemsFromWant(want: Want): ExternalDownloadItem[] {
+    const items: ExternalDownloadItem[] = [];
+    const params: Record<string, Object> | undefined = want.parameters as Record<string, Object> | undefined;
+    if (params) {
+      const rawUrls: string[] = EntryAbility.extractStringArray(params, 'url_list');
+      let rawNames: string[] = EntryAbility.extractStringArray(params, 'url_list_filename');
+      if (rawNames.length === 0) {
+        rawNames = EntryAbility.extractStringArray(params, 'url_list_names');
+      }
+      for (let i: number = 0; i < rawUrls.length; i++) {
+        const url: string = EntryAbility.normalizeExternalUrl(rawUrls[i]);
+        if (url.startsWith('http://') || url.startsWith('https://') || url.startsWith('ftp://')) {
+          items.push({ url: url, fileName: i < rawNames.length ? rawNames[i] : '' });
+        }
+      }
+    }
+    if (items.length > 0) {
+      return items;
+    }
+    const singleUrl: string = EntryAbility.extractUrlFromWant(want);
+    if (singleUrl.length > 0) {
+      let fileName: string = '';
+      if (params) {
+        const rawName: Object | undefined = params['extra_filename'];
+        if (typeof rawName === 'string') {
+          fileName = (rawName as string).trim();
+        }
+      }
+      items.push({ url: singleUrl, fileName: fileName });
+    }
+    return items;
+  }
+
+  /** 批量清单：交给首页弹出「解析目录」选择框，确认后才入队 */
+  private static requestBatchSelection(items: ExternalDownloadItem[], headersJson: string): void {
+    EntryAbility.pendingBatchSelection = items;
+    EntryAbility.pendingBatchSelectionHeaders = headersJson;
+    AppStorage.setOrCreate<number>('externalBatchTick', Date.now());
+    logInfo(`收到批量下载清单，等待用户勾选: ${items.length} 条`);
+  }
+
+  /** 批量 / 单条外部下载入队并启动（addTask 逐个探测，startTask 不阻塞后续入队） */
+  static enqueueExternalItems(items: ExternalDownloadItem[], headersJson: string): void {
+    if (items.length === 0) { return; }
+    const engine: DownloadEngine = DownloadEngine.getInstance();
+    const run = async (): Promise<void> => {
+      let ok: number = 0;
+      for (let i: number = 0; i < items.length; i++) {
+        const item: ExternalDownloadItem = items[i];
+        try {
+          const fileName: string | undefined = item.fileName.length > 0 ? item.fileName : undefined;
+          const headers: string | undefined = headersJson.length > 0 ? headersJson : undefined;
+          const task = await engine.addTask(item.url, fileName, undefined, undefined, headers);
+          engine.startTask(task.id).catch((e: Error) => {
+            logError(`外部下载启动失败: ${e.message}`);
+          });
+          ok++;
+        } catch (e) {
+          logError(`外部下载入队失败: ${(e as Error).message}`);
+        }
+      }
+      if (items.length > 1) {
+        promptAction.showToast({ message: `已添加 ${ok}/${items.length} 个下载任务` });
+      } else if (ok > 0) {
+        promptAction.showToast({ message: '已开始下载' });
+      }
+    };
+    run().catch((e: Error) => {
+      logError(`外部下载队列处理失败: ${e.message}`);
+    });
   }
 
   /** r921：分享链接统一分流（智能下载开→直接下载；关→暂存给首页走粘贴
@@ -105,24 +279,33 @@ export default class EntryAbility extends UIAbility {
       OneDriveShare.isShareHost(host);
   }
 
-  private static dispatchSharedUrl(url: string): void {
+  private static dispatchSharedUrl(url: string, fileName?: string,
+    headersJson: string = '', autoStart: boolean = false): void {
     logInfo(`收到外部链接: ${redactUrlForLog(url)}`);
     if (EntryAbility.isPlatformShareUrl(url)) {
       logInfo(`[r963] 平台分享链接转解析 platform=${ShareParser.detectPlatform(url)}`);
       EntryAbility.stashSharedUrl(url);
       return;
     }
-    if (!SettingsStore.getInstance().smartDownload) {
+    if (!autoStart && !SettingsStore.getInstance().smartDownload) {
       EntryAbility.stashSharedUrl(url);
       return;
     }
-    DownloadEngine.getInstance().addTask(url).then((task) => {
-      return DownloadEngine.getInstance().startTask(task.id);
-    }).then(() => {
-      logInfo(`智能下载已开始: ${redactUrlForLog(url)}`);
-    }).catch((e: Error) => {
-      logError(`智能下载失败: ${e.message}`);
-    });
+    const items: ExternalDownloadItem[] = [{ url: url, fileName: fileName ?? '' }];
+    EntryAbility.enqueueExternalItems(items, headersJson);
+  }
+
+  /** 外部下载请求统一分流：多条→首页解析目录勾选；单条→沿用分享分流（保留 r963 平台判定） */
+  private static dispatchExternalItems(items: ExternalDownloadItem[], headersJson: string,
+    autoStart: boolean): void {
+    if (items.length === 0) {
+      return;
+    }
+    if (items.length > 1) {
+      EntryAbility.requestBatchSelection(items, headersJson);
+      return;
+    }
+    EntryAbility.dispatchSharedUrl(items[0].url, items[0].fileName, headersJson, autoStart);
   }
 
   /**
@@ -247,10 +430,13 @@ export default class EntryAbility extends UIAbility {
     // 与引擎都没初始化，先存静态字段，onWindowStageCreate 里再分流（智能下载
     // 开 → 直接下载；关 → 暂存给首页走粘贴入口流）
     const coldSpecial: boolean = EntryAbility.captureSpecialUri(want, true);
-    const coldSharedUrl: string = coldSpecial ? '' : EntryAbility.extractUrlFromWant(want);
-    if (coldSharedUrl.length > 0) {
-      EntryAbility.pendingSharedUrl = coldSharedUrl;
-      logInfo(`冷启动收到外部分享链接（待初始化后处理）: ${redactUrlForLog(coldSharedUrl)}`);
+    const coldItems: ExternalDownloadItem[] = coldSpecial ? [] :
+      EntryAbility.extractItemsFromWant(want);
+    if (coldItems.length > 0) {
+      EntryAbility.pendingExternalItems = coldItems;
+      EntryAbility.pendingExternalAutoStart = EntryAbility.isAutoStartRequested(want);
+      EntryAbility.pendingExternalHeaders = EntryAbility.extractHeadersJson(want);
+      logInfo(`冷启动收到外部下载请求（待初始化后处理）: ${coldItems.length} 条`);
     } else if (!coldSpecial) {
       // r921：系统分享面板冷启动，链接在 Share Kit SharedData 里异步解析
       EntryAbility.captureSharedDataUrl(want);
@@ -316,26 +502,28 @@ export default class EntryAbility extends UIAbility {
       }
       // r921：设置与引擎就绪，此后 Share Kit 异步解析到的分享链接直接分流
       EntryAbility.shareDispatchReady = true;
-      // r491：冷启动分享链接在此分流（设置与引擎都已就绪）：智能下载开着走
-      // 原有直接下载；关着暂存给首页走粘贴入口流（首页挂载后消费，清静态字段）
-      if (EntryAbility.pendingSharedUrl.length > 0) {
-        const coldUrl: string = EntryAbility.pendingSharedUrl;
-        if (EntryAbility.isPlatformShareUrl(coldUrl)) {
-          // r963：冷启动平台链接同样转首页解析，不走智能下载网页嗅探
-          logInfo(`[r963] 冷启动平台分享链接转解析 platform=${ShareParser.detectPlatform(coldUrl)}`);
-          EntryAbility.stashSharedUrl(coldUrl);
-        } else if (SettingsStore.getInstance().smartDownload) {
-          EntryAbility.pendingSharedUrl = '';
-          DownloadEngine.getInstance().addTask(coldUrl).then((task) => {
-            return DownloadEngine.getInstance().startTask(task.id);
-          }).then(() => {
-            logInfo(`智能下载已开始（冷启动分享）: ${redactUrlForLog(coldUrl)}`);
-          }).catch((e: Error) => {
-            logError(`智能下载失败（冷启动分享）: ${e.message}`);
-          });
+      // r491：冷启动外部下载请求在此分流（设置与引擎都已就绪）：多条弹「解析目录」，
+      // 单条沿用 r963 平台判定 + 智能下载开关分流
+      const coldExternal: ExternalDownloadItem[] = EntryAbility.pendingExternalItems;
+      const coldAuto: boolean = EntryAbility.pendingExternalAutoStart;
+      const coldHeaders: string = EntryAbility.pendingExternalHeaders;
+      EntryAbility.pendingExternalItems = [];
+      EntryAbility.pendingExternalAutoStart = false;
+      EntryAbility.pendingExternalHeaders = '';
+      let coldUrl: string = EntryAbility.pendingSharedUrl;
+      let coldFileName: string = '';
+      if (coldExternal.length > 0) {
+        if (coldExternal.length > 1) {
+          EntryAbility.requestBatchSelection(coldExternal, coldHeaders);
+          coldUrl = '';
         } else {
-          EntryAbility.stashSharedUrl(coldUrl);
+          coldUrl = coldExternal[0].url;
+          coldFileName = coldExternal[0].fileName;
         }
+      }
+      if (coldUrl.length > 0) {
+        EntryAbility.pendingSharedUrl = '';
+        EntryAbility.dispatchSharedUrl(coldUrl, coldFileName, coldHeaders, coldAuto);
       }
       // r321：图片扩展名纠正——任务完成时按文件头魔数改名（内容与扩展名对不上
       // 系统文件管理器拒绝预览）；进程级状态监听，只注册一次。
@@ -445,13 +633,15 @@ export default class EntryAbility extends UIAbility {
     if (EntryAbility.captureSpecialUri(want, false)) {
       return;
     }
-    const url: string = EntryAbility.extractUrlFromWant(want);
-    if (url.length === 0) {
-      // r921：系统分享面板热启动，链接在 Share Kit SharedData 里异步解析
-      EntryAbility.captureSharedDataUrl(want);
+    const items: ExternalDownloadItem[] = EntryAbility.extractItemsFromWant(want);
+    if (items.length > 0) {
+      logInfo(`收到外部下载请求: ${items.length} 条`);
+      EntryAbility.dispatchExternalItems(items,
+        EntryAbility.extractHeadersJson(want), EntryAbility.isAutoStartRequested(want));
       return;
     }
-    EntryAbility.dispatchSharedUrl(url);
+    // r921：系统分享面板热启动，链接在 Share Kit SharedData 里异步解析
+    EntryAbility.captureSharedDataUrl(want);
   }
 
   /** 从 Want 里取链接：深链 uri 或分享文本里的 http(s) 地址 */
