@@ -52,7 +52,7 @@ const PREFS_NAME = 'onedm_lite_settings';
 
 export class SettingsStore {
   /** r948：内置默认解析服务器（Cloudflare）；用户未改地址时启用
-   * 三台竞速列表（见 ServerParseFallback.endpointsFor），改了地址
+   * 四台竞速列表（见 ServerParseFallback.endpointsFor），改了地址
    * 只用其填的那台，清空停用。正式版前随内置令牌一并删除。 */
   static readonly DEFAULT_PARSE_SERVER_URL: string =
     'https://wxsph.zuoshuo3.workers.dev';
@@ -147,7 +147,7 @@ export class SettingsStore {
   /** 单任务最大线程数 */
   aria2Split: number = 16;
   /** 最小分片大小（MB）：r705 默认 4MB（1DM 约 2MiB，普通站切更多段提速；原 20MB 太大） */
-  aria2MinSplitSizeMB: number = 4;
+  aria2MinSplitSizeMB: number = 1;
   /** 全局最大下载速度（KB/s，0 = 不限制） */
   aria2MaxOverallDownloadLimitKBps: number = 0;
   /** 单任务最大下载速度（KB/s，0 = 不限制） */
@@ -227,6 +227,8 @@ export class SettingsStore {
    * 令牌不进日志/备份。
    */
   wxsphServerUrl: string = SettingsStore.DEFAULT_PARSE_SERVER_URL;
+  /** r958/r959：下载中转默认开（界面已隐藏；200MB 内走服务器中转） */
+  relayDownload: boolean = true;
   wxsphServerToken: string = '';
 
   /**
@@ -253,7 +255,7 @@ export class SettingsStore {
     return base;
   }
 
-  /** r948：当前解析服务器是否为内置默认（决定三台竞速还是单台） */
+  /** r948：当前解析服务器是否为内置默认（决定四台竞速还是单台） */
   isDefaultParseServer(): boolean {
     return this.parseServerBase() ===
       SettingsStore.DEFAULT_PARSE_SERVER_URL;
@@ -428,7 +430,7 @@ export class SettingsStore {
       p.get('aria2_max_concurrent', 5),
       p.get('aria2_max_conn_per_server', 16),
       p.get('aria2_split', 16),
-      p.get('aria2_min_split_mb', 4),
+      p.get('aria2_min_split_mb', 1),
       p.get('aria2_min_split_migrated_411', false),
       p.get('aria2_max_overall_kbps', 0),
       p.get('aria2_max_download_kbps', 0),
@@ -505,7 +507,9 @@ export class SettingsStore {
       p.get('smart_download', false),
       p.get('custom_ua', DEFAULT_USER_AGENT),
       p.get('wxsph_server_url', this.wxsphServerUrl),
-      p.get('wxsph_server_token', this.wxsphServerToken)
+      p.get('wxsph_server_token', this.wxsphServerToken),
+      p.get('relay_download', true),
+      p.get('aria2_min_split_migrated_958', false)
     ]);
     const storedUa: string = values[104] as string;
     this.customUserAgent = storedUa.length > 0 ? storedUa : DEFAULT_USER_AGENT;
@@ -577,7 +581,7 @@ export class SettingsStore {
     this.aria2MaxConcurrent = SettingsStore.clampInt(values[26] as number, 1, 10, 5);
     this.aria2MaxConnectionPerServer = SettingsStore.clampInt(values[27] as number, 1, 16, 16);
     this.aria2Split = SettingsStore.clampInt(values[28] as number, 1, 16, 16);
-    this.aria2MinSplitSizeMB = SettingsStore.clampInt(values[29] as number, 1, 100, 4);
+    this.aria2MinSplitSizeMB = SettingsStore.clampInt(values[29] as number, 1, 100, 1);
     // r583 一次性迁移：411 把 min-split 默认 20MB→4MB，但已存旧值的用户不受新默认影响。
     // 仅当存值恰为旧默认 20 且无迁移标记时改 4 并置标记；用户后来手动改回 20 不再被覆盖。
     const minSplitMigrated: boolean = values[30] as boolean;
@@ -691,6 +695,16 @@ export class SettingsStore {
     this.smartDownload = values[103] as boolean;
     this.wxsphServerUrl = values[105] as string;
     this.wxsphServerToken = values[106] as string;
+    this.relayDownload = values[107] as boolean;
+    // r958：aria2 主流提速 -x16 -s16 -k1M；存值恰为旧默认 4MB 时迁到 1MB
+    if (!(values[108] as boolean)) {
+      if (this.aria2MinSplitSizeMB === 4) {
+        this.aria2MinSplitSizeMB = 1;
+        await p.put('aria2_min_split_mb', 1);
+      }
+      await p.put('aria2_min_split_migrated_958', true);
+      await p.flush();
+    }
     // 全部加载成功后才标记就绪
     this.prefs = p;
     logInfo('SettingsStore 初始化完成');
@@ -851,6 +865,7 @@ export class SettingsStore {
     await this.putChanged(p, pending, 'smart_download', this.smartDownload);
     await this.putChanged(p, pending, 'wxsph_server_url', this.wxsphServerUrl);
     await this.putChanged(p, pending, 'wxsph_server_token', this.wxsphServerToken);
+    await this.putChanged(p, pending, 'relay_download', this.relayDownload);
     await p.flush();
     pending.forEach((encoded: string, key: string) => {
       this.savedSnapshot.set(key, encoded);

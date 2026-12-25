@@ -203,6 +203,7 @@ import { MediaHelper } from '../services/MediaHelper';
 import { logInfo, logWarn } from '../utils/Logger';
 import { LOGIN_HINT_TWITTER, LOGIN_HINT_YOUTUBE_AGE, logLoginHint } from '../utils/LoginHints';
 import { buildFtpUri, formatSize, hostOf, sanitizeFileName } from '../utils/UrlUtils';
+import { ServerParseFallback } from '../services/ServerParseFallback';
 import { PageMediaCandidate, PageMediaProbe } from '../services/PageMediaProbe';
 import { readFully, writeTextFully } from '../utils/FsIo';
 import { QualityOption } from '../services/QualityProbe';
@@ -736,13 +737,17 @@ const DOUYIN_POLL_SCRIPT: string = `(function(){var v='';var hv=0;var dmusic='';
   `if(!best||w>bestW){bestW=w;best=u;}}return best;};` +
   `var playOf=function(rec){if(!rec||typeof rec!=='object'){return '';}` +
   `var pas=[rec.play_addr,rec.play_addr_h264,rec.play_addr_bytevc1,rec.download_addr,rec];` +
+  `var jumpFallback='';` +
   `for(var pai=0;pai<pas.length;pai++){var pa=pas[pai];` +
-  `if(pa&&Array.isArray(pa.url_list)){var clean=[];` +
+  `if(pa&&Array.isArray(pa.url_list)){var clean=[];var cleanCdn=[];` +
   `for(var pi2=0;pi2<pa.url_list.length;pi2++){var pu=pa.url_list[pi2];` +
-  `if(typeof pu==='string'&&pu.indexOf('http')===0&&!isAud(pu)){clean.push(pu);}}` +
-  `var u=pickUrl(clean);if(u){return u;}}` +
-  `if(pa&&typeof pa.uri==='string'&&pa.uri.indexOf('http')===0&&!isAud(pa.uri)){return pa.uri;}}` +
-  `return '';};` +
+  `if(typeof pu==='string'&&pu.indexOf('http')===0&&!isAud(pu)){clean.push(pu);` +
+  `if(pu.indexOf('/aweme/v1/play')<0){cleanCdn.push(pu);}}}` +
+  `var u=pickUrl(cleanCdn);if(u){return u;}` +
+  `if(!jumpFallback){jumpFallback=pickUrl(clean);}}` +
+  `if(pa&&typeof pa.uri==='string'&&pa.uri.indexOf('http')===0&&!isAud(pa.uri)){` +
+  `if(pa.uri.indexOf('/aweme/v1/play')<0){return pa.uri;}if(!jumpFallback){jumpFallback=pa.uri;}}}` +
+  `return jumpFallback;};` +
   `var liveOf=function(imo){var boxes=[imo.video,imo.live_photo,imo.live_video,imo.motion_video,imo.dynamic_video,imo.live_photo_info,imo.livePhoto,imo.motion,imo.dynamic,imo.live];` +
   `for(var bi2=0;bi2<boxes.length;bi2++){var bx=boxes[bi2];` +
   `if(typeof bx==='string'&&bx.indexOf('http')===0&&!isAud(bx)){return bx;}` +
@@ -1590,8 +1595,20 @@ function spDouyinCandidateStem(candidates: ShareCandidate[], title: string): str
   return title;
 }
 
-/** r398/r641：从 video / bit_rate 记录里取播放地址（play_addr 及 h264/bytevc1/download 变体、直挂 url_list/uri） */
+/** r398/r641/r955：从 video / bit_rate 记录里取播放地址。r955 与服务器
+ * dyPlayUrl 同口径：全量收集后优先 CDN 直链，站内跳转地址
+ * （douyin.com/aweme/v1/play…）只作兜底——旧版按序取首条，某些作品
+ * 首条就是跳转地址，下载下来是网页/空文件。 */
 function spLivePlayUrl(rec: Record<string, Object>): string {
+  const urls: string[] = [];
+  const collect = (raw: Object | undefined): void => {
+    if (typeof raw === 'string' && (raw as string).startsWith('http')) {
+      const clean: string = ShareParser.sanitizeDouyinPlayUrl(raw as string);
+      if (clean.length > 0) {
+        urls.push(clean);
+      }
+    }
+  };
   const keys: string[] = ['play_addr', 'play_addr_h264', 'play_addr_bytevc1', 'download_addr'];
   for (const key of keys) {
     const pa: Record<string, Object> | null = spRecOf(rec[key]);
@@ -1601,34 +1618,23 @@ function spLivePlayUrl(rec: Record<string, Object>): string {
     const list: Object[] | null = spArrOf(pa['url_list']);
     if (list !== null) {
       for (const entry of list) {
-        if (typeof entry === 'string' && (entry as string).startsWith('http')) {
-          const clean: string = ShareParser.sanitizeDouyinPlayUrl(entry as string);
-          if (clean.length > 0) {
-            return clean;
-          }
-        }
+        collect(entry);
       }
     }
-    const uri: Object | undefined = pa['uri'];
-    if (typeof uri === 'string' && (uri as string).startsWith('http')) {
-      const cleanUri: string = ShareParser.sanitizeDouyinPlayUrl(uri as string);
-      if (cleanUri.length > 0) {
-        return cleanUri;
-      }
-    }
+    collect(pa['uri']);
   }
   const directList: Object[] | null = spArrOf(rec['url_list']);
   if (directList !== null) {
     for (const entry of directList) {
-      if (typeof entry === 'string' && (entry as string).startsWith('http')) {
-        const clean: string = ShareParser.sanitizeDouyinPlayUrl(entry as string);
-        if (clean.length > 0) {
-          return clean;
-        }
-      }
+      collect(entry);
     }
   }
-  return '';
+  for (const u of urls) {
+    if (!ShareParser.isDouyinJumpUrl(u)) {
+      return u;
+    }
+  }
+  return urls.length > 0 ? urls[0] : '';
 }
 
 /** r641：单张 detail 图的实况动图地址——video/live_photo/live_video/motion 等容器逐个探 */
@@ -2133,6 +2139,83 @@ function spFinalizeDouyinCandidates(candidates: ShareCandidate[]): ShareCandidat
     kept.push(c);
   }
   return spDedupeCandidates(spExpandLiveCandidates(kept));
+}
+
+/**
+ * r955：抖音跳转候选清洗（与服务器 dyResolveWebpageUrl 同口径）——
+ * 视频候选若仍是站内跳转地址，HEAD 手动跟跳到 CDN 最终直链再交付；
+ * 跟跳后是 HTML/空 200/非 video 的候选直接剔除（图文假主视频
+ * playwm 静态 obj 实测回空 200，这正是「下载下来是网页文件」来源）。
+ * HEAD 不下正文；单候选至多 4 跳、每跳 5 秒，多个跳转候选并行。
+ * 非跳转候选原样透传，无跳转时零请求零延迟。
+ */
+async function spScrubDouyinJumpCandidates(result: ShareParseResult): Promise<void> {
+  const jobs: Promise<void>[] = [];
+  for (const c of result.candidates) {
+    if (c.kind !== 'video' || !ShareParser.isDouyinJumpUrl(c.url)) {
+      continue;
+    }
+    const cand: ShareCandidate = c;
+    jobs.push((async (): Promise<void> => {
+      let cur: string = cand.url.replace('aweme/v1/playwm/', 'aweme/v1/play/');
+      for (let hop: number = 0; hop < 4; hop++) {
+        const request: http.HttpRequest = http.createHttp();
+        let code: number = 0;
+        let loc: string = '';
+        let ctype: string = '';
+        let clen: string = '';
+        try {
+          const options: http.HttpRequestOptions = {
+            method: http.RequestMethod.HEAD,
+            header: { 'User-Agent': DOUYIN_DESKTOP_UA, 'Referer': 'https://www.douyin.com/' },
+            expectDataType: http.HttpDataType.STRING,
+            connectTimeout: 5000,
+            readTimeout: 5000,
+            maxRedirects: 0
+          };
+          const response: http.HttpResponse = await request.request(cur, options);
+          code = response.responseCode;
+          const headers: Record<string, string> = response.header as Record<string, string>;
+          if (headers) {
+            for (const k of Object.keys(headers)) {
+              const lk: string = k.toLowerCase();
+              if (lk === 'location') { loc = `${headers[k]}`; }
+              else if (lk === 'content-type') { ctype = `${headers[k]}`.toLowerCase(); }
+              else if (lk === 'content-length') { clen = `${headers[k]}`; }
+            }
+          }
+        } catch (e) {
+          code = 0;
+        } finally {
+          request.destroy();
+        }
+        if ((code === 301 || code === 302 || code === 303 || code === 307 || code === 308) &&
+          loc.length > 0) {
+          cur = loc.startsWith('http') ? loc :
+            (loc.startsWith('//') ? `https:${loc}` : `https://www.douyin.com${loc}`);
+          if (!ShareParser.isDouyinJumpUrl(cur)) {
+            cand.url = cur;
+            logInfo('[r955] douyin jump resolved to cdn');
+            return;
+          }
+          continue;
+        }
+        if (code === 200 && ctype.indexOf('video/') === 0 && clen !== '0') {
+          cand.url = cur;
+          return;
+        }
+        logInfo(`[r955] douyin jump candidate dropped code=${code} ctype=${ctype.substring(0, 40)}`);
+        cand.url = '';
+        return;
+      }
+      cand.url = '';
+    })());
+  }
+  if (jobs.length > 0) {
+    await Promise.all(jobs);
+    result.candidates = result.candidates.filter(
+      (c: ShareCandidate): boolean => c.url.length > 0);
+  }
 }
 
 function spExpandLiveCandidates(candidates: ShareCandidate[]): ShareCandidate[] {
@@ -2760,7 +2843,7 @@ export struct QualitySelectDialog {
       }
       total += row + 8;
     }
-    return Math.min(Math.max(total, 72), 400);
+    return Math.min(Math.max(total, 72), 340); // r960 限高防底钮挤出
   }
 
   private confirmPick(): void {
@@ -3863,6 +3946,32 @@ export struct ShareParsePanel {
     // URL，被判成 video 页后旧版直接跳过兜底、白白失败。现在视频墙页也发
     // detail：能抠到 video.play_addr 就交视频（见 runCleanApiRescue），图文仍
     // 交全量图；没有作品 id 时 cleanApiWorkId 为空，天然不误发。
+    // r955：成功收尾但不进 cleanapi（如单视频/全实况路由）时，跳转
+    // 候选同样先跟跳清洗再交付，防网页文件；清洗后无候选按失败交付。
+    if (result !== null && reason.indexOf('success') === 0) {
+      let hasJump: boolean = false;
+      for (const c of result.candidates) {
+        if (c.kind === 'video' && ShareParser.isDouyinJumpUrl(c.url)) {
+          hasJump = true;
+          break;
+        }
+      }
+      if (hasJump) {
+        const scrubResult: ShareParseResult = result;
+        spScrubDouyinJumpCandidates(scrubResult).then((): void => {
+          if (scrubResult.candidates.length === 0 && rej !== null) {
+            this.webPendingReject = null;
+            this.webActive = false;
+            rej(new Error(this.douyinFailMessage()));
+            return;
+          }
+          deliver();
+        }).catch((): void => {
+          deliver();
+        });
+        return;
+      }
+    }
     if (result === null && error !== null && !this.webCleanApiDone &&
       (reason === 'page-error' || reason === 'timeout')) {
       const rescueId: string = this.cleanApiWorkId();
@@ -3926,103 +4035,152 @@ export struct ShareParsePanel {
     for (const c of imageCandidates) {
       winners.push(c.url);
     }
+    // r955：进入 cleanapi 前已展开的实况视频行数——detail 实况更少时
+    // 保留已有展开行，不被残缺 detail 覆盖丢实况。
+    let existingLive: number = 0;
+    for (const c of extraCandidates) {
+      if (c.kind === 'video' && c.isLive) { existingLive++; }
+    }
     let statusText: string = 'err';
     let codeText: string = '-';
     let imgsText: string = '-';
     let subText: string = '-';
     let liveText: string = '-';
     let fullText: string = '0';
-    const request: http.HttpRequest = http.createHttp();
-    this.webCleanApiRequest = request;
-    try {
-      const options: http.HttpRequestOptions = {
-        method: http.RequestMethod.GET,
-        header: { 'Origin': 'https://open.douyin.com', 'User-Agent': DOUYIN_DESKTOP_UA },
-        expectDataType: http.HttpDataType.STRING,
-        connectTimeout: 8000,
-        readTimeout: 8000
-      };
-      const response: http.HttpResponse = await request.request(
-        `https://www.douyin.com/aweme/v1/web/aweme/detail/?aweme_id=${id}&aid=6383`, options);
-      if (gen !== 0 && gen !== this.webCleanApiGen) {
-        return;
-      }
-      statusText = `${response.responseCode}`;
-      const body: string = typeof response.result === 'string' ? response.result as string : '';
-      let root: Object | null = null;
+    // r955：detail 失败或疑似残缺（图>=5 且实况<=1，分享页剥实况形态）
+    // 重试一枪取更全的一份（服务器 r954 同口径；手机出口风控概率低，
+    // 一枪失败多为瞬时）。超时 8s->5s 与 rescue 同口径，防本地车道久等。
+    let bestOutcome: CleanApiOutcome | null = null;
+    let bestLive: number = -1;
+    for (let attempt: number = 0; attempt < 2; attempt++) {
+      const request: http.HttpRequest = http.createHttp();
+      this.webCleanApiRequest = request;
       try {
-        root = JSON.parse(body) as Object;
+        const options: http.HttpRequestOptions = {
+          method: http.RequestMethod.GET,
+          header: { 'Origin': 'https://open.douyin.com', 'User-Agent': DOUYIN_DESKTOP_UA },
+          expectDataType: http.HttpDataType.STRING,
+          connectTimeout: 5000,
+          readTimeout: 5000
+        };
+        const response: http.HttpResponse = await request.request(
+          `https://www.douyin.com/aweme/v1/web/aweme/detail/?aweme_id=${id}&aid=6383`, options);
+        if (gen !== 0 && gen !== this.webCleanApiGen) {
+          request.destroy();
+          return;
+        }
+        statusText = `${response.responseCode}`;
+        const body: string = typeof response.result === 'string' ? response.result as string : '';
+        let root: Object | null = null;
+        try {
+          root = JSON.parse(body) as Object;
+        } catch (e) {
+          root = null;
+        }
+        const outcome: CleanApiOutcome = spCleanApiApply(winners, root);
+        if (outcome.code >= 0) {
+          codeText = `${outcome.code}`;
+        }
+        if (outcome.imgs >= 0) {
+          imgsText = `${outcome.imgs}`;
+        }
+        if (response.responseCode === 200 && outcome.ok) {
+          let liveN: number = 0;
+          const liveSrc: string[] = outcome.fullLiveUrls.length > 0 ?
+            outcome.fullLiveUrls : outcome.liveUrls;
+          for (const lv of liveSrc) {
+            if (lv.length > 0) { liveN++; }
+          }
+          if (liveN > bestLive) {
+            bestLive = liveN;
+            bestOutcome = outcome;
+          }
+          const suspect: boolean = outcome.imgs >= 5 && liveN <= 1;
+          if (!suspect) {
+            break;
+          }
+          logInfo(`[r955] douyin cleanapi suspect imgs=${outcome.imgs} live=${liveN} attempt=${attempt + 1}`);
+        } else if (attempt === 0) {
+          logInfo(`[r955] douyin cleanapi attempt=1 status=${statusText} retry`);
+        }
       } catch (e) {
-        root = null;
+        statusText = `err:${spTrunc(spOneLine((e as Error).message), 60)}`;
+        codeText = '-';
+        imgsText = '-';
+        if (attempt === 0) {
+          logInfo('[r955] douyin cleanapi attempt=1 err retry');
+        }
+      } finally {
+        request.destroy();
       }
-      const outcome: CleanApiOutcome = spCleanApiApply(winners, root);
-      if (outcome.code >= 0) {
-        codeText = `${outcome.code}`;
+    }
+    let applied: number = 0;
+    let liveCount: number = 0;
+    if (bestOutcome !== null) {
+      const outcome: CleanApiOutcome = bestOutcome;
+      // r955：detail 实况不少于已有展开行时才用 detail 实况重展开，
+      // 并剔除旧展开行防重复；detail 更少则保留已有实况、只换图。
+      const useDetailLive: boolean = bestLive >= existingLive;
+      const keptExtras: ShareCandidate[] = [];
+      for (const extra of extraCandidates) {
+        if (useDetailLive && extra.kind === 'video' && extra.isLive) {
+          continue;
+        }
+        keptExtras.push(extra);
       }
-      if (outcome.imgs >= 0) {
-        imgsText = `${outcome.imgs}`;
-      }
-      let applied: number = 0;
-      let liveCount: number = 0;
-      if (response.responseCode === 200 && outcome.ok) {
-        if (outcome.fullUrls.length > 0 && imageCandidates.length > 0) {
-          // r399：detail 图数多于 DOM 赢家——候选整体换成 detail 全量（按 detail
-          // 顺序）。与赢家重合的前段沿用赢家的标签/文件名（detail 首图即 DOM 首图，
-          // 同一对象），超出部分以首个赢家为模板补齐；平台/Referer 亦沿用赢家口径。
-          const rebuilt: ShareCandidate[] = [];
-          const tpl: ShareCandidate = imageCandidates[0];
-          for (let j: number = 0; j < outcome.fullUrls.length; j++) {
-            let c: ShareCandidate;
-            if (j < imageCandidates.length) {
-              c = imageCandidates[j];
-            } else {
-              c = new ShareCandidate();
-              c.kind = tpl.kind;
-              c.label = `图片 ${j + 1}`;
-              c.fileName = spFullListFileName(tpl.fileName, j + 1);
-              c.platform = tpl.platform;
-              c.referer = tpl.referer;
-            }
-            c.url = outcome.fullUrls[j];
-            c.liveVideoUrl = outcome.fullLiveUrls[j] ?? '';
-            if (c.liveVideoUrl.length > 0) {
-              liveCount++;
-            }
-            rebuilt.push(c);
+      if (outcome.fullUrls.length > 0 && imageCandidates.length > 0) {
+        const rebuilt: ShareCandidate[] = [];
+        const tpl: ShareCandidate = imageCandidates[0];
+        for (let j: number = 0; j < outcome.fullUrls.length; j++) {
+          let c: ShareCandidate;
+          if (j < imageCandidates.length) {
+            c = imageCandidates[j];
+          } else {
+            c = new ShareCandidate();
+            c.kind = tpl.kind;
+            c.label = `图片 ${j + 1}`;
+            c.fileName = spFullListFileName(tpl.fileName, j + 1);
+            c.platform = tpl.platform;
+            c.referer = tpl.referer;
+            c.headers = tpl.headers;
           }
-          for (const extra of extraCandidates) {
-            rebuilt.push(extra);
+          c.url = outcome.fullUrls[j];
+          c.isLive = false;
+          c.liveVideoUrl = useDetailLive ? (outcome.fullLiveUrls[j] ?? '') : '';
+          if (c.liveVideoUrl.length > 0) {
+            liveCount++;
           }
-          result.candidates = rebuilt;
-          fullText = `${outcome.fullUrls.length}`;
-        } else {
-          for (let i: number = 0; i < imageCandidates.length; i++) {
-            imageCandidates[i].url = outcome.urls[i];
-            // r398：实况视频地址平行落到候选（无实况时为空串，不影响原有流程）
-            imageCandidates[i].liveVideoUrl = outcome.liveUrls[i] ?? '';
-            if (imageCandidates[i].liveVideoUrl.length > 0) {
-              liveCount++;
-            }
+          rebuilt.push(c);
+        }
+        for (const extra of keptExtras) {
+          rebuilt.push(extra);
+        }
+        result.candidates = rebuilt;
+        fullText = `${outcome.fullUrls.length}`;
+      } else {
+        for (let i: number = 0; i < imageCandidates.length; i++) {
+          imageCandidates[i].url = outcome.urls[i];
+          imageCandidates[i].isLive = false;
+          imageCandidates[i].liveVideoUrl = useDetailLive ?
+            (outcome.liveUrls[i] ?? '') : '';
+          if (imageCandidates[i].liveVideoUrl.length > 0) {
+            liveCount++;
           }
         }
-        applied = outcome.sub;
+        result.candidates = imageCandidates.concat(keptExtras);
       }
-      subText = `${applied}/${winners.length}`;
-      liveText = `${liveCount}`;
-    } catch (e) {
-      statusText = `err:${spTrunc(spOneLine((e as Error).message), 60)}`;
-      codeText = '-';
-      imgsText = '-';
-      subText = '-';
-      liveText = '-';
-    } finally {
-      request.destroy();
+      if (!useDetailLive) {
+        liveCount = existingLive;
+      }
+      applied = outcome.sub;
     }
+    subText = `${applied}/${winners.length}`;
+    liveText = `${liveCount}`;
     logInfo(`ShareParse stage=cleanapi status=${statusText} code=${codeText} imgs=${imgsText} sub=${subText} live=${liveText} full=${fullText}`);
     logInfo(`[r925] douyin trace=${this.webTraceId} stage=cleanapi status=${statusText} code=${codeText}`);
-    // r399pre2：定稿后统一展开实况（换图分支与全量分支都经此处），静图与
-    // 视频拆成独立候选行供用户在弹窗里分开选；无实况时原样透传。
     result.candidates = spFinalizeDouyinCandidates(result.candidates);
+    // r955：交付前清洗站内跳转候选（跟跳 CDN/剔除网页文件）
+    await spScrubDouyinJumpCandidates(result);
     let fVideo: number = 0;
     let fImage: number = 0;
     let fAudio: number = 0;
@@ -4161,6 +4319,13 @@ export struct ShareParsePanel {
     if (built !== null && res !== null) {
       // r774：不嗅探背景音乐，候选不含背景音乐组
       built.candidates = spFinalizeDouyinCandidates(built.candidates);
+      // r955：跳转候选跟跳 CDN/剔除网页文件后再交付
+      await spScrubDouyinJumpCandidates(built);
+      if (built.candidates.length === 0) {
+        built = null;
+      }
+    }
+    if (built !== null && res !== null) {
       logInfo(`ShareParse stage=cleanapi rescue hit n=${built.candidates.length} status=${statusText} code=${codeText}`);
       logInfo(`[r925] douyin trace=${this.webTraceId} stage=cleanapi-rescue hit=1 n=${built.candidates.length} status=${statusText} code=${codeText}`);
       // r638：视频直取只有 1 个候选，文案按候选 kind 分清「个/张」，不再一律报「张」
@@ -7603,7 +7768,12 @@ export struct ShareParsePanel {
           (this.webPageType === 'note' || data.awemeType === 68);
         let mixedVideoUrl: string = '';
         if (noteLike) {
-          const mixedSources: string[] = [data.video, data.perf, data.routerVideo];
+          // r955：多图图文 detail.video duration=0 是背景音乐/静态 obj
+          // 假主视频（服务器 r954 同口径），不组装；真实况在 images[].video。
+          const multiImage: boolean = data.routerImages.length >= 2 ||
+            data.imagesAll.length >= 2 || data.images.length >= 2;
+          const mixedSources: string[] = [data.video, data.perf,
+            (multiImage && data.routerVideoDurMs === 0) ? '' : data.routerVideo];
           for (const src of mixedSources) {
             if (src.startsWith('http') && !ShareParser.isDouyinAudioUrl(src)) {
               const cleanSrc: string = ShareParser.sanitizeDouyinPlayUrl(src);
@@ -7707,13 +7877,20 @@ export struct ShareParsePanel {
             spAppendDouyinMixed(rResult, mixedVideoUrl, musicUrl, data.routerMusicTitle);
             // r775：路由路径此前绕过 finalize（101 重复视频漏删真因之一），统一走定稿
             rResult.candidates = spFinalizeDouyinCandidates(rResult.candidates);
-            // r775 单张实况：路由只出 1 张静图、无实况视频时不标记 cleanapi
-            // 已跑，让 settle 走 cleanapi 补实况地址展开图+视频
-            const singleNoLive: boolean = rResult.candidates.length === 1 &&
-              rResult.candidates[0].kind === 'image' && !rResult.candidates[0].isLive;
-            this.webCleanApiDone = !singleNoLive;
-            if (singleNoLive) {
-              logInfo('ShareParse live-photo single router image, cleanapi补实况');
+            // r955：分享页路由数据会把实况节点全剥掉（18 图 0 实况、只剩
+            // 假主视频，服务器 r954 实证），旧版路由命中就标记 cleanapi 已跑
+            // 跳过详情补全，本地实况必然少。改：只有每张图都已有实况视频
+            // 才跳过（完整性已自证）；其余一律走 cleanapi detail 补全
+            // （纯静态图集多等一枪详情，换实况完整，与 DOM 路径同口径）。
+            let imgN: number = 0;
+            let liveN: number = 0;
+            for (const c of rResult.candidates) {
+              if (c.kind === 'image') { imgN++; if (c.isLive) { liveN++; } }
+            }
+            const allLive: boolean = imgN > 0 && liveN === imgN;
+            this.webCleanApiDone = allLive;
+            if (!allLive) {
+              logInfo(`[r955] douyin router images=${imgN} live=${liveN} cleanapi补实况`);
             }
             logWarn(`抖音页面解析成功(桌面路由图文): ${rResult.title}，共 ${rResult.candidates.length} 个资源`);
             this.settleDouyinWeb(rResult, null, spDouyinSettleReason(rResult));
@@ -8564,6 +8741,29 @@ export struct ShareResultPanel {
     this.selected = picked;
   }
 
+  /** r962：实况全选——只选实况图+视频（isLive 行），再点取消实况选择 */
+  private liveCandidateIndices(): number[] {
+    const out: number[] = [];
+    for (let i: number = 0; i < this.result.candidates.length; i++) {
+      if (this.result.candidates[i].isLive) { out.push(i); }
+    }
+    return out;
+  }
+
+  private isAllLiveSelected(): boolean {
+    const live: number[] = this.liveCandidateIndices();
+    return live.length > 0 && live.every((i: number) => this.selected.includes(i));
+  }
+
+  private toggleLiveCandidates(): void {
+    const live: number[] = this.liveCandidateIndices();
+    if (this.isAllLiveSelected()) {
+      this.selected = this.selected.filter((i: number) => !live.includes(i));
+    } else {
+      this.selected = live.slice();
+    }
+  }
+
   private downloadSelectedCandidates(): void {
     const indices: number[] = this.getSelectedIndices();
     if (indices.length === 0) {
@@ -8599,7 +8799,8 @@ export struct ShareResultPanel {
       return c.url;
     }
     if (c.thumbnailUrl.length > 0) {
-      return c.thumbnailUrl;
+      // r958：防盗链封面走解析服务器代理
+      return ServerParseFallback.coverProxyUrl(c.thumbnailUrl);
     }
     if (c.recordWatchUrl.length > 0) {
       const m: RegExpMatchArray | null = c.recordWatchUrl.match(/[?&]v=([A-Za-z0-9_-]{6,})/);
@@ -8655,6 +8856,15 @@ export struct ShareResultPanel {
     Row({ space: 12 }) {
       Text(`已选 ${this.selected.length} / ${this.result.candidates.length}`)
         .fontSize(13).fontColor(Theme.muted()).layoutWeight(1)
+      if (this.liveCandidateIndices().length > 0) {
+        Button(this.isAllLiveSelected() ? '取消实况' : '实况全选')
+          .border({ width: 1, color: Theme.controlBorder() })
+          .padding({ left: 16, right: 16 })
+          .height(36).borderRadius(18).fontSize(14)
+          .backgroundColor(Theme.glass()).backgroundEffect(Theme.glassEffect())
+          .fontColor(Theme.text()).focusable(false)
+          .onClick(() => { this.toggleLiveCandidates(); })
+      }
       Button(this.isAllCandidatesSelected() ? '全不选' : '全选')
         .border({ width: 1, color: Theme.controlBorder() })
         /* r819 内容区假挂载删，统一玻璃回落 */.padding({ left: 16, right: 16 })
@@ -8700,53 +8910,7 @@ export struct ShareResultPanel {
     this.onDismiss();
   }
 
-  /** r399pre2：候选里有没有实况行（有才分组显示） */
-  private hasLiveCandidates(): boolean {
-    for (const c of this.result.candidates) {
-      if (c.isLive) {
-        return true;
-      }
-    }
-    return false;
-  }
-
-  /** r399pre2：静态图片区——非实况候选在 result.candidates 里的原始下标 */
-  private staticIndices(): number[] {
-    const out: number[] = [];
-    for (let i: number = 0; i < this.result.candidates.length; i++) {
-      const c: ShareCandidate = this.result.candidates[i];
-      // r774：静态图片组只放图片，视频/音频不混入
-      if (!c.isLive && c.kind === 'image') {
-        out.push(i);
-      }
-    }
-    return out;
-  }
-
-  /** r774：非实况视频/音频区（真混合独立视频不丢行，也不进静态组） */
-  private otherIndices(): number[] {
-    const out: number[] = [];
-    for (let i: number = 0; i < this.result.candidates.length; i++) {
-      const c: ShareCandidate = this.result.candidates[i];
-      if (!c.isLive && c.kind !== 'image') {
-        out.push(i);
-      }
-    }
-    return out;
-  }
-
-  /** r399pre2：实况区——实况候选（静图行+视频行）在 result.candidates 里的原始下标 */
-  private liveIndices(): number[] {
-    const out: number[] = [];
-    for (let i: number = 0; i < this.result.candidates.length; i++) {
-      if (this.result.candidates[i].isLive) {
-        out.push(i);
-      }
-    }
-    return out;
-  }
-
-  /** r399pre2：候选行（按原始下标渲染，下载/已添加记账都走原始下标） */
+  /** r961：候选行（按原始下标渲染，下载/已添加记账都走原始下标） */
   @Builder
   candidateRow(i: number) {
     Row({ space: 8 }) {
@@ -8983,57 +9147,22 @@ export struct ShareResultPanel {
       if (this.result.candidates.length > 1) {
         this.candidateSubRow()
       }
-      if (this.hasLiveCandidates()) {
-        // r399pre2：有实况时分两区——静态图片在前、实况（静图行+视频行）在后，
-        // 行记账仍走候选原始下标；某区无行时整区（标题+列表）不渲染
-        if (this.staticIndices().length > 0) {
-          Text('静态图片').fontSize(16).fontWeight(FontWeight.Bold).fontColor(Theme.text()).width('100%')
-          List({ space: 6 }) {
-            ForEach(this.staticIndices(), (idx: number) => {
-              ListItem() {
-                this.candidateRow(idx)
-              }
-            }, (idx: number) => `${idx}`)
-          }
-          .width('100%')
-          .height(this.candidateListHeight(this.staticIndices(), 260, true))
-          // r777：右预留滚动条槽18，滑轨离行约14不压行；副行右padding32对齐勾选圆
-          .padding({ right: 18 })
-          .scrollBar(BarState.Auto)
-          .scrollBarWidth(4)
+      if (this.result.candidates.some((c: ShareCandidate) => c.isLive)) {
+        // r961：静态图片与实况合并为单一滚动列表，不分区；
+        // 按候选原始顺序排列，实况图+视频配对相邻，下载钮固定在列表下方
+        List({ space: 6 }) {
+          ForEach(this.allCandidateIndices(), (idx: number) => {
+            ListItem() {
+              this.candidateRow(idx)
+            }
+          }, (idx: number) => `${idx}`)
         }
-        if (this.liveIndices().length > 0) {
-          Text('实况').fontSize(16).fontWeight(FontWeight.Bold).fontColor(Theme.text()).width('100%')
-          List({ space: 6 }) {
-            ForEach(this.liveIndices(), (idx: number) => {
-              ListItem() {
-                this.candidateRow(idx)
-              }
-            }, (idx: number) => `${idx}`)
-          }
-          .width('100%')
-          .height(this.candidateListHeight(this.liveIndices(), 260, true))
-          // r777：右预留滚动条槽18，滑轨离行约14不压行；副行右padding32对齐勾选圆
-          .padding({ right: 18 })
-          .scrollBar(BarState.Auto)
-          .scrollBarWidth(4)
-        }
-        if (this.otherIndices().length > 0) {
-          Text(this.otherIndices().some((idx: number) => this.result.candidates[idx].kind === 'video') ? '视频' : '音频').fontSize(16).fontWeight(FontWeight.Bold).fontColor(Theme.text()).width('100%')
-          List({ space: 6 }) {
-            ForEach(this.otherIndices(), (idx: number) => {
-              ListItem() {
-                this.candidateRow(idx)
-              }
-            }, (idx: number) => `${idx}`)
-          }
-          .width('100%')
-          .height(this.candidateListHeight(this.otherIndices(), 260, true))
-          // r777：右预留滚动条槽18，滑轨离行约14不压行；副行右padding32对齐勾选圆
-          .padding({ right: 18 })
-          .scrollBar(BarState.Auto)
-          .scrollBarWidth(4)
-        }
+        .width('100%')
+        .height(this.candidateListHeight(this.allCandidateIndices(),
+          this.result.captions.length > 0 ? 320 : 440, true))
+        .padding({ right: 18 })
+        .scrollBar(BarState.Auto)
+        .scrollBarWidth(4)
       } else if (this.twGrouped()) {
         // r512：推特分组呈现——默认只列各组最高档 + 全部图片，低档位展开本组才见；
         // 「全部下载」只下默认集合（HomeTab 侧按组标记选档），逐行下载仍可下任意档
@@ -9085,7 +9214,7 @@ export struct ShareResultPanel {
           }, (t: ShareCaptionTrack, i: number) => `${i}`)
         }
         .width('100%')
-        .height(Math.min(this.result.captions.length * 46 + Math.max(this.result.captions.length - 1, 0) * 6, 208))
+        .height(Math.min(this.result.captions.length * 46 + Math.max(this.result.captions.length - 1, 0) * 6, 120)) // r960 字幕区限高
         // r777：右预留滚动条槽18，滑轨离行约14不压行；副行右padding32对齐勾选圆
         .padding({ right: 18 })
         .scrollBar(BarState.Auto)

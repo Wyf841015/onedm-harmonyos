@@ -214,6 +214,7 @@ export struct Settings {
   @State homepageUrl: string = 'about:blank';
   /** r927/r928：解析服务器（地址+令牌，空=未配置走本地解析） */
   @State wxsphServerUrl: string = '';
+  @State relayDownload: boolean = true;
   @State wxsphServerToken: string = '';
   @State searchSuggestions: boolean = true;
   // 网页内容
@@ -347,6 +348,7 @@ export struct Settings {
     this.homepageUrl = s.homepageUrl;
     this.wxsphServerUrl = s.wxsphServerUrl;
     this.wxsphServerToken = s.wxsphServerToken;
+    this.relayDownload = s.relayDownload;
     this.searchSuggestions = s.searchSuggestions;
     this.javascriptEnabled = s.javascriptEnabled;
     this.imagesEnabled = s.imagesEnabled;
@@ -877,42 +879,8 @@ export struct Settings {
             })
         }.padding({ left: 16, right: 16, top: 8, bottom: 8 })
         .backgroundColor(Theme.surface()).borderRadius(12)
-        // r951：解析服务器入口恢复显示（用户要求加回）。填自己的解析
-        // 服务器地址+令牌后启用服务器解析（与本地并行竞速）；不填
-        // （清空）则只走本地解析。保存走既有 autoSave/settings 链。
-        Text('解析服务器').fontSize(16).fontWeight(FontWeight.Bold).fontColor(Theme.text())
-          .width('100%').textAlign(TextAlign.Center).padding({ top: 20, bottom: 8 })
-        Column({ space: 12 }) {
-          Text('默认地址免令牌可用：抖音/小红书/推特/直播同时走服务器与本地竞速（服务器每 IP 限流），B站/视频号只走本地。填入令牌后全平台走服务器竞速；清空地址则只走本地解析。')
-            .fontSize(13).fontColor(Theme.muted())
-          Text('服务器地址').fontSize(15).fontColor(Theme.text())
-          TextInput({ text: this.wxsphServerUrl, placeholder: 'https://你的解析服务器地址' })
-            .backgroundColor(Theme.inputBg()).height(44).borderRadius(22)
-            .padding({ left: 16, right: 16 })
-            .onChange((value: string) => {
-              this.wxsphServerUrl = value;
-            })
-            .onSubmit(() => {
-              this.autoSave();
-            })
-            .onBlur(() => {
-              this.autoSave();
-            })
-          Text('访问令牌').fontSize(15).fontColor(Theme.text())
-          TextInput({ text: this.wxsphServerToken, placeholder: '服务器访问令牌' })
-            .backgroundColor(Theme.inputBg()).height(44).borderRadius(22)
-            .padding({ left: 16, right: 16 })
-            .onChange((value: string) => {
-              this.wxsphServerToken = value;
-            })
-            .onSubmit(() => {
-              this.autoSave();
-            })
-            .onBlur(() => {
-              this.autoSave();
-            })
-        }.padding(12).backgroundColor(Theme.surface()).borderRadius(8)
-        .alignItems(HorizontalAlign.Start)
+        // r959：解析服务器整块界面隐藏（用户要求），功能保持默认启用、
+        // 地址/令牌/中转状态仍走既有设置存储，不再在界面露出。
         Text('主页与搜索').fontSize(16).fontWeight(FontWeight.Bold).fontColor(Theme.text())
           .width('100%').textAlign(TextAlign.Center).padding({ top: 20, bottom: 8 })
         Column({ space: 12 }) {
@@ -1854,6 +1822,7 @@ export struct Settings {
     values.set('homepageUrl', JSON.stringify(this.homepageUrl.trim().length > 0 ? this.homepageUrl.trim() : 'about:blank'));
     values.set('wxsphServerUrl', JSON.stringify(this.wxsphServerUrl.trim()));
     values.set('wxsphServerToken', JSON.stringify(this.wxsphServerToken.trim()));
+    values.set('relayDownload', JSON.stringify(this.relayDownload));
     values.set('searchSuggestions', JSON.stringify(this.searchSuggestions));
     values.set('javascriptEnabled', JSON.stringify(this.javascriptEnabled));
     values.set('imagesEnabled', JSON.stringify(this.imagesEnabled));
@@ -2045,6 +2014,9 @@ export struct Settings {
     }
     if (this.isChanged(values, 'wxsphServerToken')) {
       s.wxsphServerToken = this.wxsphServerToken.trim();
+    }
+    if (this.isChanged(values, 'relayDownload')) {
+      s.relayDownload = this.relayDownload;
     }
     if (this.isChanged(values, 'searchSuggestions')) {
       s.searchSuggestions = this.searchSuggestions;

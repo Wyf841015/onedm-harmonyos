@@ -13,6 +13,12 @@
  *   沿用现有双源与本地，绝不影响现有功能。adBlock.patterns 与
  *   sniff.adBlockPatterns 以 sniff 为准（本次下发一致），不另建广告
  *   规则通道——广告拦截订阅源已有 FilterSourceStore 远程更新。
+ * - r955：网页解析规则云端下发 v2——siteParsers 声明式站点解析器
+ *   （域名 + URL 正则抠 id + 接口/页面模板 + JSON 路径/内嵌 JSON/
+ *   HTML 正则提取候选），GenericSiteParser 本地执行、解析服务器同
+ *   DSL 执行；适配新站只需改云端规则递增 version，不用更新软件。
+ *   无任意脚本：模板只许 https 公网、请求头剥敏感项、正则预编译
+ *   与条数/长度上限全校验，坏规则整包丢弃沿用本地。
  */
 import fs from '@ohos.file.fs';
 import http from '@ohos.net.http';
@@ -31,6 +37,40 @@ export interface SniffSiteOverride {
   customJs: string;
 }
 
+/** r955：声明式站点解析候选规则——path 为 JSON 路径（a.b[].c、
+ * a.*.b、a[0].b，| 分隔备选），regex 为 HTML 正则（取第 1 组），
+ * 二者取一；urlTemplate 含 {value}/$1..$9 时拼最终地址，
+ * valueRegex 过滤原始值，urlReplaceFrom/To 做字面替换（如去水印）。 */
+export interface SniffSiteCandidateRule {
+  kind: string;
+  path: string;
+  regex: string;
+  label: string;
+  ext: string;
+  urlTemplate: string;
+  valueRegex: string;
+  urlReplaceFrom: string;
+  urlReplaceTo: string;
+  thumbnailPath: string;
+}
+
+/** r955：声明式站点解析器——hostPatterns 命中且 urlPattern 匹配时，
+ * 按 fetchUrlTemplate（空=原页面，$1..$9 为 urlPattern 捕获组、
+ * $1e 为 URL 编码版）取数，extractType=json/embeddedJson/htmlRegex。 */
+export interface SniffSiteParser {
+  name: string;
+  hostPatterns: string[];
+  urlPattern: string;
+  fetchUrlTemplate: string;
+  fetchHeaders: Record<string, string>;
+  refererTemplate: string;
+  extractType: string;
+  embeddedVar: string;
+  titlePath: string;
+  titleRegex: string;
+  candidates: SniffSiteCandidateRule[];
+}
+
 /** 嗅探规则表（与 sniff-rules.json 一一对应） */
 export interface SniffRules {
   version: number;
@@ -40,6 +80,7 @@ export interface SniffRules {
   adBlockPatterns: string[];
   minMainVideoDurationSec: number;
   siteOverrides: SniffSiteOverride[];
+  siteParsers: SniffSiteParser[];
 }
 
 /** 远程规则源（可改）：主源 GitHub raw，镜像 jsDelivr 国内可达 */
@@ -88,7 +129,8 @@ const FALLBACK_RULES: SniffRules = {
   adBlockPatterns: ['adjump', 'advert', '_ad_', 'preroll', 'midroll', 'postroll',
     '/ads/', 'adserver', 'doubleclick', 'googlesyndication'],
   minMainVideoDurationSec: 15,
-  siteOverrides: []
+  siteOverrides: [],
+  siteParsers: []
 };
 
 interface SniffFetchResult {
@@ -198,6 +240,53 @@ export class SniffRuleManager {
     return null;
   }
 
+  /** r955：按 URL 匹配声明式站点解析器（保序，调用方逐个试） */
+  matchSiteParsers(url: string): SniffSiteParser[] {
+    const host: string = SniffRuleManager.hostOf(url);
+    const out: SniffSiteParser[] = [];
+    if (host.length === 0) {
+      return out;
+    }
+    for (const parser of this.rules.siteParsers) {
+      let hostHit: boolean = false;
+      for (const pat of parser.hostPatterns) {
+        if (pat === '*' || SniffRuleManager.hostMatches(host, pat.toLowerCase())) {
+          hostHit = true;
+          break;
+        }
+      }
+      if (!hostHit) {
+        continue;
+      }
+      try {
+        if (new RegExp(parser.urlPattern, 'i').test(url)) {
+          out.push(parser);
+        }
+      } catch (e) {
+        // 校验期已预编译，运行期异常跳过该规则
+      }
+    }
+    return out;
+  }
+
+  /**
+   * r955：解析未命中时强制刷新规则（10 分钟节流）——云端刚加的新站
+   * 规则不用等 6 小时冷启动检查，粘贴链接当场拉到就能解析。
+   * 至多等 6 秒，超时沿用当前规则不拖住解析。
+   */
+  async refreshForParse(): Promise<void> {
+    if (this.remoteCheckedRecently(10 * 60 * 1000)) {
+      return;
+    }
+    const done: Promise<void> = this.refreshRemote();
+    await Promise.race([
+      done,
+      new Promise<void>((resolve: () => void) => {
+        setTimeout(resolve, 6000);
+      })
+    ]);
+  }
+
   /**
    * 把站点 extraHeaders 合并入请求头快照 JSON：只补缺失键（大小写不敏感判重），
    * 永不覆盖已有头、永不写入/覆盖 Cookie（登录态以浏览器实取为准）。
@@ -281,7 +370,7 @@ export class SniffRuleManager {
   // ---------- 远程热更新 ----------
 
   /** 上次成功检查时刻戳文件（cachePath 同目录 .checked）是否在节流窗内 */
-  private remoteCheckedRecently(): boolean {
+  private remoteCheckedRecently(intervalMs: number = REMOTE_CHECK_INTERVAL_MS): boolean {
     try {
       if (this.cachePath.length === 0) {
         return false;
@@ -291,7 +380,7 @@ export class SniffRuleManager {
         return false;
       }
       const ageMs: number = Date.now() - fs.statSync(stampPath).mtime;
-      return ageMs >= 0 && ageMs < REMOTE_CHECK_INTERVAL_MS;
+      return ageMs >= 0 && ageMs < intervalMs;
     } catch (e) {
       return false;
     }
@@ -314,11 +403,14 @@ export class SniffRuleManager {
     }
   }
 
-  private async refreshRemote(): Promise<void> {
+  private refreshRemote(): Promise<void> {
     if (this.refreshing) {
-      return;
+      return Promise.resolve();
     }
     this.refreshing = true;
+    let resolveDone: () => void = (): void => {};
+    const donePromise: Promise<void> = new Promise<void>(
+      (resolve: () => void) => { resolveDone = resolve; });
     // r929：源清单 = 解析服务器 /rules（已配置才加，排最前）+ 现有双源。
     // SettingsStore 在 EntryAbility 启动期已 await init、本方法又延迟 8 秒
     // 才跑，读到的地址/令牌是落盘值；未配置（清空任一）不加服务器源，
@@ -356,6 +448,7 @@ export class SniffRuleManager {
         if (!adopted && !sawCandidate) {
           logWarn('嗅探规则远程各源均未取得有效规则，沿用本地');
         }
+        resolveDone();
       }
     };
     for (const source of sources) {
@@ -389,6 +482,7 @@ export class SniffRuleManager {
           onSettled();
         });
     }
+    return donePromise;
   }
 
   /**
@@ -654,6 +748,11 @@ export class SniffRuleManager {
       if (!siteOverrides) {
         return null;
       }
+      const siteParsers: SniffSiteParser[] | null =
+        SniffRuleManager.parseSiteParsers(root['siteParsers']);
+      if (!siteParsers) {
+        return null;
+      }
       const rules: SniffRules = {
         version: version as number,
         mediaExtensions: mediaExtensions,
@@ -661,7 +760,8 @@ export class SniffRuleManager {
         bodyScanRegex: bodyScanRegex as string,
         adBlockPatterns: adBlockPatterns,
         minMainVideoDurationSec: minDur as number,
-        siteOverrides: siteOverrides
+        siteOverrides: siteOverrides,
+        siteParsers: siteParsers
       };
       return rules;
     } catch (e) {
@@ -690,6 +790,15 @@ export class SniffRuleManager {
       }
       ov.extraHeaders = kept;
     }
+    for (const parser of rules.siteParsers) {
+      const kept: Record<string, string> = {};
+      for (const k of Object.keys(parser.fetchHeaders)) {
+        if (!SniffRuleManager.isBlockedExtraHeader(k.trim().toLowerCase())) {
+          kept[k] = parser.fetchHeaders[k];
+        }
+      }
+      parser.fetchHeaders = kept;
+    }
     return rules;
   }
 
@@ -703,6 +812,165 @@ export class SniffRuleManager {
       name === 'accept-encoding' || name === 'referer' || name === 'origin' ||
       name === 'proxy-connection' || name === 'te' || name === 'trailer' ||
       name === 'transfer-encoding' || name === 'upgrade';
+  }
+
+  /**
+   * r955：声明式站点解析器全量校验——正则预编译、模板只许 https、
+   * 条数/长度上限、kind/extractType 白名单；任一不过整包丢弃。
+   */
+  private static parseSiteParsers(value: Object): SniffSiteParser[] | null {
+    if (value === undefined || value === null) {
+      return [];
+    }
+    if (!Array.isArray(value) || (value as Object[]).length > 100) {
+      return null;
+    }
+    const out: SniffSiteParser[] = [];
+    for (const item of value as Object[]) {
+      const rec: Record<string, Object> | null = SniffRuleManager.asRecord(item);
+      if (!rec) {
+        return null;
+      }
+      const str = (key: string, maxLen: number): string | null => {
+        const v: Object = rec[key];
+        if (v === undefined || v === null) {
+          return '';
+        }
+        if (typeof v !== 'string' || (v as string).length > maxLen) {
+          return null;
+        }
+        return v as string;
+      };
+      const name: string | null = str('name', 64);
+      const urlPattern: string | null = str('urlPattern', MAX_REGEX_LEN);
+      const fetchUrlTemplate: string | null = str('fetchUrlTemplate', 1024);
+      const refererTemplate: string | null = str('refererTemplate', 1024);
+      const extractType: string | null = str('extractType', 32);
+      const embeddedVar: string | null = str('embeddedVar', 128);
+      const titlePath: string | null = str('titlePath', 512);
+      const titleRegex: string | null = str('titleRegex', MAX_REGEX_LEN);
+      const hostPatterns: string[] | null =
+        SniffRuleManager.stringArray(rec['hostPatterns']);
+      if (name === null || name.length === 0 || urlPattern === null ||
+        urlPattern.length === 0 || fetchUrlTemplate === null ||
+        refererTemplate === null || extractType === null ||
+        embeddedVar === null || titlePath === null || titleRegex === null ||
+        !hostPatterns || hostPatterns.length === 0) {
+        return null;
+      }
+      if (extractType !== 'json' && extractType !== 'embeddedJson' &&
+        extractType !== 'htmlRegex') {
+        return null;
+      }
+      if (fetchUrlTemplate.length > 0 &&
+        !fetchUrlTemplate.toLowerCase().startsWith('https://')) {
+        return null;
+      }
+      if (refererTemplate.length > 0 &&
+        !refererTemplate.toLowerCase().startsWith('https://')) {
+        return null;
+      }
+      try {
+        new RegExp(urlPattern, 'i');
+        if (titleRegex.length > 0) {
+          new RegExp(titleRegex, 'i');
+        }
+      } catch (e) {
+        return null;
+      }
+      const fetchHeaders: Record<string, string> = {};
+      const rawHeaders: Object = rec['fetchHeaders'];
+      if (rawHeaders !== undefined && rawHeaders !== null) {
+        const headerRec: Record<string, Object> | null =
+          SniffRuleManager.asRecord(rawHeaders);
+        if (!headerRec) {
+          return null;
+        }
+        for (const k of Object.keys(headerRec)) {
+          const v: Object = headerRec[k];
+          if (typeof v !== 'string' || k.length > 128 ||
+            (v as string).length > 1024) {
+            return null;
+          }
+          fetchHeaders[k] = v as string;
+        }
+      }
+      const rawCands: Object = rec['candidates'];
+      if (!Array.isArray(rawCands) || (rawCands as Object[]).length === 0 ||
+        (rawCands as Object[]).length > 20) {
+        return null;
+      }
+      const candidates: SniffSiteCandidateRule[] = [];
+      for (const candItem of rawCands as Object[]) {
+        const crec: Record<string, Object> | null =
+          SniffRuleManager.asRecord(candItem);
+        if (!crec) {
+          return null;
+        }
+        const cstr = (key: string, maxLen: number): string | null => {
+          const v: Object = crec[key];
+          if (v === undefined || v === null) {
+            return '';
+          }
+          if (typeof v !== 'string' || (v as string).length > maxLen) {
+            return null;
+          }
+          return v as string;
+        };
+        const kind: string | null = cstr('kind', 16);
+        const path: string | null = cstr('path', 512);
+        const regex: string | null = cstr('regex', MAX_REGEX_LEN);
+        const label: string | null = cstr('label', 64);
+        const ext: string | null = cstr('ext', 16);
+        const urlTemplate: string | null = cstr('urlTemplate', 1024);
+        const valueRegex: string | null = cstr('valueRegex', MAX_REGEX_LEN);
+        const urlReplaceFrom: string | null = cstr('urlReplaceFrom', 256);
+        const urlReplaceTo: string | null = cstr('urlReplaceTo', 256);
+        const thumbnailPath: string | null = cstr('thumbnailPath', 512);
+        if (kind === null || path === null || regex === null ||
+          label === null || ext === null || urlTemplate === null ||
+          valueRegex === null || urlReplaceFrom === null ||
+          urlReplaceTo === null || thumbnailPath === null) {
+          return null;
+        }
+        if (kind !== 'video' && kind !== 'image' && kind !== 'audio' &&
+          kind !== 'file') {
+          return null;
+        }
+        if (path.length === 0 && regex.length === 0) {
+          return null;
+        }
+        if (urlTemplate.length > 0 &&
+          !urlTemplate.toLowerCase().startsWith('https://') &&
+          urlTemplate.indexOf('{value}') !== 0) {
+          return null;
+        }
+        try {
+          if (regex.length > 0) {
+            new RegExp(regex, 'gi');
+          }
+          if (valueRegex.length > 0) {
+            new RegExp(valueRegex, 'i');
+          }
+        } catch (e) {
+          return null;
+        }
+        candidates.push({
+          kind: kind, path: path, regex: regex, label: label, ext: ext,
+          urlTemplate: urlTemplate, valueRegex: valueRegex,
+          urlReplaceFrom: urlReplaceFrom, urlReplaceTo: urlReplaceTo,
+          thumbnailPath: thumbnailPath
+        });
+      }
+      out.push({
+        name: name, hostPatterns: hostPatterns, urlPattern: urlPattern,
+        fetchUrlTemplate: fetchUrlTemplate, fetchHeaders: fetchHeaders,
+        refererTemplate: refererTemplate, extractType: extractType,
+        embeddedVar: embeddedVar, titlePath: titlePath,
+        titleRegex: titleRegex, candidates: candidates
+      });
+    }
+    return out;
   }
 
   private static parseOverrides(value: Object): SniffSiteOverride[] | null {

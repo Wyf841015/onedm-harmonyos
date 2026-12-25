@@ -38,6 +38,7 @@ import { ShareParser, ShareCandidate, ShareParseResult } from './ShareParser';
 import { TaskStatus, DownloadTaskInfo } from '../models/DownloadTask';
 import { sanitizeFileName, hostnameOf } from '../utils/UrlUtils';
 import { logInfo, logWarn } from '../utils/Logger';
+import { ServerParseFallback } from './ServerParseFallback';
 
 /** 文件名拆 [主名, 扩展名]（扩展名带点并转小写；无扩展名时第二项为空） */
 function spNameStemExt(name: string): string[] {
@@ -387,8 +388,17 @@ export class ShareCandidateDispatcher {
         // googlevideo 无 clen/精确值时引擎改 Range 探测取真实总长。
         const knownSize: number = !c.sizeEstimated
           ? Math.max(0, c.sizeBytes - c.audioSizeBytes) : 0;
-        const task: DownloadTaskInfo = await DownloadEngine.getInstance().addTask(c.url, c.fileName,
-          c.referer, c.cookies, c.headers.length > 0 ? c.headers : undefined,
+        // r958：下载中转（设置开启+200MB 内才走，默认直连）
+        const relayUrl: string = c.liveStream ? '' :
+          ServerParseFallback.relayUrlFor(c.url, c.sizeBytes);
+        if (relayUrl.length > 0) {
+          logInfo(`[r958] relay download file=${c.fileName} size=${c.sizeBytes}`);
+        }
+        const task: DownloadTaskInfo = await DownloadEngine.getInstance().addTask(
+          relayUrl.length > 0 ? relayUrl : c.url, c.fileName,
+          c.referer, c.cookies,
+          relayUrl.length > 0 ? ServerParseFallback.relayHeaders(c.headers) :
+            (c.headers.length > 0 ? c.headers : undefined),
           undefined, undefined, undefined, ctx, c.audioUrl,
           undefined, undefined, undefined, knownSize > 0 ? knownSize : undefined);
         task.traceId = r.traceId; // r925 观测串联（运行时字段）

@@ -34,9 +34,11 @@
  *
  * 日志里的分享地址一律过 redactUrlForLog（分享链常带签名参数）。
  */
-import { ShareParser, ShareParseResult, DouyinShareTarget, TwHttpOutcome, TwGqlOutcome } from './ShareParser';
+import { ShareParser, ShareParseResult, ShareCaptionTrack, DouyinShareTarget, TwHttpOutcome, TwGqlOutcome } from './ShareParser';
 import { ServerParseFallback, ParseServerEndpoint } from './ServerParseFallback';
 import { DouyinLive } from './DouyinLive';
+import { GenericSiteParser } from './GenericSiteParser';
+import { SniffRuleManager } from './SniffRuleManager';
 import { logInfo, redactUrlForLog } from '../utils/Logger';
 import { hostnameOf } from '../utils/UrlUtils';
 
@@ -95,10 +97,34 @@ export class ShareParseSession {
    * 会话分流内，其竞速在 WeixinChannelsShare.resolve。
    */
   async parse(text: string): Promise<ShareParseResult> {
-    const url: string = ShareParser.extractShareUrl(text);
+    let url: string = ShareParser.extractShareUrl(text);
     const platform: string = url.length > 0 ? ShareParser.detectPlatform(url) : '';
+    // r952：抖音 modal_id 形态先归一成 /video/<id>，服务器与本地
+    // 竞速同口径（服务器只认路径形态，此前这类链接被当网页嗅探）
+    if (platform === 'douyin') {
+      const normalized: string = ShareParser.normalizeDouyinUrl(url);
+      if (normalized !== url) {
+        logInfo('[r952] douyin url normalized form=modal_id');
+        url = normalized;
+        text = normalized;
+      }
+    }
     if (platform !== 'douyin' && platform !== 'xhs' && platform !== 'twitter' &&
       platform !== 'bilibili' && platform !== 'douyu' && platform !== 'huya') {
+      // r955：网页解析规则云端下发——未知站点先走声明式规则本地执行；
+      // 无规则命中时当场刷新云端规则（10 分钟节流）再试，云端刚适配
+      // 的新站不用更新软件、不用等 6 小时检查。规则失败落原通用流程。
+      if (url.length > 0) {
+        let ruled: ShareParseResult | null =
+          await GenericSiteParser.tryParse(url);
+        if (ruled === null && !GenericSiteParser.hasRule(url)) {
+          await SniffRuleManager.getInstance().refreshForParse();
+          ruled = await GenericSiteParser.tryParse(url);
+        }
+        if (ruled !== null) {
+          return ruled;
+        }
+      }
       return await this.parseLocal(text);
     }
     // r930：抖音 trace 在服务器尝试前就生成，服务器命中与本地兜底
@@ -142,12 +168,52 @@ export class ShareParseSession {
     logInfo(`[r948] race platform=${platform}${traceTag} ` +
       `stage=race-start lanes=${laneNames.join('+')}`);
     const laneTotal: number = endpoints.length + 1;
+    // r958：B站字幕服务器抓取与竞速并行启动，胜出后合并（不等满）
+    const captionsPromise: Promise<ShareCaptionTrack[]> = platform === 'bilibili' ?
+      ServerParseFallback.fetchCaptions(url, platform) :
+      Promise.resolve([] as ShareCaptionTrack[]);
     const winner: ShareParseResult = await new Promise<ShareParseResult>(
       (resolve: (v: ShareParseResult) => void,
         reject: (e: Error) => void) => {
         let settled: boolean = false;
         let doneCount: number = 0;
         let localError: Error | null = null;
+        // r952 质量门控：图文/实况类结果图片多、视频明显少于图片
+        // 时疑似残缺（实证抖音 CF video=1 image=18 先赢，helio/wisp
+        // video=10 image=18 更全），先扣住最多 900ms 等其余车道，
+        // 期间来更全的（候选总数多、其次视频多）就换它；普通视频
+        // 结果不扣、照旧先到先赢，不给正常解析加延迟。
+        let held: RaceOutcome | null = null;
+        let heldScore: number = -1;
+        const scoreOf = (result: ShareParseResult): number => {
+          let video: number = 0;
+          for (const c of result.candidates) {
+            if (c.kind === 'video') { video++; }
+          }
+          return result.candidates.length * 100 + video;
+        };
+        const suspicious = (result: ShareParseResult): boolean => {
+          let video: number = 0;
+          let image: number = 0;
+          for (const c of result.candidates) {
+            if (c.kind === 'video') { video++; }
+            else if (c.kind === 'image') { image++; }
+          }
+          return image >= 2 && video < image;
+        };
+        const settleWin = (outcome: RaceOutcome): void => {
+          settled = true;
+          const result: ShareParseResult =
+            outcome.result as ShareParseResult;
+          if (platform === 'douyin') {
+            result.traceId = douyinTraceId;
+          }
+          logInfo(`[r948] race platform=${platform}${traceTag} ` +
+            `stage=race-win-${outcome.source} ` +
+            `candidates=${result.candidates.length} ` +
+            `costMs=${Date.now() - raceStart}`);
+          resolve(result);
+        };
         const onOutcome = (outcome: RaceOutcome): void => {
           const ok: boolean = outcome.result !== null &&
             outcome.result.candidates.length > 0;
@@ -157,25 +223,60 @@ export class ShareParseSession {
               `ok=${ok} costMs=${outcome.costMs}`);
             return;
           }
+          doneCount++;
           if (ok) {
-            settled = true;
             const result: ShareParseResult =
               outcome.result as ShareParseResult;
-            if (platform === 'douyin') {
-              result.traceId = douyinTraceId;
+            if (held !== null) {
+              const score: number = scoreOf(result);
+              if (score > heldScore) {
+                logInfo(`[r952] race platform=${platform}${traceTag} ` +
+                  `stage=race-quality-upgrade source=${outcome.source} ` +
+                  `candidates=${result.candidates.length} ` +
+                  `costMs=${outcome.costMs}`);
+                held = outcome;
+                heldScore = score;
+              }
+              if (doneCount >= laneTotal) {
+                settleWin(held as RaceOutcome);
+              }
+              return;
             }
-            logInfo(`[r948] race platform=${platform}${traceTag} ` +
-              `stage=race-win-${outcome.source} ` +
-              `candidates=${result.candidates.length} ` +
-              `costMs=${Date.now() - raceStart}`);
-            resolve(result);
+            if (suspicious(result) && doneCount < laneTotal) {
+              held = outcome;
+              heldScore = scoreOf(result);
+              // r955：多图少视频（图>=5 且视频<=1，分享页剥实况形态）
+              // 扣 3.5 秒——实证更全车道 1.5-5 秒才到，900ms 扣不住；
+              // 其余疑似残缺仍扣 900ms。全部车道先结束则立即交付。
+              let vN: number = 0;
+              let iN: number = 0;
+              for (const c of result.candidates) {
+                if (c.kind === 'video') { vN++; }
+                else if (c.kind === 'image') { iN++; }
+              }
+              const holdMs: number = (iN >= 5 && vN <= 1) ? 3500 : 900;
+              logInfo(`[r952] race platform=${platform}${traceTag} ` +
+                `stage=race-quality-hold source=${outcome.source} ` +
+                `candidates=${result.candidates.length} holdMs=${holdMs} ` +
+                `costMs=${outcome.costMs}`);
+              setTimeout((): void => {
+                if (!settled && held !== null) {
+                  settleWin(held as RaceOutcome);
+                }
+              }, holdMs);
+              return;
+            }
+            settleWin(outcome);
             return;
           }
           if (outcome.source === 'local' && outcome.error !== null) {
             localError = outcome.error;
           }
-          doneCount++;
           if (doneCount >= laneTotal) {
+            if (held !== null) {
+              settleWin(held as RaceOutcome);
+              return;
+            }
             settled = true;
             logInfo(`[r948] race platform=${platform}${traceTag} ` +
               `stage=race-all-failed costMs=${Date.now() - raceStart}`);
@@ -223,6 +324,21 @@ export class ShareParseSession {
           onOutcome(outcome);
         });
       });
+    if (platform === 'bilibili' && winner.captions.length === 0) {
+      let capTimer: number = -1;
+      const capTimeout: Promise<ShareCaptionTrack[]> =
+        new Promise<ShareCaptionTrack[]>((resolve: (v: ShareCaptionTrack[]) => void) => {
+          capTimer = setTimeout(() => resolve([]), 3500);
+        });
+      const tracks: ShareCaptionTrack[] =
+        await Promise.race([captionsPromise, capTimeout]);
+      if (capTimer !== -1) {
+        clearTimeout(capTimer);
+      }
+      if (tracks.length > 0) {
+        winner.captions = tracks;
+      }
+    }
     return winner;
   }
 

@@ -676,7 +676,16 @@ export class ShareParser {
   static extractShareUrl(text: string): string {
     const m: RegExpExecArray | null = /https?:\/\//i.exec(text);
     if (m === null) {
-      return '';
+      // r952：分享文案里抖音链接有时丢了 scheme（只剩 v.douyin.com/<码>），
+      // 此前抠不到链接、被当普通网页/无链接；认裸抖音域名补 https 再抠。
+      // 前置字符须非域名构成字符，防 notdouyin.com 之类误认。
+      const bare: RegExpExecArray | null =
+        /(?:^|[^A-Za-z0-9.-])((?:v\.douyin\.com|www\.douyin\.com|m\.douyin\.com|live\.douyin\.com|douyin\.com|www\.iesdouyin\.com|iesdouyin\.com)\/[^\s"'<>]+)/i
+          .exec(text);
+      if (bare === null || !bare[1]) {
+        return '';
+      }
+      return ShareParser.extractShareUrl(`https://${bare[1]}`);
     }
     const start: number = m.index;
     let end: number = start;
@@ -804,12 +813,28 @@ export class ShareParser {
       if (DouyinLive.roomIdOf(url).length > 0) {
         return true;
       }
-      if (segs.length >= 2 && (segs[0] === 'video' || segs[0] === 'note') &&
+      // r952：图文 slides 形态（/slides/<id>、/share/slides/<id>）此前
+      // 不认、落「抖音网页（可嗅探）」；本地提取与服务器本就认 slides。
+      if (segs.length >= 2 &&
+        (segs[0] === 'video' || segs[0] === 'note' || segs[0] === 'slides') &&
         /^[0-9]+$/.test(segs[1])) {
         return true;
       }
-      return segs.length >= 3 && segs[0] === 'share' &&
-        (segs[1] === 'video' || segs[1] === 'note') && /^[0-9]+$/.test(segs[2]);
+      if (segs.length >= 3 && segs[0] === 'share' &&
+        (segs[1] === 'video' || segs[1] === 'note' || segs[1] === 'slides') &&
+        /^[0-9]+$/.test(segs[2])) {
+        return true;
+      }
+      // r952：桌面版在发现/用户/搜索页点开作品，地址是
+      // www.douyin.com/discover?modal_id=<作品id>（或 user/search/
+      // jingxuan 同形），路径里没有 video/note，此前被识别成网页
+      // 嗅探。query 带 modal_id/aweme_id/item_id 数字 id 即内容页
+      // （直播域名除外，直播走 roomIdOf 上面已判）。
+      if (host !== 'live.douyin.com' &&
+        /(^|&)(modal_id|aweme_id|item_id)=[0-9]{6,}(&|$)/.test(query)) {
+        return true;
+      }
+      return false;
     }
     if (platform === 'xhs') {
       if (hostMatchesAny(host, ['xhslink.com', 'xhslink.cn'])) {
@@ -1239,7 +1264,8 @@ export class ShareParser {
     const out: DouyinShareTarget = new DouyinShareTarget();
     const directId: string = ShareParser.extractDouyinId(inputUrl);
     if (directId.length > 0) {
-      out.finalUrl = inputUrl;
+      // r952：modal_id 形态归一成 /video/<id>，隐藏 Web 才认作品 id
+      out.finalUrl = ShareParser.normalizeDouyinUrl(inputUrl);
       out.itemId = directId;
       logInfo(`ShareParse douyin resolved id=${directId}`);
       return out;
@@ -1255,6 +1281,7 @@ export class ShareParser {
     }
     out.finalUrl = r.finalUrl.length > 0 ? r.finalUrl : inputUrl;
     out.itemId = ShareParser.extractDouyinId(out.finalUrl);
+    out.finalUrl = ShareParser.normalizeDouyinUrl(out.finalUrl);
     if (out.itemId.length === 0 && r.body.length > 0) {
       // r751：落点地址里抠不到 id 时看页面 canonical / og:url——短链落点常是
       // 带作品 id 的规范地址，抠到就一并把 finalUrl 换成它
@@ -1432,11 +1459,39 @@ export class ShareParser {
     return '';
   }
 
-  /** 从 /video/数字 或 /note/数字 里抠作品 id（至少 6 位；查询串/锚点里的同名段不算） */
+  /**
+   * 从 /video|note|slides/数字 里抠作品 id（至少 6 位）；路径没有时
+   * 再看 query 的 modal_id/aweme_id/item_id（r952 桌面版形态）。
+   */
   private static extractDouyinId(url: string): string {
     const path: string = url.split(/[?#]/)[0];
-    const m: RegExpExecArray | null = /\/(?:video|note)\/([0-9]{6,})/.exec(path);
-    return m && m[1] ? m[1] : '';
+    const m: RegExpExecArray | null =
+      /\/(?:video|note|slides)\/([0-9]{6,})/.exec(path);
+    if (m && m[1]) {
+      return m[1];
+    }
+    const q: RegExpExecArray | null =
+      /[?&](?:modal_id|aweme_id|item_id)=([0-9]{6,})(?:&|#|$)/.exec(url);
+    return q && q[1] ? q[1] : '';
+  }
+
+  /**
+   * r952：query 形态（discover/user/search?modal_id=<id>）归一成
+   * www.douyin.com/video/<id> 再进解析——服务器 dyId 与本地隐藏
+   * Web 的作品 id 提取都只认路径形态，归一后三台服务器与本地
+   * 同口径，不用改服务器。路径已带 video/note/slides 的原样返回。
+   */
+  static normalizeDouyinUrl(url: string): string {
+    const path: string = url.split(/[?#]/)[0];
+    if (/\/(?:video|note|slides)\/[0-9]{6,}/.test(path)) {
+      return url;
+    }
+    const q: RegExpExecArray | null =
+      /[?&](?:modal_id|aweme_id|item_id)=([0-9]{6,})(?:&|#|$)/.exec(url);
+    if (q && q[1]) {
+      return `https://www.douyin.com/video/${q[1]}`;
+    }
+    return url;
   }
 
   /** 把隐藏 Web 轮询脚本返回的 JSON 文本解成 DouyinWebData（解不开返回 null，当作还没数据） */
@@ -1574,6 +1629,20 @@ export class ShareParser {
    * 直链则解包取内层；内层自带查询串时剥掉外层播放参数
    * （ratio/line/codec_type）防污染内层地址；正常 video_id=<id> 原样返回。
    */
+  /**
+   * r955：抖音站内跳转地址判定——douyin/iesdouyin/snssdk/amemv 域名下
+   * /aweme/v1/play|playwm/ 接口地址不是文件直链，下载器不跟跳/跟到空
+   * 200 时会下成网页文件（服务器 r953/r954 同口径）。CDN 直链不带此
+   * 路径，图片 obj 地址也不命中。
+   */
+  static isDouyinJumpUrl(url: string): boolean {
+    if (url.indexOf('/aweme/v1/play') < 0) {
+      return false;
+    }
+    return hostMatchesAny(hostnameOf(url),
+      ['douyin.com', 'iesdouyin.com', 'snssdk.com', 'amemv.com']);
+  }
+
   static sanitizeDouyinPlayUrl(url: string): string {
     const marker: string = 'video_id=';
     const at: number = url.indexOf(marker);

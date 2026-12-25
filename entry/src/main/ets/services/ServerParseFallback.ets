@@ -18,7 +18,10 @@
 import util from '@ohos.util';
 import { HttpClient, RawHttpResponse } from '../utils/HttpClient';
 import { logInfo, logWarn } from '../utils/Logger';
-import { ShareCandidate, ShareParseResult, ShareParser } from './ShareParser';
+import { ShareCandidate, ShareCaptionTrack, ShareParseResult, ShareParser } from './ShareParser';
+import { PageMediaCandidate, PageMediaResult } from './PageMediaProbe';
+import { QualityOption } from './QualityProbe';
+import { formatSize } from '../utils/UrlUtils';
 import { SettingsStore } from './SettingsStore';
 import { isSensitiveHeaderName } from '../utils/UrlUtils';
 
@@ -74,16 +77,27 @@ function dedupeFileName(name: string, used: string[]): string {
 export class ParseServerEndpoint {
   name: string = '';
   base: string = '';
+  // r957：单台专属令牌（Altare 面板令牌与三台统一令牌不同）；
+  // 空表示用设置里的统一令牌
+  token: string = '';
 }
 
 export class ServerParseFallback {
+  // r957：Altare 专属令牌，自用包构建时注入、构建后还原为空，
+  // 不进仓库/公开版（公开版 altare 走免令牌通道）
+  static readonly ALTARE_TOKEN: string = '';
+
   /**
-   * r948 三台竞速列表（用户改定）：地址为内置默认时按平台分工——
-   * B站直连 Wispbyte+HelioHost（Cloudflare 出口被 B站 412 拦，
-   * 不再经它转发）；抖音/小红书/推特/斗鱼/虎牙三台全上；视频号
-   * 不走本类（WeixinChannelsShare 只用 Cloudflare，它挂元宝 cookie）。
+   * r948 三台竞速列表、r956 加 Altare 第四台（用户改定）：地址为
+   * 内置默认时按平台分工——B站直连 Wispbyte+HelioHost+Altare
+   * （Cloudflare 出口被 B站 412 拦，不再经它转发）；
+   * 抖音/小红书/推特/斗鱼/虎牙四台全上；视频号不走本类
+   * （WeixinChannelsShare 只用 Cloudflare，它挂元宝 cookie，
+   * Altare 无 cookie 不加入视频号）。
    * 用户改了地址只返回其填的那台（name=server）；清空返回空。
-   * 三台统一用设置里的令牌（面板侧已统一为同一令牌）。
+   * cf/wisp/helio 用设置里的统一令牌；altare 面板令牌不同，
+   * r957 起单独带专属令牌（自用包构建注入，仓库内为空；
+   * 公开版无令牌时 altare 走免令牌通道、B站不走服务器）。
    */
   static endpointsFor(platformKey: string): ParseServerEndpoint[] {
     const settings: SettingsStore = SettingsStore.getInstance();
@@ -96,10 +110,12 @@ export class ServerParseFallback {
       platformKey === 'bilibili') {
       return [];
     }
-    const mk = (name: string, url: string): ParseServerEndpoint => {
+    const mk = (name: string, url: string,
+      token: string = ''): ParseServerEndpoint => {
       const ep: ParseServerEndpoint = new ParseServerEndpoint();
       ep.name = name;
       ep.base = url;
+      ep.token = token;
       return ep;
     };
     if (!settings.isDefaultParseServer()) {
@@ -111,10 +127,13 @@ export class ServerParseFallback {
       mk('wisp', 'https://onedm-parse.wispbyte.app');
     const helio: ParseServerEndpoint =
       mk('helio', 'https://zuoshuo3.helioho.st');
+    const altare: ParseServerEndpoint =
+      mk('altare', 'https://onedm-parse.go.altare.global',
+        ServerParseFallback.ALTARE_TOKEN);
     if (platformKey === 'bilibili') {
-      return [wisp, helio];
+      return [wisp, helio, altare];
     }
-    return [cf, wisp, helio];
+    return [cf, wisp, helio, altare];
   }
 
   /** r947：解析服务器是否已配置（清空地址即停用，竞速层据此决定
@@ -133,11 +152,16 @@ export class ServerParseFallback {
     endpoint: ParseServerEndpoint | null = null): Promise<ShareParseResult | null> {
     const settings: SettingsStore = SettingsStore.getInstance();
     // r929：根地址统一口径（剥 /parse 后缀、清空停用）见 SettingsStore
-    // r948：竞速时由调用方传端点（cf/wisp/helio），未传走设置单台
+    // r948：竞速时由调用方传端点（cf/wisp/helio/altare），未传走设置单台
     const base: string = endpoint !== null ? endpoint.base :
       settings.parseServerBase();
     const serverName: string = endpoint !== null ? endpoint.name : 'server';
-    const token: string = settings.wxsphServerToken.trim();
+    const settingsToken: string = settings.wxsphServerToken.trim();
+    // r957：altare 专属令牌仅在用户已填统一令牌（自用）时启用；
+    // 公开版无令牌时不带专属令牌，走免令牌通道
+    const token: string = (endpoint !== null &&
+      endpoint.token.length > 0 && settingsToken.length > 0) ?
+      endpoint.token : settingsToken;
     if (base.length === 0) {
       return null;
     }
@@ -207,6 +231,329 @@ export class ServerParseFallback {
     logInfo(`[r948] server platform=${platformKey} server=${serverName} ok=true ` +
       `video=${nV} image=${nI} audio=${nA}`);
     return result;
+  }
+
+
+  /** r958 封面代理：已知防盗链图片 CDN 走解析服务器 /cover，
+   * 其余原样返回；服务器未配置时原样返回。 */
+  static coverProxyUrl(raw: string): string {
+    if (!raw.startsWith('https://')) {
+      return raw;
+    }
+    const m: RegExpExecArray | null = /^https:\/\/([^/?#]+)/i.exec(raw);
+    if (m === null) {
+      return raw;
+    }
+    const host: string = m[1].toLowerCase();
+    const hosts: string[] = ['hdslb.com', 'douyinpic.com', 'byteimg.com',
+      'xhscdn.com', 'sinaimg.cn', 'twimg.com', 'biliimg.com'];
+    let hit: boolean = false;
+    for (const d of hosts) {
+      if (host === d || host.endsWith('.' + d)) {
+        hit = true;
+      }
+    }
+    if (!hit) {
+      return raw;
+    }
+    const base: string = SettingsStore.getInstance().parseServerBase();
+    if (base.length === 0) {
+      return raw;
+    }
+    return `${base}/cover?u=${encodeURIComponent(raw)}`;
+  }
+
+
+  /** r958 下载中转地址：设置开启且大小已知 ≤200MB 时把直链改走
+   * 服务器 /relay（带令牌头由调用方合并）；否则返回空串走直连。
+   * 大文件/直播/大小未知不走中转，避免吃服务器流量。 */
+  static relayUrlFor(url: string, sizeBytes: number): string {
+    const settings: SettingsStore = SettingsStore.getInstance();
+    if (!settings.relayDownload || !url.startsWith('https://') ||
+      sizeBytes <= 0 || sizeBytes > 200 * 1024 * 1024) {
+      return '';
+    }
+    const base: string = settings.parseServerBase();
+    if (base.length === 0 || settings.wxsphServerToken.trim().length === 0) {
+      return '';
+    }
+    return `${base}/relay?u=${encodeURIComponent(url)}`;
+  }
+
+  static relayHeaders(existingJson: string): string {
+    const token: string =
+      SettingsStore.getInstance().wxsphServerToken.trim();
+    let rec: Record<string, string> = {};
+    if (existingJson.length > 0) {
+      try {
+        const parsed: Object = JSON.parse(existingJson) as Object;
+        const asRec: Record<string, Object> | null = asRecord(parsed);
+        if (asRec !== null) {
+          for (const k of Object.keys(asRec)) {
+            const v: Object = asRec[k];
+            if (typeof v === 'string') {
+              rec[k] = v as string;
+            }
+          }
+        }
+      } catch (e) {
+        rec = {};
+      }
+    }
+    rec['Authorization'] = `Bearer ${token}`;
+    return JSON.stringify(rec);
+  }
+
+  private static tokenFor(ep: ParseServerEndpoint): string {
+    const settingsToken: string =
+      SettingsStore.getInstance().wxsphServerToken.trim();
+    return (ep.token.length > 0 && settingsToken.length > 0) ?
+      ep.token : settingsToken;
+  }
+
+  /** r958 字幕抓取：四台 /subtitle 竞速，先出轨道者胜；
+   * B站免登录多为空轨（如实返回空），YouTube 服务器抓 captionTracks。 */
+  static async fetchCaptions(url: string,
+    platformKey: string): Promise<ShareCaptionTrack[]> {
+    const endpoints: ParseServerEndpoint[] =
+      ServerParseFallback.endpointsFor(platformKey);
+    if (endpoints.length === 0) {
+      return [];
+    }
+    const one = async (ep: ParseServerEndpoint):
+      Promise<ShareCaptionTrack[]> => {
+      const token: string = ServerParseFallback.tokenFor(ep);
+      const headers: Record<string, string> = {
+        'Content-Type': 'application/json'
+      };
+      if (token.length > 0) {
+        headers['Authorization'] = `Bearer ${token}`;
+      }
+      let timerId: number = -1;
+      const cap: Promise<null> = new Promise<null>(
+        (resolve: (v: null) => void) => {
+          timerId = setTimeout(() => resolve(null), 8000);
+        });
+      let resp: RawHttpResponse | null = null;
+      try {
+        resp = await Promise.race([
+          HttpClient.fetchRaw(`${ep.base}/subtitle`, 'POST', headers,
+            JSON.stringify({ url: url }), 0),
+          cap
+        ]);
+      } catch (e) {
+        return [];
+      } finally {
+        if (timerId !== -1) {
+          clearTimeout(timerId);
+        }
+      }
+      if (resp === null) {
+        return [];
+      }
+      let root: Record<string, Object> | null = null;
+      try {
+        const text: string =
+          new util.TextDecoder().decodeToString(new Uint8Array(resp.body));
+        root = asRecord(JSON.parse(text) as Object);
+      } catch (e) {
+        return [];
+      }
+      if (root === null || root['ok'] !== true) {
+        return [];
+      }
+      const raw: Object | undefined = root['tracks'];
+      const items: Object[] = Array.isArray(raw) ? raw as Object[] : [];
+      const tracks: ShareCaptionTrack[] = [];
+      for (const itemRaw of items) {
+        const item: Record<string, Object> | null = asRecord(itemRaw);
+        if (item === null || asString(item['baseUrl']).length === 0) {
+          continue;
+        }
+        const track: ShareCaptionTrack = new ShareCaptionTrack();
+        track.languageCode = asString(item['languageCode']);
+        track.displayName = asString(item['displayName']).length > 0 ?
+          asString(item['displayName']) : track.languageCode;
+        track.isAsr = item['isAsr'] === true;
+        track.baseUrl = asString(item['baseUrl']);
+        tracks.push(track);
+      }
+      if (tracks.length > 0) {
+        logInfo(`[r958] subtitle platform=${platformKey} server=${ep.name} tracks=${tracks.length}`);
+      }
+      return tracks;
+    };
+    return await new Promise<ShareCaptionTrack[]>(
+      (resolve: (v: ShareCaptionTrack[]) => void) => {
+        let done: number = 0;
+        let settled: boolean = false;
+        for (const ep of endpoints) {
+          const lane: ParseServerEndpoint = ep;
+          one(lane).then((tracks: ShareCaptionTrack[]): void => {
+            done++;
+            if (!settled && tracks.length > 0) {
+              settled = true;
+              resolve(tracks);
+            } else if (!settled && done >= endpoints.length) {
+              settled = true;
+              resolve([]);
+            }
+          }, (): void => {
+            done++;
+            if (!settled && done >= endpoints.length) {
+              settled = true;
+              resolve([]);
+            }
+          });
+        }
+      });
+  }
+
+  /** r958 网盘服务器竞速：四台 /parse-any + 本地并行，
+   * 先出候选者胜；百度候选为 baidu:// 懒链接（本地登录取直链），
+   * 夸克候选多为服务器已取的直链。localFn 为本地 Quark/Baidu resolve。 */
+  static async resolveNetdiskRace(url: string, platformKey: string,
+    localFn: () => Promise<PageMediaResult | null>):
+    Promise<PageMediaResult | null> {
+    const endpoints: ParseServerEndpoint[] =
+      ServerParseFallback.endpointsFor(platformKey);
+    const serverOne = async (ep: ParseServerEndpoint):
+      Promise<PageMediaResult | null> => {
+      const token: string = ServerParseFallback.tokenFor(ep);
+      const headers: Record<string, string> = {
+        'Content-Type': 'application/json'
+      };
+      if (token.length > 0) {
+        headers['Authorization'] = `Bearer ${token}`;
+      }
+      let timerId: number = -1;
+      const cap: Promise<null> = new Promise<null>(
+        (resolve: (v: null) => void) => {
+          timerId = setTimeout(() => resolve(null), 20000);
+        });
+      let resp: RawHttpResponse | null = null;
+      try {
+        resp = await Promise.race([
+          HttpClient.fetchRaw(`${ep.base}/parse-any`, 'POST', headers,
+            JSON.stringify({ url: url }), 0),
+          cap
+        ]);
+      } catch (e) {
+        return null;
+      } finally {
+        if (timerId !== -1) {
+          clearTimeout(timerId);
+        }
+      }
+      if (resp === null) {
+        return null;
+      }
+      let root: Record<string, Object> | null = null;
+      try {
+        const text: string =
+          new util.TextDecoder().decodeToString(new Uint8Array(resp.body));
+        root = asRecord(JSON.parse(text) as Object);
+      } catch (e) {
+        return null;
+      }
+      if (root === null || root['ok'] !== true) {
+        logWarn(`[r958] netdisk platform=${platformKey} server=${ep.name} ok=false http=${resp.code}`);
+        return null;
+      }
+      const result: PageMediaResult | null =
+        ServerParseFallback.buildNetdiskResult(root, url, platformKey);
+      if (result !== null) {
+        logInfo(`[r958] netdisk platform=${platformKey} server=${ep.name} ok=true candidates=${result.candidates.length}`);
+      }
+      return result;
+    };
+    const lanes: Promise<PageMediaResult | null>[] = [];
+    for (const ep of endpoints) {
+      lanes.push(serverOne(ep));
+    }
+    lanes.push(localFn());
+    return await new Promise<PageMediaResult | null>(
+      (resolve: (v: PageMediaResult | null) => void) => {
+        let done: number = 0;
+        let settled: boolean = false;
+        let noteResult: PageMediaResult | null = null;
+        for (const lane of lanes) {
+          lane.then((r: PageMediaResult | null): void => {
+            done++;
+            if (settled) {
+              return;
+            }
+            if (r !== null && r.candidates.length > 0) {
+              settled = true;
+              resolve(r);
+              return;
+            }
+            if (r !== null && r.noteText.length > 0 && noteResult === null) {
+              noteResult = r;
+            }
+            if (done >= lanes.length) {
+              settled = true;
+              resolve(noteResult);
+            }
+          }, (): void => {
+            done++;
+            if (!settled && done >= lanes.length) {
+              settled = true;
+              resolve(noteResult);
+            }
+          });
+        }
+      });
+  }
+
+  private static buildNetdiskResult(root: Record<string, Object>,
+    pageUrl: string, platformKey: string): PageMediaResult | null {
+    const raw: Object | undefined = root['candidates'];
+    const items: Object[] = Array.isArray(raw) ? raw as Object[] : [];
+    const result: PageMediaResult = new PageMediaResult();
+    result.pageUrl = pageUrl;
+    result.title = platformKey === 'quark' ? '夸克网盘' : '百度网盘';
+    const note: string = asString(root['note']).trim();
+    if (note.length > 0 && platformKey === 'baidu') {
+      result.noteText = note;
+    }
+    for (const itemRaw of items) {
+      const item: Record<string, Object> | null = asRecord(itemRaw);
+      if (item === null) {
+        continue;
+      }
+      const url: string = asString(item['url']);
+      const name: string = asString(item['fileName']);
+      if (url.length === 0 || name.length === 0) {
+        continue;
+      }
+      const ext: string = asString(item['format']).toLowerCase();
+      const size: number = asNumber(item['size']);
+      const candidate: PageMediaCandidate = new PageMediaCandidate();
+      candidate.url = url;
+      candidate.fileName = name;
+      candidate.title = name;
+      candidate.format = ext;
+      candidate.estimatedBytes = size;
+      candidate.sizeExact = size > 0;
+      candidate.durationSec = asNumber(item['durationSec']);
+      candidate.mainVideo = asString(item['kind']) === 'video';
+      candidate.isAudio = asString(item['kind']) === 'audio';
+      candidate.kind = asString(item['kind']) === 'file' ? '' :
+        asString(item['kind']);
+      candidate.referer = asString(item['referer']);
+      const option: QualityOption = new QualityOption();
+      option.key = `${result.candidates.length}`;
+      option.groupKey = `${platformKey}:${result.candidates.length}`;
+      option.estimatedBytes = size;
+      option.label = asString(item['label']).length > 0 ?
+        asString(item['label']) : name;
+      option.subLabel = `${ext.length > 0 ? ext.toUpperCase() + ' · ' : ''}` +
+        `${size > 0 ? formatSize(size) : '大小待下载时确认'}`;
+      result.candidates.push(candidate);
+      result.options.push(option);
+    }
+    return result.candidates.length > 0 ? result : null;
   }
 
   /** 服务器响应 → ShareParseResult（候选口径对齐本地各平台组装） */

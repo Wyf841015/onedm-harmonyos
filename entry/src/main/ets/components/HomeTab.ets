@@ -34,6 +34,7 @@ import { TabScrollers, HOME_BAR_BOTTOM_HEIGHT, TabBarScrollHideTracker } from '.
 import { DownloadTaskInfo, ProgressEvent, TaskStatus, audioStageText, stageHlsPercent } from '../models/DownloadTask';
 import { ShareParser, ShareParseResult, ShareCandidate } from '../services/ShareParser';
 import { ShareParseSession, registerHostYtExtractor } from '../services/ShareParseSession';
+import { ServerParseFallback } from '../services/ServerParseFallback';
 import { ShareCandidateDispatcher } from '../services/ShareCandidateDispatcher';
 import { QualityProbe, QualityOption, QualityFetchResult } from '../services/QualityProbe';
 import { PageMediaProbe, PageMediaCandidate, PageMediaResult } from '../services/PageMediaProbe';
@@ -1191,7 +1192,13 @@ export struct HomeTab {
       return;
     }
     if (!url.startsWith('http://') && !url.startsWith('https://') && !url.startsWith('ftp://')) {
-      promptAction.showToast({ message: '分享内容里没有可下载的链接' });
+      // r952：裸抖音域名（丢 scheme）先抠链接补 https，不再误报无链接
+      const extracted: string = ShareParser.extractShareUrl(url);
+      if (extracted.length === 0) {
+        promptAction.showToast({ message: '分享内容里没有可下载的链接' });
+        return;
+      }
+      this.routeIncomingUrl(extracted);
       return;
     }
     if (url.startsWith('ftp://')) {
@@ -1205,6 +1212,17 @@ export struct HomeTab {
       ((incomingPlatform !== 'bilibili' && incomingPlatform !== 'douyu' &&
         incomingPlatform !== 'huya') || ShareParser.isContentUrl(url))) {
       this.openShareParse(url);
+      return;
+    }
+    // r963：视频号/网盘分享链接同样不落网页嗅探——预填新建编辑器，
+    // 点下载走 probePageQualityAndAdd 的专用解析（服务器竞速+本地）
+    const incomingHostMatch: RegExpExecArray | null = /^https?:\/\/([^/?#]+)/i.exec(url);
+    const incomingHost: string = incomingHostMatch !== null ?
+      incomingHostMatch[1].toLowerCase() : '';
+    if (WeixinChannelsShare.isShareUrl(url) || QuarkShare.isShareHost(incomingHost) ||
+      BaiduShare.isShareHost(incomingHost) || PikPakShare.isShareHost(incomingHost)) {
+      logInfo('[r963] 外部分享专用链接转编辑器解析');
+      this.openEditor('url', url);
       return;
     }
     if (looksLikeDirectFileUrl(url)) {
@@ -3879,8 +3897,10 @@ export struct HomeTab {
       }
       if (BaiduShare.isShareHost(host)) {
         promptAction.showToast({ message: '正在解析百度网盘分享链接…' });
-        const resolved: PageMediaResult | null = await BaiduShare.resolve(url,
-          (): boolean => generation !== this.qualityGeneration || !this.showEditor);
+        const resolved: PageMediaResult | null =
+          await ServerParseFallback.resolveNetdiskRace(url, 'baidu',
+            (): Promise<PageMediaResult | null> => BaiduShare.resolve(url,
+              (): boolean => generation !== this.qualityGeneration || !this.showEditor));
         if (generation !== this.qualityGeneration || !this.showEditor) {
           return;
         }
@@ -3899,8 +3919,10 @@ export struct HomeTab {
       }
       if (QuarkShare.isShareHost(host)) {
         promptAction.showToast({ message: '正在解析夸克网盘分享链接…' });
-        const resolved: PageMediaResult | null = await QuarkShare.resolve(url,
-          (): boolean => generation !== this.qualityGeneration || !this.showEditor);
+        const resolved: PageMediaResult | null =
+          await ServerParseFallback.resolveNetdiskRace(url, 'quark',
+            (): Promise<PageMediaResult | null> => QuarkShare.resolve(url,
+              (): boolean => generation !== this.qualityGeneration || !this.showEditor));
         if (generation !== this.qualityGeneration || !this.showEditor) {
           return;
         }

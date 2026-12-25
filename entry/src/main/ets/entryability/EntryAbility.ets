@@ -50,6 +50,12 @@ import { SniffHost } from '../services/SniffHost';
 import { CdpPassiveSniffer } from '../services/CdpPassiveSniffer';
 import { SniffRuleManager } from '../services/SniffRuleManager';
 import { TaskStatus } from '../models/DownloadTask';
+import { ShareParser } from '../services/ShareParser';
+import { WeixinChannelsShare } from '../services/WeixinChannelsShare';
+import { QuarkShare } from '../services/QuarkShare';
+import { BaiduShare } from '../services/BaiduShare';
+import { PikPakShare } from '../services/PikPakShare';
+import { OneDriveShare } from '../services/OneDriveShare';
 
 export default class EntryAbility extends UIAbility {
   /** 待打开的主题链接（idmtheme 深链收到后由首页 onPageShow 消费） */
@@ -82,8 +88,30 @@ export default class EntryAbility extends UIAbility {
 
   /** r921：分享链接统一分流（智能下载开→直接下载；关→暂存给首页走粘贴
    * 入口流，抖音等平台链接弹解析弹窗）。调用前须 shareDispatchReady。 */
+  /** r963：平台内容/分享链接判定（与 HomeTab.routeIncomingUrl 同口径）。
+   * 智能下载开着也不能直接 addTask——引擎会把推特/抖音等当网页嗅探，
+   * 必须暂存给首页走平台解析竞速（服务器+本地）。 */
+  private static isPlatformShareUrl(url: string): boolean {
+    const platform: string = ShareParser.detectPlatform(url);
+    if (platform.length > 0 &&
+      ((platform !== 'bilibili' && platform !== 'douyu' && platform !== 'huya') ||
+        ShareParser.isContentUrl(url))) {
+      return true;
+    }
+    const m: RegExpExecArray | null = /^https?:\/\/([^/?#]+)/i.exec(url);
+    const host: string = m !== null ? m[1].toLowerCase() : '';
+    return WeixinChannelsShare.isShareUrl(url) || QuarkShare.isShareHost(host) ||
+      BaiduShare.isShareHost(host) || PikPakShare.isShareHost(host) ||
+      OneDriveShare.isShareHost(host);
+  }
+
   private static dispatchSharedUrl(url: string): void {
     logInfo(`收到外部链接: ${redactUrlForLog(url)}`);
+    if (EntryAbility.isPlatformShareUrl(url)) {
+      logInfo(`[r963] 平台分享链接转解析 platform=${ShareParser.detectPlatform(url)}`);
+      EntryAbility.stashSharedUrl(url);
+      return;
+    }
     if (!SettingsStore.getInstance().smartDownload) {
       EntryAbility.stashSharedUrl(url);
       return;
@@ -292,7 +320,11 @@ export default class EntryAbility extends UIAbility {
       // 原有直接下载；关着暂存给首页走粘贴入口流（首页挂载后消费，清静态字段）
       if (EntryAbility.pendingSharedUrl.length > 0) {
         const coldUrl: string = EntryAbility.pendingSharedUrl;
-        if (SettingsStore.getInstance().smartDownload) {
+        if (EntryAbility.isPlatformShareUrl(coldUrl)) {
+          // r963：冷启动平台链接同样转首页解析，不走智能下载网页嗅探
+          logInfo(`[r963] 冷启动平台分享链接转解析 platform=${ShareParser.detectPlatform(coldUrl)}`);
+          EntryAbility.stashSharedUrl(coldUrl);
+        } else if (SettingsStore.getInstance().smartDownload) {
           EntryAbility.pendingSharedUrl = '';
           DownloadEngine.getInstance().addTask(coldUrl).then((task) => {
             return DownloadEngine.getInstance().startTask(task.id);
